@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('velo', {
   listDownloads: () => ipcRenderer.invoke('downloads:list'),
   downloadUrl: (payload) => ipcRenderer.invoke('downloads:url', payload),
   downloadImageFormat: (payload) => ipcRenderer.invoke('downloads:image-format', payload),
+  downloadAllMedia: (payload) => ipcRenderer.invoke('downloads:batch', payload),
+  cancelDownload: (id) => ipcRenderer.invoke('downloads:cancel', id),
   listInterceptedStreams: (webContentsId) => ipcRenderer.invoke('streams:list', webContentsId),
   clearInterceptedStreams: (webContentsId) => ipcRenderer.invoke('streams:clear', webContentsId),
   downloadStream: (payload) => ipcRenderer.invoke('streams:download', payload),

@@ -38,4 +38,9 @@
     <string name="downloads_button_cd">Open downloads manager</string>
     <string name="open_downloads_folder_action">Open Folder</string>
     <string name="grant_storage_permission_action">Allow Storage</string>
+    <string name="enable_download_alerts_title">Download Completion Alerts</string>
+    <string name="enable_download_alerts_subtitle">Tap completed notifications to open files in Velo</string>
+    <string name="enable_download_alerts_action">Enable Alerts</string>
+    <string name="download_all_action">Download All</string>
+    <string name="sort_downloads_cd">Sort downloaded files</string>
 </resources>

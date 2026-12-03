@@ -740,3 +740,112 @@ html, body {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   font-weight: 600;
 }
+
+/* Downloads Manager: Live Progress Cards, Filters & Sort */
+.badge-live {
+  background: var(--accent-strong);
+  color: #ffffff;
+}
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 16px 0 8px;
+}
+.downloads-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.dl-active-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+}
+.dl-active-card.dl-failed {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.48);
+}
+.dl-active-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dl-active-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.dl-active-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.status-pill {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+.status-running {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+}
+.status-failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+.pct-pill {
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.16);
+  padding: 3px 8px;
+  border-radius: 8px;
+}
+.pct-pill.failed {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.18);
+}
+.progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+  position: relative;
+}
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-strong), var(--emerald));
+  transition: width 0.25s ease;
+}
+.progress-fill.failed {
+  background: var(--danger);
+}
+.progress-fill.indeterminate {
+  width: 38%;
+  animation: velo-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes velo-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+

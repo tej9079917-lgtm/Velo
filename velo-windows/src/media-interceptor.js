@@ -257,8 +257,8 @@ function buildFetchHeaders(ses, referer, origin) {
   return headers;
 }
 
-async function fetchText(ses, url, headers) {
-  const res = await ses.fetch(url, { headers, redirect: 'follow' });
+async function fetchText(ses, url, headers, signal) {
+  const res = await ses.fetch(url, { headers, redirect: 'follow', signal });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching playlist`);
   return {
     text: await res.text(),
@@ -266,8 +266,8 @@ async function fetchText(ses, url, headers) {
   };
 }
 
-async function fetchBuffer(ses, url, headers) {
-  const res = await ses.fetch(url, { headers, redirect: 'follow' });
+async function fetchBuffer(ses, url, headers, signal) {
+  const res = await ses.fetch(url, { headers, redirect: 'follow', signal });
   if (!res.ok) throw new Error(`HTTP ${res.status} fetching segment`);
   return Buffer.from(await res.arrayBuffer());
 }
@@ -346,9 +346,9 @@ function ivForSequence(seq, ivHex) {
   return iv;
 }
 
-async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName, uniqueDestPath, onProgress }) {
+async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName, uniqueDestPath, onProgress, signal }) {
   const headers = buildFetchHeaders(ses, referer, origin);
-  let { text, finalUrl } = await fetchText(ses, url, headers);
+  let { text, finalUrl } = await fetchText(ses, url, headers, signal);
 
   if (!text.includes('#EXTM3U')) {
     throw new Error('URL did not return a valid M3U8 playlist.');
@@ -359,7 +359,7 @@ async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName,
     const variants = parseMasterPlaylist(text, finalUrl);
     if (!variants.length) throw new Error('No playable streams found in master M3U8 playlist.');
     const best = variants[0];
-    const resolved = await fetchText(ses, best.url, headers);
+    const resolved = await fetchText(ses, best.url, headers, signal);
     text = resolved.text;
     finalUrl = resolved.finalUrl;
   }
@@ -378,7 +378,7 @@ async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName,
   const keyCache = new Map();
   async function getKeyBytes(keyUri) {
     if (keyCache.has(keyUri)) return keyCache.get(keyUri);
-    const keyBuf = await fetchBuffer(ses, keyUri, headers);
+    const keyBuf = await fetchBuffer(ses, keyUri, headers, signal);
     if (keyBuf.length !== 16) throw new Error('Invalid AES-128 HLS key length.');
     keyCache.set(keyUri, keyBuf);
     return keyBuf;
@@ -397,17 +397,19 @@ async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName,
 
   try {
     if (initSegmentUrl) {
-      const initBuf = await fetchBuffer(ses, initSegmentUrl, headers);
+      if (signal && signal.aborted) throw new Error('Download cancelled');
+      const initBuf = await fetchBuffer(ses, initSegmentUrl, headers, signal);
       await writeBuffer(initBuf);
     }
 
     // Fetch segments in ordered batches of 4 for fast downloads while preserving exact playback order
     const BATCH_SIZE = 4;
     for (let i = 0; i < segments.length; i += BATCH_SIZE) {
+      if (signal && signal.aborted) throw new Error('Download cancelled');
       const batch = segments.slice(i, i + BATCH_SIZE);
       const buffers = await Promise.all(
         batch.map(async (seg) => {
-          let data = await fetchBuffer(ses, seg.url, headers);
+          let data = await fetchBuffer(ses, seg.url, headers, signal);
           if (seg.key && seg.key.method === 'AES-128') {
             const keyBytes = await getKeyBytes(seg.key.uri);
             const iv = ivForSequence(seg.sequence, seg.key.ivHex);
@@ -452,9 +454,9 @@ async function downloadHlsStream({ ses, url, referer, origin, saveDir, baseName,
   }
 }
 
-async function downloadDirectStream({ ses, url, referer, origin, savePath, onProgress }) {
+async function downloadDirectStream({ ses, url, referer, origin, savePath, onProgress, signal }) {
   const headers = buildFetchHeaders(ses, referer, origin);
-  const response = await ses.fetch(url, { headers, redirect: 'follow' });
+  const response = await ses.fetch(url, { headers, redirect: 'follow', signal });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} while downloading stream.`);
   }
@@ -468,6 +470,10 @@ async function downloadDirectStream({ ses, url, referer, origin, savePath, onPro
     if (response.body && typeof response.body.getReader === 'function') {
       const reader = response.body.getReader();
       while (true) {
+        if (signal && signal.aborted) {
+          try { await reader.cancel(); } catch {}
+          throw new Error('Download cancelled');
+        }
         const { done, value } = await reader.read();
         if (done) break;
         const buf = Buffer.from(value);

@@ -160,6 +160,21 @@ enum class ImageDownloadFormat(val label: String, val ext: String, val mimeType:
     PDF("PDF", "pdf", "application/pdf")
 }
 
+enum class DownloadFileFilter(val label: String) {
+    ALL("All"),
+    VIDEO("Video"),
+    IMAGE("Image"),
+    PDF("PDF"),
+    OTHER("Other")
+}
+
+enum class DownloadSortOrder(val label: String) {
+    DATE_NEWEST("Newest First"),
+    DATE_OLDEST("Oldest First"),
+    NAME_ASC("Name (A–Z)"),
+    SIZE_DESC("Largest First")
+}
+
 data class DownloadedMediaItem(
     val id: String,
     val title: String,
@@ -170,16 +185,46 @@ data class DownloadedMediaItem(
     val qualityLabel: String,
     val byteSize: Long,
     val createdAtMillis: Long
-)
+) {
+    val fileCategory: DownloadFileFilter
+        get() {
+            val lowerMime = mimeType.lowercase()
+            val fmt = formatLabel.uppercase()
+            val pathLower = localPath.lowercase()
+            return when {
+                lowerMime == "application/pdf" || fmt == "PDF" || pathLower.endsWith(".pdf") -> DownloadFileFilter.PDF
+                lowerMime.startsWith("video/") || fmt in setOf("MP4", "WEBM", "MKV", "MOV", "M4V", "3GP", "TS", "HLS", "HLS/TS", "HLS/MP4", "VIDEO") -> DownloadFileFilter.VIDEO
+                lowerMime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "SVG", "IMAGE") -> DownloadFileFilter.IMAGE
+                else -> DownloadFileFilter.OTHER
+            }
+        }
+}
+
+enum class DownloadTransferStatus(val label: String) {
+    QUEUED("Queued"),
+    RUNNING("Downloading"),
+    PAUSED("Paused"),
+    SUCCESSFUL("Completed"),
+    FAILED("Failed")
+}
 
 data class ActiveDownloadProgress(
+    val transferId: String,
     val url: String,
     val title: String,
     val downloadedBytes: Long,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val mimeType: String = "",
+    val systemDownloadId: Long? = null,
+    val status: DownloadTransferStatus = DownloadTransferStatus.RUNNING,
+    val statusDetail: String? = null,
+    val isSystemManaged: Boolean = false
 ) {
     val fraction: Float
         get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+
+    val progressPercent: Int?
+        get() = if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else null
 }
 
 data class VideoPlayerRequest(

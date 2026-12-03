@@ -9,7 +9,8 @@ const {
   clipboard,
   session,
   nativeImage,
-  webContents
+  webContents,
+  Notification
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -62,6 +63,7 @@ const DEFAULT_VAULT_TRIGGER = '#0000';
 let mainWindow = null;
 let pendingLaunchTargets = [];
 let adBlockEnabled = true;
+let notificationsEnabled = true;
 let totalBlockedCount = 0;
 
 // In-memory cryptographic session keys (never written to disk)
@@ -70,6 +72,7 @@ let mediaVaultMasterKey = null;
 let clipboardClearTimer = null;
 let lastCopiedSecret = null;
 let activeSpeedTestAbort = null;
+const activeDownloadHandles = new Map();
 
 // --- File Paths ---
 function userDataPath(...parts) {
@@ -211,6 +214,42 @@ function upsertDownloadRecord(record) {
   return record;
 }
 
+function formatBytesBrief(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${n} B`;
+}
+
+function showDownloadCompleteNotification(record) {
+  if (!notificationsEnabled || !record || record.state !== 'completed') return;
+  try {
+    if (!Notification.isSupported()) return;
+    const sizeText = formatBytesBrief(record.receivedBytes || record.totalBytes);
+    const notif = new Notification({
+      title: 'Download Complete — Velo Browser',
+      body: `${record.filename} (${sizeText}) • Click to open in Velo`,
+      silent: false
+    });
+    notif.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+      sendToRenderer('velo:open-external-target', {
+        kind: 'file',
+        filePath: record.filePath,
+        fileUrl: record.fileUrl,
+        filename: record.filename,
+        mimeType: record.mimeType,
+        mediaType: record.mediaType
+      });
+    });
+    notif.show();
+  } catch {}
+}
+
 // --- Session Ad-Blocker, Media Stream Interceptor & Download Hook ---
 const hookedSessions = new WeakSet();
 const mediaInterceptor = mediaInterceptorLib.createMediaInterceptor({
@@ -265,6 +304,11 @@ function attachSessionHooks(ses) {
       createdAt: Date.now()
     };
     upsertDownloadRecord(record);
+    activeDownloadHandles.set(id, {
+      cancel: () => {
+        try { item.cancel(); } catch {}
+      }
+    });
 
     item.on('updated', (_e, state) => {
       upsertDownloadRecord({
@@ -276,18 +320,22 @@ function attachSessionHooks(ses) {
     });
 
     item.once('done', (_e, state) => {
+      activeDownloadHandles.delete(id);
       let finalSize = item.getReceivedBytes();
       try {
         if (fs.existsSync(savePath)) {
           finalSize = fs.statSync(savePath).size;
         }
       } catch {}
-      upsertDownloadRecord({
+      const doneRec = upsertDownloadRecord({
         ...record,
         receivedBytes: finalSize,
         totalBytes: finalSize || item.getTotalBytes(),
         state: state === 'completed' ? 'completed' : state
       });
+      if (state === 'completed') {
+        showDownloadCompleteNotification(doneRec);
+      }
     });
   });
 }
@@ -515,6 +563,9 @@ app.whenReady().then(() => {
   if (typeof savedState.adBlockEnabled === 'boolean') {
     adBlockEnabled = savedState.adBlockEnabled;
   }
+  if (typeof savedState.notificationsEnabled === 'boolean') {
+    notificationsEnabled = savedState.notificationsEnabled;
+  }
 
   attachSessionHooks(session.defaultSession);
   attachSessionHooks(session.fromPartition('persist:velo-main'));
@@ -543,6 +594,7 @@ ipcMain.handle('state:load', () => {
   const defaults = {
     theme: 'dark',
     adBlockEnabled: true,
+    notificationsEnabled: true,
     searchEngine: 'google',
     appsBarVisible: true,
     bookmarks: [
@@ -562,6 +614,9 @@ ipcMain.handle('state:save', (_event, partial) => {
   const next = { ...current, ...partial };
   if (typeof next.adBlockEnabled === 'boolean') {
     adBlockEnabled = next.adBlockEnabled;
+  }
+  if (typeof next.notificationsEnabled === 'boolean') {
+    notificationsEnabled = next.notificationsEnabled;
   }
   writeJsonAtomic(STATE_DB_PATH(), next);
   return { ok: true };
@@ -586,7 +641,7 @@ ipcMain.handle('streams:clear', (_event, webContentsId) => {
   return { ok: true };
 });
 
-async function executeStreamOrFileDownload({ url, filename, referer, origin, mimeType, webContentsId }) {
+async function executeStreamOrFileDownload({ url, filename, referer, origin, mimeType, webContentsId, silentNotification = false }) {
   if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('data:'))) {
     throw new Error('Only HTTP, HTTPS, or Data URLs can be downloaded.');
   }
@@ -597,6 +652,11 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
     : session.fromPartition('persist:velo-main');
 
   const id = crypto.randomUUID();
+  const ac = new AbortController();
+  activeDownloadHandles.set(id, {
+    cancel: () => ac.abort()
+  });
+
   const downloadsDir = getDownloadsDir();
   const isHls = mediaInterceptorLib.isM3u8UrlOrMime(url, mimeType);
   const baseTitle = sanitizeFilename(filename || (() => {
@@ -634,10 +694,12 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
         saveDir: downloadsDir,
         baseName: baseTitle,
         uniqueDestPath,
+        signal: ac.signal,
         onProgress: ({ receivedBytes, totalBytes, segmentsDone, segmentsTotal }) => {
           upsertDownloadRecord({
             id,
             filename: `${baseTitle} (${segmentsDone}/${segmentsTotal} segments)`,
+            segmentProgress: `${segmentsDone}/${segmentsTotal}`,
             receivedBytes,
             totalBytes,
             state: 'in-progress'
@@ -645,7 +707,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
         }
       });
 
-      return upsertDownloadRecord({
+      const doneRec = upsertDownloadRecord({
         id,
         filename: result.filename,
         filePath: result.filePath,
@@ -658,19 +720,30 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
         state: 'completed',
         createdAt: Date.now()
       });
+      if (!silentNotification) showDownloadCompleteNotification(doneRec);
+      return doneRec;
     } catch (err) {
+      const wasCancelled = ac.signal.aborted || String(err.message || '').toLowerCase().includes('cancel');
       upsertDownloadRecord({
         id,
-        state: 'interrupted',
-        error: err.message
+        state: wasCancelled ? 'cancelled' : 'interrupted',
+        error: wasCancelled ? 'Cancelled' : err.message
       });
       throw err;
+    } finally {
+      activeDownloadHandles.delete(id);
     }
   }
 
-  // Direct MP4 / WebM / Audio / File stream
+  // Direct MP4 / WebM / Audio / Image / PDF / File stream
   const hasExt = /\.[a-z0-9]{2,5}$/i.test(baseTitle);
   const extFromFmt = (() => {
+    const m = String(mimeType || '').toLowerCase();
+    if (m === 'application/pdf') return '.pdf';
+    if (m === 'image/png') return '.png';
+    if (m === 'image/webp') return '.webp';
+    if (m === 'image/gif') return '.gif';
+    if (m.startsWith('image/')) return '.jpg';
     const fmt = mediaInterceptorLib.classifyStreamFormat(url, mimeType);
     if (fmt === 'webm') return '.webm';
     if (fmt === 'mkv') return '.mkv';
@@ -699,7 +772,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
     if (url.startsWith('data:')) {
       const { buffer, contentType } = await fetchBufferWithSession(url, referer);
       fs.writeFileSync(savePath, buffer);
-      return upsertDownloadRecord({
+      const doneRec = upsertDownloadRecord({
         id,
         filename: path.basename(savePath),
         filePath: savePath,
@@ -712,6 +785,8 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
         state: 'completed',
         createdAt: Date.now()
       });
+      if (!silentNotification) showDownloadCompleteNotification(doneRec);
+      return doneRec;
     }
 
     const result = await mediaInterceptorLib.downloadDirectStream({
@@ -720,6 +795,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
       referer,
       origin,
       savePath,
+      signal: ac.signal,
       onProgress: ({ receivedBytes, totalBytes }) => {
         upsertDownloadRecord({
           id,
@@ -730,7 +806,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
       }
     });
 
-    return upsertDownloadRecord({
+    const doneRec = upsertDownloadRecord({
       id,
       filename: result.filename,
       filePath: result.filePath,
@@ -743,6 +819,106 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
       state: 'completed',
       createdAt: Date.now()
     });
+    if (!silentNotification) showDownloadCompleteNotification(doneRec);
+    return doneRec;
+  } catch (err) {
+    const wasCancelled = ac.signal.aborted || String(err.message || '').toLowerCase().includes('cancel');
+    upsertDownloadRecord({
+      id,
+      state: wasCancelled ? 'cancelled' : 'interrupted',
+      error: wasCancelled ? 'Cancelled' : err.message
+    });
+    throw err;
+  } finally {
+    activeDownloadHandles.delete(id);
+  }
+}
+
+async function executeImageFormatDownload({ url, referer, format, suggestedName, silentNotification = false }) {
+  const id = crypto.randomUUID();
+  const fmt = String(format || 'original').toLowerCase();
+  const baseName = sanitizeFilename(suggestedName || `velo_image_${Date.now()}`).replace(/\.[^.]+$/, '');
+
+  upsertDownloadRecord({
+    id,
+    filename: `${baseName}.${fmt === 'original' ? 'img' : fmt}`,
+    filePath: '',
+    fileUrl: '',
+    url,
+    mimeType: fmt === 'pdf' ? 'application/pdf' : 'image/jpeg',
+    mediaType: fmt === 'pdf' ? 'pdf' : 'image',
+    receivedBytes: 0,
+    totalBytes: 0,
+    state: 'in-progress',
+    createdAt: Date.now()
+  });
+
+  try {
+    const { buffer, contentType } = await fetchBufferWithSession(url, referer);
+    const downloadsDir = getDownloadsDir();
+
+    let outBuffer = buffer;
+    let ext = '.jpg';
+    let outMime = contentType || 'image/jpeg';
+
+    if (fmt === 'original') {
+      if (contentType.includes('png')) { ext = '.png'; outMime = 'image/png'; }
+      else if (contentType.includes('webp')) { ext = '.webp'; outMime = 'image/webp'; }
+      else if (contentType.includes('gif')) { ext = '.gif'; outMime = 'image/gif'; }
+      else if (contentType.includes('svg')) { ext = '.svg'; outMime = 'image/svg+xml'; }
+      else { ext = '.jpg'; outMime = 'image/jpeg'; }
+    } else if (fmt === 'png') {
+      const img = nativeImage.createFromBuffer(buffer);
+      if (img.isEmpty()) throw new Error('Unable to decode image for PNG conversion.');
+      outBuffer = img.toPNG();
+      ext = '.png';
+      outMime = 'image/png';
+    } else if (fmt === 'jpeg' || fmt === 'jpg') {
+      const img = nativeImage.createFromBuffer(buffer);
+      if (img.isEmpty()) throw new Error('Unable to decode image for JPEG conversion.');
+      outBuffer = img.toJPEG(95);
+      ext = '.jpg';
+      outMime = 'image/jpeg';
+    } else if (fmt === 'webp') {
+      if (contentType.includes('webp')) {
+        outBuffer = buffer;
+      } else {
+        outBuffer = await convertImageBufferToWebp(buffer, contentType);
+      }
+      ext = '.webp';
+      outMime = 'image/webp';
+    } else if (fmt === 'pdf') {
+      const safeMime = (contentType || 'image/png').split(';')[0];
+      const dataUri = `data:${safeMime};base64,${buffer.toString('base64')}`;
+      const html = `<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;}
+        img{max-width:100%;max-height:100vh;object-fit:contain;}
+      </style></head><body><img src="${dataUri}" /></body></html>`;
+      outBuffer = await renderHtmlToPdfBuffer(html, 'A4');
+      ext = '.pdf';
+      outMime = 'application/pdf';
+    } else {
+      throw new Error(`Unsupported target format: ${fmt}`);
+    }
+
+    const savePath = uniqueDestPath(downloadsDir, `${baseName}${ext}`);
+    fs.writeFileSync(savePath, outBuffer);
+
+    const doneRec = upsertDownloadRecord({
+      id,
+      filename: path.basename(savePath),
+      filePath: savePath,
+      fileUrl: pathToFileURL(savePath).href,
+      url,
+      mimeType: outMime,
+      mediaType: classifyMediaType(outMime),
+      receivedBytes: outBuffer.length,
+      totalBytes: outBuffer.length,
+      state: 'completed',
+      createdAt: Date.now()
+    });
+    if (!silentNotification) showDownloadCompleteNotification(doneRec);
+    return doneRec;
   } catch (err) {
     upsertDownloadRecord({
       id,
@@ -761,72 +937,105 @@ ipcMain.handle('streams:download', async (_event, payload) => {
   return executeStreamOrFileDownload(payload || {});
 });
 
-ipcMain.handle('downloads:image-format', async (_event, { url, referer, format, suggestedName }) => {
-  const fmt = String(format || 'original').toLowerCase();
-  const { buffer, contentType } = await fetchBufferWithSession(url, referer);
-  const downloadsDir = getDownloadsDir();
-  const baseName = sanitizeFilename(suggestedName || `velo_image_${Date.now()}`).replace(/\.[^.]+$/, '');
+ipcMain.handle('downloads:image-format', async (_event, payload) => {
+  return executeImageFormatDownload(payload || {});
+});
 
-  let outBuffer = buffer;
-  let ext = '.jpg';
-  let outMime = contentType || 'image/jpeg';
+ipcMain.handle('downloads:batch', async (_event, { videos = [], images = [], imageFormat = 'original', referer = '', webContentsId = null } = {}) => {
+  const tasks = [];
+  const seen = new Set();
 
-  if (fmt === 'original') {
-    if (contentType.includes('png')) { ext = '.png'; outMime = 'image/png'; }
-    else if (contentType.includes('webp')) { ext = '.webp'; outMime = 'image/webp'; }
-    else if (contentType.includes('gif')) { ext = '.gif'; outMime = 'image/gif'; }
-    else if (contentType.includes('svg')) { ext = '.svg'; outMime = 'image/svg+xml'; }
-    else { ext = '.jpg'; outMime = 'image/jpeg'; }
-  } else if (fmt === 'png') {
-    const img = nativeImage.createFromBuffer(buffer);
-    if (img.isEmpty()) throw new Error('Unable to decode image for PNG conversion.');
-    outBuffer = img.toPNG();
-    ext = '.png';
-    outMime = 'image/png';
-  } else if (fmt === 'jpeg' || fmt === 'jpg') {
-    const img = nativeImage.createFromBuffer(buffer);
-    if (img.isEmpty()) throw new Error('Unable to decode image for JPEG conversion.');
-    outBuffer = img.toJPEG(95);
-    ext = '.jpg';
-    outMime = 'image/jpeg';
-  } else if (fmt === 'webp') {
-    if (contentType.includes('webp')) {
-      outBuffer = buffer;
-    } else {
-      outBuffer = await convertImageBufferToWebp(buffer, contentType);
-    }
-    ext = '.webp';
-    outMime = 'image/webp';
-  } else if (fmt === 'pdf') {
-    const safeMime = (contentType || 'image/png').split(';')[0];
-    const dataUri = `data:${safeMime};base64,${buffer.toString('base64')}`;
-    const html = `<!doctype html><html><head><style>
-      html,body{margin:0;padding:0;background:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;}
-      img{max-width:100%;max-height:100vh;object-fit:contain;}
-    </style></head><body><img src="${dataUri}" /></body></html>`;
-    outBuffer = await renderHtmlToPdfBuffer(html, 'A4');
-    ext = '.pdf';
-    outMime = 'application/pdf';
-  } else {
-    throw new Error(`Unsupported target format: ${fmt}`);
+  for (const vid of (Array.isArray(videos) ? videos : [])) {
+    if (!vid || !vid.url || seen.has(vid.url)) continue;
+    seen.add(vid.url);
+    tasks.push(() => executeStreamOrFileDownload({
+      url: vid.url,
+      filename: vid.filename || vid.label || '',
+      referer: vid.referer || referer,
+      origin: vid.origin || '',
+      mimeType: vid.mimeType || '',
+      webContentsId: vid.webContentsId || webContentsId,
+      silentNotification: true
+    }));
   }
 
-  const savePath = uniqueDestPath(downloadsDir, `${baseName}${ext}`);
-  fs.writeFileSync(savePath, outBuffer);
+  for (const img of (Array.isArray(images) ? images : [])) {
+    if (!img || !img.url || seen.has(img.url)) continue;
+    seen.add(img.url);
+    tasks.push(() => executeImageFormatDownload({
+      url: img.url,
+      referer: img.referer || referer,
+      format: imageFormat || 'original',
+      suggestedName: img.alt || `velo_image_${Date.now()}`,
+      silentNotification: true
+    }));
+  }
 
-  return upsertDownloadRecord({
-    id: crypto.randomUUID(),
-    filename: path.basename(savePath),
-    filePath: savePath,
-    fileUrl: pathToFileURL(savePath).href,
-    url,
-    mimeType: outMime,
-    mediaType: classifyMediaType(outMime),
-    receivedBytes: outBuffer.length,
-    totalBytes: outBuffer.length,
-    state: 'completed',
-    createdAt: Date.now()
+  if (!tasks.length) {
+    return { queued: 0, completed: 0, failed: 0 };
+  }
+
+  // Run batch simultaneously with a concurrency pool of 4 workers
+  let completed = 0;
+  let failed = 0;
+  let lastCompletedRecord = null;
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
+    while (cursor < tasks.length) {
+      const idx = cursor++;
+      try {
+        const rec = await tasks[idx]();
+        completed += 1;
+        lastCompletedRecord = rec;
+      } catch {
+        failed += 1;
+      }
+    }
   });
+
+  await Promise.all(workers);
+
+  if (completed > 0 && notificationsEnabled) {
+    try {
+      if (Notification.isSupported()) {
+        const notif = new Notification({
+          title: 'Batch Download Complete — Velo Browser',
+          body: `Saved ${completed} file(s) to Downloads\\Velo${failed ? ` (${failed} failed)` : ''}. Click to view.`
+        });
+        notif.on('click', () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+          }
+          if (lastCompletedRecord) {
+            sendToRenderer('velo:open-external-target', {
+              kind: 'file',
+              filePath: lastCompletedRecord.filePath,
+              fileUrl: lastCompletedRecord.fileUrl,
+              filename: lastCompletedRecord.filename,
+              mimeType: lastCompletedRecord.mimeType,
+              mediaType: lastCompletedRecord.mediaType
+            });
+          }
+        });
+        notif.show();
+      }
+    } catch {}
+  }
+
+  return { queued: tasks.length, completed, failed };
+});
+
+ipcMain.handle('downloads:cancel', (_event, id) => {
+  const handle = activeDownloadHandles.get(id);
+  if (handle) {
+    handle.cancel();
+    activeDownloadHandles.delete(id);
+  }
+  const list = loadDownloads().filter((d) => d.id !== id);
+  writeJsonAtomic(DOWNLOADS_DB_PATH(), list);
+  sendToRenderer('velo:download-updated', { id, state: 'cancelled' });
+  return { ok: true };
 });
 
 ipcMain.handle('downloads:open-external', async (_event, filePath) => {
@@ -846,6 +1055,11 @@ ipcMain.handle('downloads:show-in-folder', (_event, filePath) => {
 });
 
 ipcMain.handle('downloads:delete', (_event, id) => {
+  const handle = activeDownloadHandles.get(id);
+  if (handle) {
+    handle.cancel();
+    activeDownloadHandles.delete(id);
+  }
   const list = loadDownloads();
   const target = list.find((d) => d.id === id);
   if (target && target.filePath && fs.existsSync(target.filePath)) {

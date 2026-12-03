@@ -4,9 +4,11 @@ import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -20,6 +22,7 @@ class VeloNotificationManager(private val context: Context) {
         const val CHANNEL_SYNC = "velo_sync_alerts"
         const val CHANNEL_SECURITY = "velo_security_alerts"
         const val CHANNEL_OFFLINE = "velo_offline_ready"
+        const val CHANNEL_DOWNLOADS = "velo_downloads_complete"
     }
 
     init {
@@ -30,6 +33,14 @@ class VeloNotificationManager(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
+
+            val downloadsChannel = NotificationChannel(
+                CHANNEL_DOWNLOADS,
+                "Downloads",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Completion alerts for downloaded files with 1-tap Open in Velo and Share actions."
+            }
 
             val syncChannel = NotificationChannel(
                 CHANNEL_SYNC,
@@ -55,7 +66,9 @@ class VeloNotificationManager(private val context: Context) {
                 description = "Notifications when web pages are archived for offline access."
             }
 
-            manager.createNotificationChannels(listOf(syncChannel, securityChannel, offlineChannel))
+            manager.createNotificationChannels(
+                listOf(downloadsChannel, syncChannel, securityChannel, offlineChannel)
+            )
         }
     }
 
@@ -67,6 +80,111 @@ class VeloNotificationManager(private val context: Context) {
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             true
+        }
+    }
+
+    /**
+     * Posts a rich Android system notification when a file finishes downloading.
+     * - Tapping the notification body or "Open in Velo" fires ACTION_VIEW targeted at Velo Browser's
+     *   registered intent filters (PDF, MP4/Video, JPEG/PNG/Image, Audio) with read-URI permission,
+     *   or opens a compatible external viewer for archives/APKs/other files.
+     * - Tapping "Share" launches the Android share sheet directly with the file's content URI.
+     */
+    fun notifyDownloadComplete(
+        downloadKey: String,
+        title: String,
+        mimeType: String,
+        byteSize: Long,
+        contentUri: Uri?,
+        savedToGallery: Boolean = false
+    ) {
+        if (!hasNotificationPermission()) return
+
+        val safeMime = mimeType.ifBlank { "*/*" }
+        val lowerMime = safeMime.lowercase()
+        val handledByVeloIntentFilter = lowerMime == "application/pdf" ||
+            lowerMime.startsWith("video/") ||
+            lowerMime.startsWith("image/") ||
+            lowerMime.startsWith("audio/")
+
+        val baseRequestCode = 20000 + (downloadKey.hashCode() and 0x7FFF)
+
+        val openIntent = if (contentUri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, safeMime)
+                clipData = ClipData.newRawUri(title, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (handledByVeloIntentFilter) {
+                    // Explicitly route through Velo Browser's registered ACTION_VIEW intent filters
+                    setPackage(context.packageName)
+                }
+            }
+        } else {
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        }
+
+        val openPendingIntent = PendingIntent.getActivity(
+            context,
+            baseRequestCode,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val sizeLabel = when {
+            byteSize >= 1024L * 1024L -> "${"%.1f".format(byteSize / (1024.0 * 1024.0))} MB"
+            byteSize > 0L -> "${(byteSize / 1024L).coerceAtLeast(1L)} KB"
+            else -> "Saved"
+        }
+        val locationLabel = if (savedToGallery) "Downloads/Velo & Gallery" else "Downloads/Velo"
+        val bodyText = "$sizeLabel • $locationLabel • Tap to open in Velo"
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOADS)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Download complete: $title")
+            .setContentText(bodyText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$sizeLabel • Saved to $locationLabel"))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setContentIntent(openPendingIntent)
+            .addAction(
+                android.R.drawable.ic_menu_view,
+                if (handledByVeloIntentFilter) "Open in Velo" else "Open",
+                openPendingIntent
+            )
+
+        if (contentUri != null) {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = safeMime
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                clipData = ClipData.newRawUri(title, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooserIntent = Intent.createChooser(sendIntent, "Share $title").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val sharePendingIntent = PendingIntent.getActivity(
+                context,
+                baseRequestCode + 1,
+                chooserIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                android.R.drawable.ic_menu_share,
+                "Share",
+                sharePendingIntent
+            )
+        }
+
+        try {
+            NotificationManagerCompat.from(context).notify(baseRequestCode, builder.build())
+        } catch (_: SecurityException) {
+            // Permission revoked at runtime
         }
     }
 

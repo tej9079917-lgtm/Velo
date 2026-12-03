@@ -112,6 +112,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.browser.ActiveOverlay
 import com.example.browser.BrowserTab
+import com.example.browser.DownloadTransferStatus
 import com.example.browser.ExternalOpenRequest
 import com.example.browser.FocusSessionState
 import com.example.browser.ImageDownloadFormat
@@ -176,7 +177,22 @@ fun BrowserMainScreen(
     val detectedVideos by viewModel.detectedVideosForActiveTab.collectAsStateWithLifecycle()
     val detectedImages by viewModel.detectedImagesForActiveTab.collectAsStateWithLifecycle()
     val downloadedMedia by viewModel.downloadedMedia.collectAsStateWithLifecycle()
-    val activeDownload by viewModel.activeDownload.collectAsStateWithLifecycle()
+    val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
+    val ongoingDownloads = remember(activeDownloads) {
+        activeDownloads.filter {
+            it.status != DownloadTransferStatus.FAILED && it.status != DownloadTransferStatus.SUCCESSFUL
+        }
+    }
+    val aggregateDownloadFraction = remember(ongoingDownloads) {
+        val determinate = ongoingDownloads.filter { it.totalBytes > 0L }
+        if (determinate.isNotEmpty()) {
+            val dl = determinate.sumOf { it.downloadedBytes }
+            val tot = determinate.sumOf { it.totalBytes }
+            if (tot > 0L) (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else -1f
+        } else {
+            -1f
+        }
+    }
     val downloaderInitialTab by viewModel.downloaderInitialTab.collectAsStateWithLifecycle()
     val videoPlayerRequest by viewModel.videoPlayerRequest.collectAsStateWithLifecycle()
     val imageViewerRequest by viewModel.imageViewerRequest.collectAsStateWithLifecycle()
@@ -195,7 +211,22 @@ fun BrowserMainScreen(
     val backgroundAudioActive by viewModel.backgroundAudioActive.collectAsStateWithLifecycle()
 
     var hasPublicStorageAccess by remember { mutableStateOf(viewModel.hasPublicStorageAccess()) }
+    var hasNotificationPermission by remember { mutableStateOf(viewModel.hasNotificationPermission()) }
+    var promptedNotificationsOnce by remember { mutableStateOf(false) }
     var pendingDownloadAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted || viewModel.hasNotificationPermission()
+        if (hasNotificationPermission) {
+            viewModel.showTransientBanner("Download completion alerts enabled.")
+        }
+        val queued = pendingDownloadAction
+        pendingDownloadAction = null
+        queued?.invoke()
+    }
+
     val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -218,12 +249,29 @@ fun BrowserMainScreen(
         }
     }
 
+    fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !viewModel.hasNotificationPermission()) {
+            promptedNotificationsOnce = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            hasNotificationPermission = true
+        }
+    }
+
     fun runWithStoragePermission(action: () -> Unit) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !viewModel.hasPublicStorageAccess()) {
             pendingDownloadAction = action
             legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !viewModel.hasNotificationPermission() &&
+            !promptedNotificationsOnce
+        ) {
+            promptedNotificationsOnce = true
+            pendingDownloadAction = action
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             hasPublicStorageAccess = true
+            hasNotificationPermission = viewModel.hasNotificationPermission()
             action()
         }
     }
@@ -650,7 +698,7 @@ fun BrowserMainScreen(
                                 }
                             }
 
-                            // Direct 1-Tap Downloads Manager Button (shows live spinner when downloading or file count badge)
+                            // Direct 1-Tap Downloads Manager Button (shows live progress when downloading or file count badge)
                             Box(
                                 modifier = Modifier.size(48.dp),
                                 contentAlignment = Alignment.Center
@@ -658,6 +706,7 @@ fun BrowserMainScreen(
                                 IconButton(
                                     onClick = {
                                         hasPublicStorageAccess = viewModel.hasPublicStorageAccess()
+                                        hasNotificationPermission = viewModel.hasNotificationPermission()
                                         if (activeTab.url.startsWith("http")) {
                                             webViewManager.scanPageForVideos(activeTab.id)
                                             webViewManager.scanPageForImages(activeTab.id)
@@ -666,12 +715,21 @@ fun BrowserMainScreen(
                                     },
                                     modifier = Modifier.size(48.dp).testTag("top_downloads_button")
                                 ) {
-                                    if (activeDownload != null) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            strokeWidth = 2.2.dp,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                    if (ongoingDownloads.isNotEmpty()) {
+                                        if (aggregateDownloadFraction >= 0f) {
+                                            CircularProgressIndicator(
+                                                progress = { aggregateDownloadFraction },
+                                                modifier = Modifier.size(22.dp),
+                                                strokeWidth = 2.4.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(22.dp),
+                                                strokeWidth = 2.4.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
                                     } else {
                                         Icon(
                                             imageVector = Icons.Default.Download,
@@ -681,7 +739,24 @@ fun BrowserMainScreen(
                                         )
                                     }
                                 }
-                                if (activeDownload == null && downloadedMedia.isNotEmpty()) {
+                                if (ongoingDownloads.isNotEmpty()) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 6.dp, end = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = ongoingDownloads.size.coerceAtMost(99).toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                } else if (downloadedMedia.isNotEmpty()) {
                                     Surface(
                                         color = ShieldEmerald,
                                         shape = CircleShape,
@@ -1274,7 +1349,7 @@ fun BrowserMainScreen(
                     val hasWebPage = activeTab.url.startsWith("http://", ignoreCase = true) ||
                         activeTab.url.startsWith("https://", ignoreCase = true)
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = hasWebPage || detectedVideos.isNotEmpty() || activeDownload != null,
+                        visible = hasWebPage || detectedVideos.isNotEmpty() || ongoingDownloads.isNotEmpty(),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(end = 16.dp, bottom = if (statusBanner != null) 62.dp else 16.dp)
@@ -1288,12 +1363,13 @@ fun BrowserMainScreen(
                                 .height(48.dp)
                                 .clickable {
                                     hasPublicStorageAccess = viewModel.hasPublicStorageAccess()
+                                    hasNotificationPermission = viewModel.hasNotificationPermission()
                                     if (activeTab.url.startsWith("http")) {
                                         webViewManager.scanPageForVideos(activeTab.id)
                                         webViewManager.scanPageForImages(activeTab.id)
                                     }
                                     val targetTab = when {
-                                        activeDownload != null -> 0
+                                        ongoingDownloads.isNotEmpty() -> 0
                                         detectedVideos.isNotEmpty() -> 1
                                         detectedImages.isNotEmpty() -> 2
                                         else -> 0
@@ -1307,15 +1383,34 @@ fun BrowserMainScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                if (activeDownload != null) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary
-                                    )
-                                    val pct = ((activeDownload?.fraction ?: -1f) * 100f).toInt()
+                                if (ongoingDownloads.isNotEmpty()) {
+                                    if (aggregateDownloadFraction >= 0f) {
+                                        CircularProgressIndicator(
+                                            progress = { aggregateDownloadFraction },
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                    val pct = if (aggregateDownloadFraction >= 0f) {
+                                        (aggregateDownloadFraction * 100f).toInt()
+                                    } else {
+                                        -1
+                                    }
+                                    val labelText = when {
+                                        ongoingDownloads.size > 1 && pct >= 0 -> "Downloading (${ongoingDownloads.size}) • $pct%"
+                                        ongoingDownloads.size > 1 -> "Downloading (${ongoingDownloads.size})..."
+                                        pct >= 0 -> "Downloading $pct%"
+                                        else -> "Downloading..."
+                                    }
                                     Text(
-                                        text = if (pct >= 0) "Downloading $pct%" else "Downloading...",
+                                        text = labelText,
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1570,6 +1665,7 @@ fun BrowserMainScreen(
                     onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                     onOpenVideoDownloader = {
                         hasPublicStorageAccess = viewModel.hasPublicStorageAccess()
+                        hasNotificationPermission = viewModel.hasNotificationPermission()
                         if (activeTab.url.startsWith("http")) {
                             webViewManager.scanPageForVideos(activeTab.id)
                             webViewManager.scanPageForImages(activeTab.id)
@@ -1827,11 +1923,13 @@ fun BrowserMainScreen(
                 ActiveOverlay.VIDEO_DOWNLOADER -> VideoDownloaderSheet(
                     initialTab = downloaderInitialTab,
                     hasStorageAccess = hasPublicStorageAccess,
+                    hasNotificationPermission = hasNotificationPermission,
                     detectedVideos = detectedVideos,
                     detectedImages = detectedImages,
                     downloadedVideos = downloadedMedia,
-                    activeDownload = activeDownload,
+                    activeDownloads = activeDownloads,
                     onRequestStoragePermission = { requestLegacyStorageIfNeeded() },
+                    onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
                     onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
                     onRescanPage = {
                         webViewManager.scanPageForVideos(activeTab.id)
@@ -1853,7 +1951,18 @@ fun BrowserMainScreen(
                             viewModel.downloadImageInFormat(url, title, fmt)
                         }
                     },
-                    onCancelDownload = { viewModel.cancelVideoDownload() },
+                    onDownloadAllMedia = { videos, images ->
+                        runWithStoragePermission {
+                            viewModel.downloadAllDetectedMedia(videos, images)
+                        }
+                    },
+                    onCancelDownload = { transferId -> viewModel.cancelDownload(transferId) },
+                    onRetryDownload = { transfer ->
+                        runWithStoragePermission {
+                            viewModel.retryFailedDownload(transfer)
+                        }
+                    },
+                    onDismissFailedDownload = { transferId -> viewModel.dismissFailedDownload(transferId) },
                     onPlayStream = { media ->
                         viewModel.openVideoPlayer(
                             request = VideoPlayerRequest(
@@ -1872,21 +1981,7 @@ fun BrowserMainScreen(
                         viewModel.shareDownloadedItem(item)
                     },
                     onHideDownloadedInVault = { item ->
-                        val lowerMime = item.mimeType.lowercase()
-                        val fmt = item.formatLabel.uppercase()
-                        val mediaType = when {
-                            lowerMime == "application/pdf" || fmt == "PDF" -> SecretMediaType.PDF
-                            lowerMime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "IMAGE") -> SecretMediaType.IMAGE
-                            lowerMime.startsWith("audio/") || fmt in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AUDIO") -> SecretMediaType.AUDIO
-                            else -> SecretMediaType.VIDEO
-                        }
-                        viewModel.hideLocalFileInSecretVault(
-                            filePath = item.localPath,
-                            displayName = item.title,
-                            type = mediaType,
-                            mimeType = item.mimeType,
-                            onOriginalHidden = { viewModel.deleteDownloadedMedia(item) }
-                        )
+                        viewModel.hideDownloadedItemInVault(item)
                     },
                     onDeleteDownloaded = { viewModel.deleteDownloadedMedia(it) },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }

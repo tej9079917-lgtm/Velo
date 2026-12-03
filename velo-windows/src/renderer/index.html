@@ -54,7 +54,10 @@
           <span>Media</span>
           <span id="media-count" class="badge">0</span>
         </button>
-        <button id="btn-downloads" class="pill-btn" title="Downloads (Ctrl+J)">Downloads</button>
+        <button id="btn-downloads" class="pill-btn" title="Downloads (Ctrl+J)">
+          <span>Downloads</span>
+          <span id="downloads-badge" class="badge hidden">0</span>
+        </button>
         <button id="btn-pdf-tools" class="pill-btn" title="PDF Viewer & Converter">PDF</button>
         <button id="btn-speedtest" class="pill-btn" title="Built-in Internet Speed Test">Speed</button>
         <button id="btn-pw-vault" class="pill-btn" title="3-Layer Encrypted Password Vault">Passwords</button>
@@ -149,6 +152,7 @@
             <p class="modal-sub">Automatically detected videos, audio streams, and full-resolution images on this page</p>
           </div>
           <div class="header-actions">
+            <button id="btn-download-all-media" class="primary-btn hidden" title="Queue all detected videos and full-size images simultaneously">Download All (0)</button>
             <button id="btn-rescan-media" class="small-btn">Rescan Page</button>
             <button class="icon-btn modal-close" data-close="modal-media">&times;</button>
           </div>
@@ -166,9 +170,15 @@
             <input id="manual-media-url" type="text" class="text-input flex-1" placeholder="Or paste any direct video/image/file URL to download..." />
             <button id="btn-download-manual" class="primary-btn">Download URL</button>
           </div>
-          <h3 class="section-label">Videos &amp; Audio Streams</h3>
+          <div class="section-header-row">
+            <h3 class="section-label" style="margin:0;">Videos &amp; Audio Streams</h3>
+            <button id="btn-download-all-videos" class="small-btn hidden">Download All Videos</button>
+          </div>
           <div id="detected-videos-list" class="item-list"></div>
-          <h3 class="section-label">Full-Size Images on Page</h3>
+          <div class="section-header-row">
+            <h3 class="section-label" style="margin:0;">Full-Size Images on Page</h3>
+            <button id="btn-download-all-images" class="small-btn hidden">Download All Images</button>
+          </div>
           <div id="detected-images-grid" class="media-images-grid"></div>
         </div>
       </div>
@@ -179,8 +189,8 @@
       <div class="modal-window wide-modal">
         <div class="modal-header">
           <div>
-            <h2>Downloads</h2>
-            <p class="modal-sub">Saved directly to your Windows Downloads\Velo folder</p>
+            <h2>Downloads Manager</h2>
+            <p class="modal-sub">Live progress tracking &bull; Saved directly to Windows Downloads\Velo</p>
           </div>
           <div class="header-actions">
             <button id="btn-open-downloads-folder" class="small-btn">Open Folder</button>
@@ -188,6 +198,33 @@
           </div>
         </div>
         <div class="modal-body">
+          <div id="active-downloads-section" class="hidden">
+            <div class="section-header-row" style="margin-top:0;">
+              <h3 id="active-downloads-title" class="section-label" style="margin:0;">Downloading Now</h3>
+              <span class="status-pill status-running">LIVE PROGRESS</span>
+            </div>
+            <div id="active-downloads-list" class="item-list"></div>
+          </div>
+
+          <div class="downloads-toolbar">
+            <div class="filter-pills" id="downloads-filter-bar">
+              <button class="filter-chip active" data-dl-filter="all">All (0)</button>
+              <button class="filter-chip" data-dl-filter="video">Video (0)</button>
+              <button class="filter-chip" data-dl-filter="image">Image (0)</button>
+              <button class="filter-chip" data-dl-filter="pdf">PDF (0)</button>
+              <button class="filter-chip" data-dl-filter="other">Other (0)</button>
+            </div>
+            <div class="inline-row">
+              <label for="downloads-sort-select" class="field-label">Sort:</label>
+              <select id="downloads-sort-select" class="select-input">
+                <option value="date-desc">Newest First</option>
+                <option value="date-asc">Oldest First</option>
+                <option value="name-asc">Name (A–Z)</option>
+                <option value="size-desc">Largest First</option>
+              </select>
+            </div>
+          </div>
+
           <div id="downloads-list" class="item-list"></div>
         </div>
       </div>
@@ -409,6 +446,13 @@
               <p class="modal-sub">Quick access to Instagram, WhatsApp, Spotify, Netflix &amp; Prime</p>
             </div>
             <input id="setting-appsbar" type="checkbox" checked />
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Desktop Download Notifications</strong>
+              <p class="modal-sub">Show a Windows alert when downloads complete — click to open in Velo</p>
+            </div>
+            <input id="setting-notifications" type="checkbox" checked />
           </div>
           <div class="setting-row">
             <div>

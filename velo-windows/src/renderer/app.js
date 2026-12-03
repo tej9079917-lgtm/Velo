@@ -8,6 +8,7 @@
   const state = {
     theme: 'dark',
     adBlockEnabled: true,
+    notificationsEnabled: true,
     searchEngine: 'google',
     appsBarVisible: true,
     totalBlockedCount: 0,
@@ -17,6 +18,8 @@
     activeTabId: null,
     splitOpen: false,
     downloads: [],
+    downloadsFilter: 'all',
+    downloadsSort: 'date-desc',
     detectedMedia: { videos: [], images: [] },
     interceptedStreams: [],
     imageViewer: { filePath: null, scale: 1, rotation: 0 },
@@ -89,6 +92,7 @@
     velo.saveState({
       theme: state.theme,
       adBlockEnabled: state.adBlockEnabled,
+      notificationsEnabled: state.notificationsEnabled,
       searchEngine: state.searchEngine,
       appsBarVisible: state.appsBarVisible,
       bookmarks: state.bookmarks,
@@ -101,6 +105,9 @@
     $('apps-bar').classList.toggle('hidden', !state.appsBarVisible);
     $('setting-adblock').checked = state.adBlockEnabled;
     $('setting-appsbar').checked = state.appsBarVisible;
+    if ($('setting-notifications')) {
+      $('setting-notifications').checked = state.notificationsEnabled;
+    }
     $('setting-search-engine').value = state.searchEngine;
     const shieldBtn = $('btn-shield');
     shieldBtn.classList.toggle('shield-on', state.adBlockEnabled);
@@ -614,6 +621,25 @@
     clearChildren(vList);
 
     const mergedVideos = getMergedVideoStreams();
+    const images = state.detectedMedia.images || [];
+    const totalDetected = mergedVideos.length + images.length;
+
+    const dlAllBtn = $('btn-download-all-media');
+    if (dlAllBtn) {
+      dlAllBtn.classList.toggle('hidden', totalDetected === 0);
+      dlAllBtn.textContent = `Download All (${totalDetected})`;
+    }
+    const dlAllVideosBtn = $('btn-download-all-videos');
+    if (dlAllVideosBtn) {
+      dlAllVideosBtn.classList.toggle('hidden', mergedVideos.length < 2);
+      dlAllVideosBtn.textContent = `Download All Videos (${mergedVideos.length})`;
+    }
+    const dlAllImagesBtn = $('btn-download-all-images');
+    if (dlAllImagesBtn) {
+      dlAllImagesBtn.classList.toggle('hidden', images.length < 2);
+      dlAllImagesBtn.textContent = `Download All Images (${images.length})`;
+    }
+
     if (!mergedVideos.length) {
       vList.appendChild(el('div', {
         className: 'empty-state',
@@ -629,7 +655,7 @@
           el('div', { className: 'list-card-actions' }, [
             el('button', {
               className: 'primary-btn',
-              text: vid.streamType === 'hls' ? 'Download Stream' : 'Download Video',
+              text: vid.format === 'm3u8' ? 'Download Stream' : 'Download Video',
               onClick: async () => {
                 try {
                   await triggerStreamDownload(vid);
@@ -645,10 +671,10 @@
 
     const iGrid = $('detected-images-grid');
     clearChildren(iGrid);
-    if (!state.detectedMedia.images.length) {
+    if (!images.length) {
       iGrid.appendChild(el('div', { className: 'empty-state', text: 'No full-size images detected on this page.' }));
     } else {
-      for (const img of state.detectedMedia.images) {
+      for (const img of images) {
         const preview = el('img', { src: img.url, alt: img.alt || 'Image' });
         iGrid.appendChild(el('div', { className: 'media-img-card' }, [
           preview,
@@ -682,22 +708,257 @@
     }
   }
 
-  // --- Downloads Manager ---
+  async function triggerBatchDownload(videos, images) {
+    const total = (videos?.length || 0) + (images?.length || 0);
+    if (!total) {
+      toast('No detected media files to download.');
+      return;
+    }
+    const tab = getActiveTab();
+    const imageFormat = $('image-format-select') ? $('image-format-select').value : 'original';
+    closeModal('modal-media');
+    await refreshDownloads();
+    openModal('modal-downloads');
+    toast(`Queued ${total} file(s) simultaneously to Downloads\\Velo...`);
+    try {
+      const res = await velo.downloadAllMedia({
+        videos: videos || [],
+        images: images || [],
+        imageFormat,
+        referer: tab ? tab.url : '',
+        webContentsId: getActiveWebContentsId()
+      });
+      await refreshDownloads();
+      if (res && res.completed > 0) {
+        toast(`Completed ${res.completed}/${res.queued} download(s) in Downloads\\Velo`);
+      } else if (res && res.failed > 0) {
+        toast(`Batch finished with ${res.failed} failed download(s).`);
+      }
+    } catch (err) {
+      toast(`Batch download error: ${err.message}`);
+    }
+  }
+
+  // --- Downloads Manager (Live Progress + Type Filters + Date Sorting) ---
+  function classifyDownloadCategory(record) {
+    const type = String(record.mediaType || '').toLowerCase();
+    const mime = String(record.mimeType || '').toLowerCase();
+    const name = String(record.filename || '').toLowerCase();
+    if (type === 'pdf' || mime === 'application/pdf' || name.endsWith('.pdf')) return 'pdf';
+    if (type === 'video' || mime.startsWith('video/') || /\.(mp4|webm|mkv|mov|avi|m4v|ts)$/.test(name)) return 'video';
+    if (type === 'image' || mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|svg)$/.test(name)) return 'image';
+    return 'other';
+  }
+
+  function formatDownloadDate(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  function updateDownloadsNavBadge() {
+    const badge = $('downloads-badge');
+    if (!badge) return;
+    const active = state.downloads.filter((d) => d.state === 'in-progress');
+    if (active.length > 0) {
+      const det = active.filter((d) => Number(d.totalBytes) > 0);
+      let label = String(active.length);
+      if (det.length > 0) {
+        const rec = det.reduce((acc, d) => acc + (Number(d.receivedBytes) || 0), 0);
+        const tot = det.reduce((acc, d) => acc + (Number(d.totalBytes) || 0), 0);
+        if (tot > 0) {
+          const pct = Math.min(100, Math.round((rec / tot) * 100));
+          label = `${active.length} • ${pct}%`;
+        }
+      }
+      badge.textContent = label;
+      badge.classList.remove('hidden');
+      badge.classList.add('badge-live');
+    } else {
+      const completedCount = state.downloads.filter((d) => d.state === 'completed').length;
+      badge.classList.remove('badge-live');
+      if (completedCount > 0) {
+        badge.textContent = String(completedCount);
+        badge.classList.remove('hidden');
+      } else {
+        badge.classList.add('hidden');
+      }
+    }
+  }
+
   async function refreshDownloads() {
     state.downloads = await velo.listDownloads();
+    updateDownloadsNavBadge();
     renderDownloads();
   }
 
   function renderDownloads() {
+    updateDownloadsNavBadge();
+
+    const activeItems = state.downloads.filter((d) => d.state === 'in-progress' || d.state === 'interrupted');
+    const completedItems = state.downloads.filter((d) => d.state === 'completed');
+
+    // 1. Active / In-Progress Transfers Section
+    const activeSection = $('active-downloads-section');
+    const activeList = $('active-downloads-list');
+    if (activeSection && activeList) {
+      clearChildren(activeList);
+      activeSection.classList.toggle('hidden', activeItems.length === 0);
+      const titleEl = $('active-downloads-title');
+      if (titleEl) {
+        titleEl.textContent = `Downloading Now (${activeItems.length})`;
+      }
+      for (const d of activeItems) {
+        const isFailed = d.state === 'interrupted';
+        const received = Number(d.receivedBytes) || 0;
+        const total = Number(d.totalBytes) || 0;
+        const hasTotal = total > 0;
+        const pct = hasTotal ? Math.min(100, Math.round((received / total) * 100)) : null;
+        const sizeLabel = isFailed
+          ? (d.error || 'Transfer interrupted')
+          : hasTotal
+            ? `${formatBytes(received)} / ${formatBytes(total)}${d.segmentProgress ? ` • Segments ${d.segmentProgress}` : ''}`
+            : received > 0
+              ? `${formatBytes(received)} downloaded...`
+              : 'Connecting...';
+
+        const barFill = el('div', {
+          className: `progress-fill${!hasTotal && !isFailed ? ' indeterminate' : ''}${isFailed ? ' failed' : ''}`
+        });
+        if (hasTotal && !isFailed) {
+          barFill.style.width = `${pct}%`;
+        } else if (isFailed) {
+          barFill.style.width = '100%';
+        }
+
+        const actionButtons = isFailed
+          ? [
+              el('button', {
+                className: 'small-btn',
+                text: 'Retry',
+                onClick: async () => {
+                  try {
+                    await velo.deleteDownload(d.id);
+                    await velo.downloadUrl({ url: d.url, filename: d.filename, mimeType: d.mimeType });
+                  } catch (err) {
+                    toast(`Retry failed: ${err.message}`);
+                  }
+                }
+              }),
+              el('button', {
+                className: 'small-btn danger-btn',
+                text: 'Dismiss',
+                onClick: async () => {
+                  await velo.deleteDownload(d.id);
+                  await refreshDownloads();
+                }
+              })
+            ]
+          : [
+              el('button', {
+                className: 'small-btn danger-btn',
+                text: 'Cancel',
+                onClick: async () => {
+                  await velo.cancelDownload(d.id);
+                  await refreshDownloads();
+                  toast(`Cancelled ${d.filename}`);
+                }
+              })
+            ];
+
+        activeList.appendChild(el('div', { className: `dl-active-card${isFailed ? ' dl-failed' : ''}` }, [
+          el('div', { className: 'dl-active-top' }, [
+            el('div', { className: 'list-card-info' }, [
+              el('div', { className: 'list-card-title', text: d.filename }),
+              el('div', { className: 'dl-active-meta' }, [
+                el('span', {
+                  className: `status-pill ${isFailed ? 'status-failed' : 'status-running'}`,
+                  text: isFailed ? 'FAILED' : 'DOWNLOADING'
+                }),
+                el('span', { className: 'list-card-sub', text: sizeLabel })
+              ])
+            ]),
+            el('div', { className: 'dl-active-right' }, [
+              el('span', {
+                className: `pct-pill${isFailed ? ' failed' : ''}`,
+                text: isFailed ? 'ERR' : (pct !== null ? `${pct}%` : '...')
+              }),
+              ...actionButtons
+            ])
+          ]),
+          el('div', { className: 'progress-track' }, [barFill])
+        ]));
+      }
+    }
+
+    // 2. Update Filter Chip Counts
+    const counts = { all: completedItems.length, video: 0, image: 0, pdf: 0, other: 0 };
+    for (const item of completedItems) {
+      counts[classifyDownloadCategory(item)] += 1;
+    }
+    const filterBar = $('downloads-filter-bar');
+    if (filterBar) {
+      const labelMap = { all: 'All', video: 'Video', image: 'Image', pdf: 'PDF', other: 'Other' };
+      filterBar.querySelectorAll('.filter-chip').forEach((chip) => {
+        const key = chip.getAttribute('data-dl-filter') || 'all';
+        chip.textContent = `${labelMap[key] || key} (${counts[key] || 0})`;
+        chip.classList.toggle('active', state.downloadsFilter === key);
+      });
+    }
+
+    // 3. Filter & Sort Completed Downloads
+    const filtered = state.downloadsFilter === 'all'
+      ? [...completedItems]
+      : completedItems.filter((item) => classifyDownloadCategory(item) === state.downloadsFilter);
+
+    filtered.sort((a, b) => {
+      switch (state.downloadsSort) {
+        case 'date-asc':
+          return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+        case 'name-asc':
+          return String(a.filename || '').localeCompare(String(b.filename || ''), undefined, { sensitivity: 'base' });
+        case 'size-desc':
+          return (Number(b.receivedBytes || b.totalBytes) || 0) - (Number(a.receivedBytes || a.totalBytes) || 0);
+        case 'date-desc':
+        default:
+          return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0);
+      }
+    });
+
     const list = $('downloads-list');
     clearChildren(list);
-    if (!state.downloads.length) {
+    if (!completedItems.length && !activeItems.length) {
       list.appendChild(el('div', { className: 'empty-state', text: 'No downloads yet.' }));
       return;
     }
-    for (const d of state.downloads) {
-      const segPart = d.segmentProgress ? ` • Segments ${d.segmentProgress}` : '';
-      const subText = `${d.state.toUpperCase()}${segPart} • ${formatBytes(d.receivedBytes || d.totalBytes)} • ${d.mimeType || ''}`;
+    if (!filtered.length) {
+      list.appendChild(el('div', { className: 'empty-state' }, [
+        el('div', { text: `No ${state.downloadsFilter.toUpperCase()} downloads found.` }),
+        el('button', {
+          className: 'small-btn',
+          text: 'Show All Downloads',
+          style: 'margin-top: 10px;',
+          onClick: () => {
+            state.downloadsFilter = 'all';
+            renderDownloads();
+          }
+        })
+      ]));
+      return;
+    }
+
+    for (const d of filtered) {
+      const cat = classifyDownloadCategory(d).toUpperCase();
+      const datePart = formatDownloadDate(d.createdAt);
+      const subText = `${cat} • ${formatBytes(d.receivedBytes || d.totalBytes)}${datePart ? ` • ${datePart}` : ''}`;
       const actions = [
         el('button', {
           className: 'primary-btn',
@@ -1148,6 +1409,15 @@
       renderDetectedMediaModal();
       toast('Page rescanned for video streams & full-size images');
     });
+    $('btn-download-all-media').addEventListener('click', () => {
+      triggerBatchDownload(getMergedVideoStreams(), state.detectedMedia.images || []);
+    });
+    $('btn-download-all-videos').addEventListener('click', () => {
+      triggerBatchDownload(getMergedVideoStreams(), []);
+    });
+    $('btn-download-all-images').addEventListener('click', () => {
+      triggerBatchDownload([], state.detectedMedia.images || []);
+    });
     $('btn-download-manual').addEventListener('click', async () => {
       const url = $('manual-media-url').value.trim();
       if (!url) return;
@@ -1170,12 +1440,22 @@
       }
     });
 
-    // Downloads Modal
+    // Downloads Modal + Filter & Sort Controls
     $('btn-downloads').addEventListener('click', async () => {
       await refreshDownloads();
       openModal('modal-downloads');
     });
     $('btn-open-downloads-folder').addEventListener('click', () => velo.showInFolder(null));
+    $('downloads-filter-bar').querySelectorAll('.filter-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.downloadsFilter = btn.getAttribute('data-dl-filter') || 'all';
+        renderDownloads();
+      });
+    });
+    $('downloads-sort-select').addEventListener('change', (e) => {
+      state.downloadsSort = e.target.value || 'date-desc';
+      renderDownloads();
+    });
 
     // Player Controls
     $('btn-player-pick').addEventListener('click', async () => {
@@ -1416,6 +1696,13 @@
       applyTheme();
       persistState();
     });
+    if ($('setting-notifications')) {
+      $('setting-notifications').addEventListener('change', (e) => {
+        state.notificationsEnabled = e.target.checked;
+        persistState();
+        toast(state.notificationsEnabled ? 'Download notifications enabled' : 'Download notifications muted');
+      });
+    }
     $('setting-search-engine').addEventListener('change', (e) => {
       state.searchEngine = e.target.value;
       persistState();
@@ -1474,9 +1761,14 @@
     });
 
     velo.onDownloadUpdated((record) => {
-      const idx = state.downloads.findIndex((d) => d.id === record.id);
-      if (idx >= 0) state.downloads[idx] = { ...state.downloads[idx], ...record };
-      else state.downloads.unshift(record);
+      if (record.state === 'cancelled') {
+        state.downloads = state.downloads.filter((d) => d.id !== record.id);
+      } else {
+        const idx = state.downloads.findIndex((d) => d.id === record.id);
+        if (idx >= 0) state.downloads[idx] = { ...state.downloads[idx], ...record };
+        else state.downloads.unshift(record);
+      }
+      updateDownloadsNavBadge();
       if (!$('modal-downloads').classList.contains('hidden')) {
         renderDownloads();
       }
@@ -1529,6 +1821,7 @@
     const saved = await velo.loadState();
     state.theme = saved.theme || 'dark';
     state.adBlockEnabled = saved.adBlockEnabled !== false;
+    state.notificationsEnabled = saved.notificationsEnabled !== false;
     state.searchEngine = saved.searchEngine || 'google';
     state.appsBarVisible = saved.appsBarVisible !== false;
     state.totalBlockedCount = saved.totalBlockedCount || 0;
@@ -1539,6 +1832,7 @@
     renderBookmarks();
     wireUiEvents();
     wireMainEvents();
+    refreshDownloads().catch(() => {});
     drawSpeedGauge(0, 'Ready to test');
     createTab(NEWTAB_URL);
   }

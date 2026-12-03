@@ -1,12 +1,17 @@
 package com.example.viewmodel
 
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.WebView
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,6 +22,7 @@ import com.example.browser.BrowserSettings
 import com.example.browser.BrowserTab
 import com.example.browser.DetectedImageMedia
 import com.example.browser.DetectedVideoMedia
+import com.example.browser.DownloadTransferStatus
 import com.example.browser.DownloadedMediaItem
 import com.example.browser.ExternalOpenRequest
 import com.example.browser.FindInPageState
@@ -94,6 +100,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.SecretKey
 
 sealed interface VaultGateState {
@@ -250,9 +257,47 @@ class BrowserViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _activeDownload = MutableStateFlow<ActiveDownloadProgress?>(null)
-    val activeDownload: StateFlow<ActiveDownloadProgress?> = _activeDownload.asStateFlow()
+    private data class TrackedSystemDownload(
+        val downloadId: Long,
+        val url: String,
+        val title: String,
+        val mimeType: String,
+        val qualityLabel: String,
+        val autoOpenIfPdf: Boolean,
+        val savedToPublicDownloads: Boolean
+    )
+
+    private val trackedSystemDownloads = ConcurrentHashMap<Long, TrackedSystemDownload>()
+    private val finalizedSystemDownloadIds = ConcurrentHashMap.newKeySet<Long>()
+
+    private val _activeDownloads = MutableStateFlow<List<ActiveDownloadProgress>>(emptyList())
+    val activeDownloads: StateFlow<List<ActiveDownloadProgress>> = _activeDownloads.asStateFlow()
+
     private var downloadJob: Job? = null
+    private var activeInAppTransferId: String? = null
+    private var systemDownloadPollJob: Job? = null
+    private var downloadCompleteReceiverRegistered = false
+
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            if (completedId == -1L) return
+            val meta = trackedSystemDownloads[completedId] ?: return
+            viewModelScope.launch {
+                val status = withContext(Dispatchers.IO) {
+                    systemDownloadManager.queryDownloadStatus(completedId)
+                }
+                if (status != null) {
+                    when (status.status) {
+                        DownloadTransferStatus.SUCCESSFUL -> finalizeSystemDownload(meta, status)
+                        DownloadTransferStatus.FAILED -> markSystemDownloadFailed(meta, status.reasonMessage)
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
 
     private val _downloaderInitialTab = MutableStateFlow(0)
     val downloaderInitialTab: StateFlow<Int> = _downloaderInitialTab.asStateFlow()
@@ -263,6 +308,8 @@ class BrowserViewModel(
     }
 
     fun hasPublicStorageAccess(): Boolean = VideoDownloadEngine.hasPublicDownloadsAccess(appContext)
+
+    fun hasNotificationPermission(): Boolean = notificationManager.hasNotificationPermission()
 
     fun openSystemDownloadsFolder() {
         VeloDownloadManagerWrapper.openSystemDownloadsFolder(appContext).onFailure {
@@ -546,6 +593,17 @@ class BrowserViewModel(
             localPrefs.customBlockedHostsFlow.collect { hosts ->
                 AdBlockerEngine.setCustomBlockedHosts(hosts)
             }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                downloadCompleteReceiver,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            downloadCompleteReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to register DownloadManager completion receiver", e)
         }
     }
 
@@ -1627,18 +1685,17 @@ class BrowserViewModel(
     }
 
     fun enqueueSystemDownload(url: String, title: String = "", mimeType: String = "") {
-        val result = systemDownloadManager.enqueueSystemDownload(
+        enqueueTrackedSystemDownload(
             url = url,
-            suggestedFileName = title,
+            suggestedTitle = title,
+            qualityLabel = "File",
+            userAgent = "",
+            contentDisposition = "",
             mimeType = mimeType,
-            referer = activeTab.value.url.takeIf { it.startsWith("http") }
+            referer = activeTab.value.url.takeIf { it.startsWith("http") },
+            autoOpenIfPdf = false,
+            fallbackToInApp = false
         )
-        result.onSuccess { enq ->
-            val destNote = if (enq.savedToPublicDownloads) "Downloads/Velo" else "Velo Downloads"
-            showTransientBanner("Queued \"${enq.fileName}\" in Android DownloadManager ($destNote).")
-        }.onFailure { err ->
-            showTransientBanner(err.localizedMessage ?: "Unable to queue system download.")
-        }
     }
 
     fun downloadImageInFormat(
@@ -1650,11 +1707,19 @@ class BrowserViewModel(
         val cleanUrl = imageUrl.trim()
         if (cleanUrl.isBlank()) return
         val displayTitle = title.trim().ifBlank { VideoDownloadEngine.deriveTitleFromUrl(cleanUrl) }
-        _activeDownload.value = ActiveDownloadProgress(
-            url = cleanUrl,
-            title = "$displayTitle (${format.label})",
-            downloadedBytes = 0L,
-            totalBytes = -1L
+        val transferId = "img_${UUID.randomUUID().toString().take(8)}"
+        upsertActiveDownload(
+            ActiveDownloadProgress(
+                transferId = transferId,
+                url = cleanUrl,
+                title = "$displayTitle (${format.label})",
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                mimeType = format.mimeType,
+                status = DownloadTransferStatus.RUNNING,
+                statusDetail = "Converting full-size image (${format.label})",
+                isSystemManaged = false
+            )
         )
         showTransientBanner("Downloading full-size image as ${format.label}...")
         viewModelScope.launch {
@@ -1664,7 +1729,7 @@ class BrowserViewModel(
                 targetFormat = format,
                 referer = referer ?: activeTab.value.url.takeIf { it.startsWith("http") }
             )
-            _activeDownload.value = null
+            removeActiveDownload(transferId)
             result.onSuccess { done ->
                 handleCompletedDownload(done, autoOpenIfPdf = false)
             }.onFailure { err ->
@@ -1674,14 +1739,46 @@ class BrowserViewModel(
     }
 
     fun shareDownloadedItem(item: DownloadedMediaItem) {
-        val file = java.io.File(item.localPath)
-        VeloFileSharing.shareFile(
-            context = appContext,
-            file = file,
-            mimeType = item.mimeType,
-            title = item.title
-        ).onFailure { err ->
+        val res = if (item.localPath.startsWith("content://", ignoreCase = true)) {
+            VeloFileSharing.shareContentUri(
+                context = appContext,
+                contentUri = item.localPath.toUri(),
+                mimeType = item.mimeType,
+                title = item.title
+            )
+        } else {
+            val file = java.io.File(item.localPath)
+            VeloFileSharing.shareFile(
+                context = appContext,
+                file = file,
+                mimeType = item.mimeType,
+                title = item.title
+            )
+        }
+        res.onFailure { err ->
             showTransientBanner(err.localizedMessage ?: "Unable to share \"${item.title}\".")
+        }
+    }
+
+    fun hideDownloadedItemInVault(item: DownloadedMediaItem) {
+        val lowerMime = item.mimeType.lowercase()
+        val fmt = item.formatLabel.uppercase()
+        val mediaType = when {
+            lowerMime == "application/pdf" || fmt == "PDF" -> SecretMediaType.PDF
+            lowerMime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "IMAGE") -> SecretMediaType.IMAGE
+            lowerMime.startsWith("audio/") || fmt in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AAC", "OPUS", "AUDIO") -> SecretMediaType.AUDIO
+            else -> SecretMediaType.VIDEO
+        }
+        if (item.localPath.startsWith("content://", ignoreCase = true)) {
+            hideUrisInSecretVault(listOf(item.localPath.toUri()), mediaType)
+        } else {
+            hideLocalFileInSecretVault(
+                filePath = item.localPath,
+                displayName = item.title,
+                type = mediaType,
+                mimeType = item.mimeType,
+                onOriginalHidden = { deleteDownloadedMedia(item) }
+            )
         }
     }
 
@@ -1700,14 +1797,272 @@ class BrowserViewModel(
             showTransientBanner("Enter a valid HTTP or HTTPS download URL.")
             return
         }
+        if (VideoDownloadEngine.isRestrictedVideoHost(cleanUrl)) {
+            showTransientBanner("YouTube restricts third-party video downloads. Use Velo Downloader for direct files, images, and open web streams.")
+            return
+        }
+
+        val isHls = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
+            mimeType.lowercase().contains("mpegurl")
+
+        if (!isHls) {
+            enqueueTrackedSystemDownload(
+                url = cleanUrl,
+                suggestedTitle = suggestedTitle,
+                qualityLabel = qualityLabel,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                referer = referer,
+                autoOpenIfPdf = autoOpenIfPdf,
+                fallbackToInApp = true
+            )
+            return
+        }
+
+        startInAppStreamingDownload(
+            cleanUrl = cleanUrl,
+            suggestedTitle = suggestedTitle,
+            qualityLabel = qualityLabel,
+            userAgent = userAgent,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            referer = referer,
+            autoOpenIfPdf = autoOpenIfPdf
+        )
+    }
+
+    fun downloadAllDetectedMedia(
+        videos: List<DetectedVideoMedia>,
+        images: List<DetectedImageMedia>,
+        referer: String? = null
+    ) {
+        val effectiveReferer = referer ?: activeTab.value.url.takeIf { it.startsWith("http") }
+        val seenUrls = LinkedHashSet<String>()
+        var queuedSystemCount = 0
+        var queuedInlineCount = 0
+        var queuedHlsCount = 0
+        var skippedRestrictedCount = 0
+        var firstHlsVideo: DetectedVideoMedia? = null
+
+        // 1. Queue all eligible detected videos simultaneously via Android DownloadManager
+        for (video in videos) {
+            val cleanUrl = video.url.trim()
+            if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
+            if (VideoDownloadEngine.isRestrictedVideoHost(cleanUrl)) {
+                skippedRestrictedCount++
+                continue
+            }
+            if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                continue
+            }
+            val isHls = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
+                video.formatLabel.equals("HLS", ignoreCase = true)
+            if (isHls) {
+                if (firstHlsVideo == null) {
+                    firstHlsVideo = video
+                }
+                continue
+            }
+            val enqueued = enqueueTrackedSystemDownload(
+                url = cleanUrl,
+                suggestedTitle = video.title,
+                qualityLabel = video.qualityLabel.ifBlank { video.formatLabel.ifBlank { "Video" } },
+                userAgent = "",
+                contentDisposition = "",
+                mimeType = VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second,
+                referer = effectiveReferer,
+                autoOpenIfPdf = false,
+                fallbackToInApp = false,
+                silentBanner = true
+            )
+            if (enqueued) queuedSystemCount++
+        }
+
+        // 2. Queue all eligible detected full-size images simultaneously via Android DownloadManager
+        val inlineImages = mutableListOf<DetectedImageMedia>()
+        for (image in images) {
+            val cleanUrl = image.url.trim()
+            if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
+            if (cleanUrl.startsWith("data:", ignoreCase = true)) {
+                inlineImages.add(image)
+                continue
+            }
+            if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                continue
+            }
+            val inferredMime = VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second
+                .takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: "image/jpeg"
+            val enqueued = enqueueTrackedSystemDownload(
+                url = cleanUrl,
+                suggestedTitle = image.title.ifBlank { "velo_image" },
+                qualityLabel = image.resolutionLabel.ifBlank { "Full Size" },
+                userAgent = "",
+                contentDisposition = "",
+                mimeType = inferredMime,
+                referer = effectiveReferer,
+                autoOpenIfPdf = false,
+                fallbackToInApp = false,
+                silentBanner = true
+            )
+            if (enqueued) queuedSystemCount++
+        }
+
+        // 3. Save any inline data: URI images in parallel
+        if (inlineImages.isNotEmpty()) {
+            queuedInlineCount = inlineImages.size
+            viewModelScope.launch {
+                for (img in inlineImages) {
+                    val comma = img.url.indexOf(',')
+                    if (comma <= 0) continue
+                    val header = img.url.substring(5, comma)
+                    val mime = header.substringBefore(';').ifBlank { "image/png" }
+                    val payload = img.url.substring(comma + 1)
+                    if (header.contains("base64", ignoreCase = true)) {
+                        videoDownloadEngine.saveInlineBase64File(
+                            suggestedName = img.title.ifBlank { "velo_image_${System.currentTimeMillis()}" },
+                            mimeType = mime,
+                            base64Payload = payload
+                        ).onSuccess { done ->
+                            handleCompletedDownload(done, autoOpenIfPdf = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Start first HLS stream via in-app engine if present
+        if (firstHlsVideo != null) {
+            queuedHlsCount = 1
+            startInAppStreamingDownload(
+                cleanUrl = firstHlsVideo.url.trim(),
+                suggestedTitle = firstHlsVideo.title,
+                qualityLabel = firstHlsVideo.qualityLabel.ifBlank { "HLS" },
+                userAgent = "",
+                contentDisposition = "",
+                mimeType = "application/vnd.apple.mpegurl",
+                referer = effectiveReferer,
+                autoOpenIfPdf = false
+            )
+        }
+
+        val totalQueued = queuedSystemCount + queuedInlineCount + queuedHlsCount
+        when {
+            totalQueued > 0 -> {
+                val skipNote = if (skippedRestrictedCount > 0) " ($skippedRestrictedCount DRM/restricted skipped)" else ""
+                showTransientBanner("Queued $totalQueued file(s) simultaneously in DownloadManager$skipNote.")
+            }
+            skippedRestrictedCount > 0 -> {
+                showTransientBanner("Detected videos are on DRM-restricted hosts and cannot be downloaded.")
+            }
+            else -> {
+                showTransientBanner("No downloadable media files detected on this page.")
+            }
+        }
+    }
+
+    private fun enqueueTrackedSystemDownload(
+        url: String,
+        suggestedTitle: String,
+        qualityLabel: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+        referer: String?,
+        autoOpenIfPdf: Boolean,
+        fallbackToInApp: Boolean,
+        silentBanner: Boolean = false
+    ): Boolean {
+        val result = systemDownloadManager.enqueueSystemDownload(
+            url = url,
+            suggestedFileName = suggestedTitle,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            referer = referer,
+            userAgent = userAgent
+        )
+        var succeeded = false
+        result.onSuccess { enq ->
+            succeeded = true
+            val transferId = "dm_${enq.downloadId}"
+            val meta = TrackedSystemDownload(
+                downloadId = enq.downloadId,
+                url = url,
+                title = enq.fileName.substringBeforeLast('.').ifBlank { enq.fileName },
+                mimeType = enq.mimeType,
+                qualityLabel = qualityLabel.ifBlank { "File" },
+                autoOpenIfPdf = autoOpenIfPdf,
+                savedToPublicDownloads = enq.savedToPublicDownloads
+            )
+            trackedSystemDownloads[enq.downloadId] = meta
+            upsertActiveDownload(
+                ActiveDownloadProgress(
+                    transferId = transferId,
+                    url = url,
+                    title = enq.fileName,
+                    downloadedBytes = 0L,
+                    totalBytes = -1L,
+                    mimeType = enq.mimeType,
+                    systemDownloadId = enq.downloadId,
+                    status = DownloadTransferStatus.QUEUED,
+                    statusDetail = "Queued in Android DownloadManager",
+                    isSystemManaged = true
+                )
+            )
+            ensureSystemDownloadPollerRunning()
+            if (!silentBanner) {
+                val destNote = if (enq.savedToPublicDownloads) "Downloads/Velo" else "Velo Downloads"
+                showTransientBanner("Downloading \"${enq.fileName}\" to $destNote...")
+            }
+        }.onFailure { err ->
+            if (fallbackToInApp && !VideoDownloadEngine.isRestrictedVideoHost(url)) {
+                startInAppStreamingDownload(
+                    cleanUrl = url,
+                    suggestedTitle = suggestedTitle,
+                    qualityLabel = qualityLabel,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    referer = referer,
+                    autoOpenIfPdf = autoOpenIfPdf
+                )
+            } else if (!silentBanner) {
+                showTransientBanner(err.localizedMessage ?: "Unable to start download.")
+            }
+        }
+        return succeeded
+    }
+
+    private fun startInAppStreamingDownload(
+        cleanUrl: String,
+        suggestedTitle: String,
+        qualityLabel: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String,
+        referer: String?,
+        autoOpenIfPdf: Boolean
+    ) {
+        activeInAppTransferId?.let { removeActiveDownload(it) }
         downloadJob?.cancel()
         videoDownloadEngine.cancelActiveDownload()
+
+        val transferId = "app_${UUID.randomUUID().toString().take(8)}"
+        activeInAppTransferId = transferId
         val displayTitle = suggestedTitle.trim().ifBlank { VideoDownloadEngine.deriveTitleFromUrl(cleanUrl) }
-        _activeDownload.value = ActiveDownloadProgress(
-            url = cleanUrl,
-            title = displayTitle,
-            downloadedBytes = 0L,
-            totalBytes = -1L
+        upsertActiveDownload(
+            ActiveDownloadProgress(
+                transferId = transferId,
+                url = cleanUrl,
+                title = displayTitle,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                mimeType = mimeType,
+                status = DownloadTransferStatus.RUNNING,
+                statusDetail = "Assembling stream in Velo",
+                isSystemManaged = false
+            )
         )
         showTransientBanner("Downloading \"$displayTitle\"...")
         downloadJob = viewModelScope.launch {
@@ -1720,23 +2075,217 @@ class BrowserViewModel(
                 referer = referer,
                 userAgent = userAgent,
                 onProgress = { downloaded, total ->
-                    _activeDownload.value = ActiveDownloadProgress(
-                        url = cleanUrl,
-                        title = displayTitle,
-                        downloadedBytes = downloaded,
-                        totalBytes = total
+                    upsertActiveDownload(
+                        ActiveDownloadProgress(
+                            transferId = transferId,
+                            url = cleanUrl,
+                            title = displayTitle,
+                            downloadedBytes = downloaded,
+                            totalBytes = total,
+                            mimeType = mimeType,
+                            status = DownloadTransferStatus.RUNNING,
+                            statusDetail = "Downloading stream",
+                            isSystemManaged = false
+                        )
                     )
                 }
             )
-            _activeDownload.value = null
+            if (activeInAppTransferId == transferId) {
+                activeInAppTransferId = null
+            }
             result.onSuccess { done ->
+                removeActiveDownload(transferId)
                 handleCompletedDownload(done, autoOpenIfPdf = autoOpenIfPdf)
             }.onFailure { err ->
-                if (err !is CancellationException) {
+                if (err is CancellationException) {
+                    removeActiveDownload(transferId)
+                } else {
+                    upsertActiveDownload(
+                        ActiveDownloadProgress(
+                            transferId = transferId,
+                            url = cleanUrl,
+                            title = displayTitle,
+                            downloadedBytes = 0L,
+                            totalBytes = -1L,
+                            mimeType = mimeType,
+                            status = DownloadTransferStatus.FAILED,
+                            statusDetail = err.localizedMessage ?: "Stream download failed",
+                            isSystemManaged = false
+                        )
+                    )
                     showTransientBanner(err.localizedMessage ?: "Download failed.")
                 }
             }
         }
+    }
+
+    private fun ensureSystemDownloadPollerRunning() {
+        if (systemDownloadPollJob?.isActive == true) return
+        systemDownloadPollJob = viewModelScope.launch {
+            while (isActive && trackedSystemDownloads.isNotEmpty()) {
+                val trackedSnapshot = trackedSystemDownloads.values.toList()
+                val ids = trackedSnapshot.map { it.downloadId }
+                val statuses = withContext(Dispatchers.IO) {
+                    systemDownloadManager.queryDownloadStatuses(ids)
+                }
+
+                for (meta in trackedSnapshot) {
+                    val st = statuses[meta.downloadId]
+                    val transferId = "dm_${meta.downloadId}"
+                    if (st == null) {
+                        // Removed externally in Android's system UI
+                        trackedSystemDownloads.remove(meta.downloadId)
+                        removeActiveDownload(transferId)
+                        continue
+                    }
+                    when (st.status) {
+                        DownloadTransferStatus.SUCCESSFUL -> {
+                            finalizeSystemDownload(meta, st)
+                        }
+                        DownloadTransferStatus.FAILED -> {
+                            markSystemDownloadFailed(meta, st.reasonMessage)
+                        }
+                        DownloadTransferStatus.QUEUED,
+                        DownloadTransferStatus.RUNNING,
+                        DownloadTransferStatus.PAUSED -> {
+                            upsertActiveDownload(
+                                ActiveDownloadProgress(
+                                    transferId = transferId,
+                                    url = meta.url,
+                                    title = st.title.ifBlank { meta.title },
+                                    downloadedBytes = st.bytesDownloaded,
+                                    totalBytes = st.totalBytes,
+                                    mimeType = st.mimeType.ifBlank { meta.mimeType },
+                                    systemDownloadId = meta.downloadId,
+                                    status = st.status,
+                                    statusDetail = st.reasonMessage,
+                                    isSystemManaged = true
+                                )
+                            )
+                        }
+                    }
+                }
+                if (trackedSystemDownloads.isNotEmpty()) {
+                    delay(500L)
+                }
+            }
+        }
+    }
+
+    private suspend fun finalizeSystemDownload(
+        meta: TrackedSystemDownload,
+        status: com.example.media.SystemDownloadStatus
+    ) {
+        if (!finalizedSystemDownloadIds.add(meta.downloadId)) return
+        trackedSystemDownloads.remove(meta.downloadId)
+        removeActiveDownload("dm_${meta.downloadId}")
+
+        val resolvedTitle = status.title.ifBlank { meta.title }
+        val cleanDisplayTitle = resolvedTitle.substringBeforeLast('.').trim().ifBlank { resolvedTitle }
+        val effectiveMime = status.mimeType.ifBlank { meta.mimeType }.ifBlank {
+            VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, "").second
+        }
+        val formatLabel = VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, effectiveMime).first
+        val contentUri = withContext(Dispatchers.IO) {
+            status.contentUri ?: systemDownloadManager.getDownloadedContentUri(meta.downloadId)
+        }
+        val savedToGallery = if (contentUri != null) {
+            withContext(Dispatchers.IO) {
+                systemDownloadManager.mirrorContentUriToGalleryIfMedia(contentUri, resolvedTitle, effectiveMime)
+            }
+        } else {
+            false
+        }
+        val finalSize = maxOf(status.bytesDownloaded, status.totalBytes.coerceAtLeast(0L))
+        val storedLocation = contentUri?.toString() ?: status.localUri.orEmpty()
+
+        downloadedMediaDao.upsert(
+            DownloadedMediaEntity(
+                id = "dm_${meta.downloadId}",
+                title = cleanDisplayTitle,
+                sourceUrl = meta.url,
+                localPath = storedLocation,
+                mimeType = effectiveMime,
+                formatLabel = formatLabel,
+                qualityLabel = meta.qualityLabel.ifBlank { formatLabel },
+                byteSize = finalSize
+            )
+        )
+
+        if (settings.value.notificationsEnabled) {
+            notificationManager.notifyDownloadComplete(
+                downloadKey = "dm_${meta.downloadId}",
+                title = cleanDisplayTitle,
+                mimeType = effectiveMime,
+                byteSize = finalSize,
+                contentUri = contentUri,
+                savedToGallery = savedToGallery
+            )
+        }
+
+        val sizeStr = if (finalSize >= 1024L * 1024L) {
+            "${"%.1f".format(finalSize / (1024.0 * 1024.0))} MB"
+        } else {
+            "${(finalSize / 1024L).coerceAtLeast(1L)} KB"
+        }
+        val locNote = when {
+            meta.savedToPublicDownloads && savedToGallery -> " • Saved in Downloads/Velo & Gallery"
+            meta.savedToPublicDownloads -> " • Saved in Downloads/Velo"
+            else -> ""
+        }
+
+        val isPdf = effectiveMime.equals("application/pdf", ignoreCase = true) || formatLabel.equals("PDF", ignoreCase = true)
+        if (isPdf && contentUri != null) {
+            pdfEngine.importPdfFromUri(contentUri)
+                .onSuccess { pdfDoc ->
+                    refreshSavedPdfs()
+                    if (meta.autoOpenIfPdf) {
+                        _activePdfDocument.value = pdfDoc
+                        _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+                    }
+                    showTransientBanner("Downloaded PDF \"${pdfDoc.title}\" ($sizeStr)$locNote")
+                }
+                .onFailure {
+                    showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
+                }
+        } else {
+            showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
+        }
+    }
+
+    private fun markSystemDownloadFailed(meta: TrackedSystemDownload, reason: String?) {
+        trackedSystemDownloads.remove(meta.downloadId)
+        val msg = reason ?: "Download failed"
+        upsertActiveDownload(
+            ActiveDownloadProgress(
+                transferId = "dm_${meta.downloadId}",
+                url = meta.url,
+                title = meta.title,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                mimeType = meta.mimeType,
+                systemDownloadId = meta.downloadId,
+                status = DownloadTransferStatus.FAILED,
+                statusDetail = msg,
+                isSystemManaged = true
+            )
+        )
+        showTransientBanner("\"${meta.title}\" failed: $msg")
+    }
+
+    private fun upsertActiveDownload(entry: ActiveDownloadProgress) {
+        _activeDownloads.update { current ->
+            val idx = current.indexOfFirst { it.transferId == entry.transferId }
+            if (idx >= 0) {
+                current.toMutableList().apply { set(idx, entry) }
+            } else {
+                listOf(entry) + current
+            }
+        }
+    }
+
+    private fun removeActiveDownload(transferId: String) {
+        _activeDownloads.update { current -> current.filterNot { it.transferId == transferId } }
     }
 
     fun saveInlineDataDownload(fileName: String, mimeType: String, base64Data: String) {
@@ -1767,6 +2316,17 @@ class BrowserViewModel(
                 byteSize = done.byteSize
             )
         )
+        if (settings.value.notificationsEnabled) {
+            val shareUri = VeloFileSharing.getShareableUri(appContext, java.io.File(done.localPath))
+            notificationManager.notifyDownloadComplete(
+                downloadKey = done.id,
+                title = done.title,
+                mimeType = done.mimeType,
+                byteSize = done.byteSize,
+                contentUri = shareUri,
+                savedToGallery = done.savedToGallery
+            )
+        }
         val sizeStr = if (done.byteSize >= 1024L * 1024L) {
             "${"%.1f".format(done.byteSize / (1024.0 * 1024.0))} MB"
         } else {
@@ -1803,18 +2363,22 @@ class BrowserViewModel(
     fun openDownloadedItem(item: DownloadedMediaItem) {
         val mime = item.mimeType.lowercase()
         val fmt = item.formatLabel.uppercase()
+        val isContentUri = item.localPath.startsWith("content://", ignoreCase = true) ||
+            item.localPath.startsWith("file://", ignoreCase = true)
         when {
             mime == "application/pdf" || fmt == "PDF" || item.localPath.endsWith(".pdf", ignoreCase = true) -> {
                 viewModelScope.launch {
-                    val file = java.io.File(item.localPath)
-                    pdfEngine.importPdfFromFile(file, item.title)
-                        .onSuccess { pdfDoc ->
-                            refreshSavedPdfs()
-                            openPdfDocument(pdfDoc, returnTo = ActiveOverlay.VIDEO_DOWNLOADER)
-                        }
-                        .onFailure {
-                            showTransientBanner("Unable to open PDF file.")
-                        }
+                    val res = if (isContentUri) {
+                        pdfEngine.importPdfFromUri(item.localPath.toUri())
+                    } else {
+                        pdfEngine.importPdfFromFile(java.io.File(item.localPath), item.title)
+                    }
+                    res.onSuccess { pdfDoc ->
+                        refreshSavedPdfs()
+                        openPdfDocument(pdfDoc, returnTo = ActiveOverlay.VIDEO_DOWNLOADER)
+                    }.onFailure {
+                        showTransientBanner("Unable to open PDF file.")
+                    }
                 }
             }
             mime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "IMAGE") -> {
@@ -1822,7 +2386,7 @@ class BrowserViewModel(
                     request = ImageViewerRequest(
                         title = item.title,
                         source = item.localPath,
-                        isContentUri = false
+                        isContentUri = isContentUri
                     ),
                     returnTo = ActiveOverlay.VIDEO_DOWNLOADER
                 )
@@ -1850,13 +2414,22 @@ class BrowserViewModel(
                 )
             }
             else -> {
-                val file = java.io.File(item.localPath)
-                VeloFileSharing.openWithExternalApp(
-                    context = appContext,
-                    file = file,
-                    mimeType = item.mimeType,
-                    title = item.title
-                ).onFailure {
+                val res = if (isContentUri) {
+                    VeloFileSharing.openContentUriExternally(
+                        context = appContext,
+                        contentUri = item.localPath.toUri(),
+                        mimeType = item.mimeType,
+                        title = item.title
+                    )
+                } else {
+                    VeloFileSharing.openWithExternalApp(
+                        context = appContext,
+                        file = java.io.File(item.localPath),
+                        mimeType = item.mimeType,
+                        title = item.title
+                    )
+                }
+                res.onFailure {
                     showTransientBanner("Saved in Downloads/Velo (${item.title}). Use Share to send it to another app.")
                 }
             }
@@ -1967,18 +2540,53 @@ class BrowserViewModel(
         }
     }
 
-    fun cancelVideoDownload() {
-        videoDownloadEngine.cancelActiveDownload()
-        downloadJob?.cancel()
-        downloadJob = null
-        _activeDownload.value = null
-        showTransientBanner("Download canceled.")
+    fun cancelDownload(transferId: String) {
+        val target = _activeDownloads.value.firstOrNull { it.transferId == transferId }
+        val sysId = target?.systemDownloadId
+        if (sysId != null) {
+            trackedSystemDownloads.remove(sysId)
+            viewModelScope.launch(Dispatchers.IO) {
+                systemDownloadManager.cancelSystemDownload(sysId)
+            }
+            removeActiveDownload(transferId)
+            showTransientBanner("Canceled \"${target.title}\".")
+        } else {
+            if (activeInAppTransferId == transferId) {
+                activeInAppTransferId = null
+                videoDownloadEngine.cancelActiveDownload()
+                downloadJob?.cancel()
+                downloadJob = null
+            }
+            removeActiveDownload(transferId)
+            showTransientBanner("Download canceled.")
+        }
+    }
+
+    fun dismissFailedDownload(transferId: String) {
+        removeActiveDownload(transferId)
+    }
+
+    fun retryFailedDownload(progress: ActiveDownloadProgress) {
+        removeActiveDownload(progress.transferId)
+        startWebFileDownload(
+            url = progress.url,
+            suggestedTitle = progress.title,
+            mimeType = progress.mimeType,
+            referer = activeTab.value.url.takeIf { it.startsWith("http") },
+            autoOpenIfPdf = false
+        )
     }
 
     fun deleteDownloadedMedia(item: DownloadedMediaItem) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                videoDownloadEngine.deleteLocalFile(item.localPath)
+                if (item.id.startsWith("dm_")) {
+                    item.id.removePrefix("dm_").toLongOrNull()?.let { dmId ->
+                        systemDownloadManager.cancelSystemDownload(dmId)
+                    }
+                } else {
+                    videoDownloadEngine.deleteLocalFile(item.localPath)
+                }
             }
             downloadedMediaDao.deleteById(item.id)
             showTransientBanner("Deleted \"${item.title}\".")
@@ -2725,7 +3333,15 @@ class BrowserViewModel(
         super.onCleared()
         focusTimerJob?.cancel()
         downloadJob?.cancel()
+        systemDownloadPollJob?.cancel()
         speedTestJob?.cancel()
+        if (downloadCompleteReceiverRegistered) {
+            try {
+                appContext.unregisterReceiver(downloadCompleteReceiver)
+            } catch (_: Exception) {
+            }
+            downloadCompleteReceiverRegistered = false
+        }
         videoDownloadEngine.cancelActiveDownload()
         secretVaultManager.wipeAllTempPreviews()
         MediaPlaybackForegroundService.stop(appContext)

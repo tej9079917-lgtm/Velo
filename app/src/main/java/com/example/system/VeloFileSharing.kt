@@ -8,7 +8,7 @@ import androidx.core.content.FileProvider
 import java.io.File
 
 /**
- * Secure FileProvider wrapper for sharing and opening downloaded content across Android apps
+ * Secure FileProvider & Content URI wrapper for sharing and opening downloaded content across Android apps
  * without FileUriExposedException or storage permission exceptions.
  * Strictly blocks sharing any file located inside Secret Media Vault directories.
  */
@@ -43,6 +43,15 @@ object VeloFileSharing {
     ): Result<Unit> {
         val contentUri = getShareableUri(context, file)
             ?: return Result.failure(IllegalArgumentException("File cannot be shared."))
+        return shareContentUri(context, contentUri, mimeType, title)
+    }
+
+    fun shareContentUri(
+        context: Context,
+        contentUri: Uri,
+        mimeType: String,
+        title: String
+    ): Result<Unit> {
         val safeMime = mimeType.ifBlank { "*/*" }
         return try {
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -71,6 +80,15 @@ object VeloFileSharing {
     ): Result<Unit> {
         val contentUri = getShareableUri(context, file)
             ?: return Result.failure(IllegalArgumentException("File cannot be opened externally."))
+        return openContentUriExternally(context, contentUri, mimeType, title)
+    }
+
+    fun openContentUriExternally(
+        context: Context,
+        contentUri: Uri,
+        mimeType: String,
+        title: String
+    ): Result<Unit> {
         val safeMime = mimeType.ifBlank { "*/*" }
         return try {
             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
