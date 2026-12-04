@@ -1322,6 +1322,384 @@ ipcMain.handle('pdf:images-to-pdf', async (_event, { filePaths, outputName }) =>
   });
 });
 
+function escapeHtmlText(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function inspectPdfFileMetadata(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const raw = buf.toString('latin1');
+  let pageCount = 0;
+  const countMatches = raw.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g);
+  for (const m of countMatches) {
+    const n = parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > pageCount) pageCount = n;
+  }
+  if (pageCount <= 0) {
+    const leafPages = raw.match(/\/Type\s*\/Page\b(?!s)/g);
+    pageCount = leafPages ? leafPages.length : 1;
+  }
+  let widthPt = 595;
+  let heightPt = 842;
+  const mb = raw.match(/\/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/);
+  if (mb) {
+    const w = Math.abs(parseFloat(mb[3]) - parseFloat(mb[1]));
+    const h = Math.abs(parseFloat(mb[4]) - parseFloat(mb[2]));
+    if (w >= 100 && h >= 100) {
+      widthPt = w;
+      heightPt = h;
+    }
+  }
+  return {
+    filePath,
+    fileUrl: pathToFileURL(filePath).href,
+    filename: path.basename(filePath),
+    byteSize: buf.length,
+    pageCount: Math.max(1, pageCount),
+    widthPt,
+    heightPt
+  };
+}
+
+function parsePdfPageSelection(mode, customRange, currentPage, totalPages) {
+  const maxP = Math.max(1, Number(totalPages) || 1);
+  if (mode === 'current') {
+    const p = Math.max(1, Math.min(maxP, parseInt(currentPage, 10) || 1));
+    return [p];
+  }
+  if (mode === 'custom') {
+    const raw = String(customRange || '').trim();
+    if (!raw) throw new Error('Enter page numbers or ranges (for example: 1-3, 5).');
+    const set = new Set();
+    for (const part of raw.split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      if (token.includes('-')) {
+        const [aStr, bStr] = token.split('-');
+        const a = parseInt(aStr.trim(), 10);
+        const b = parseInt(bStr.trim(), 10);
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a < 1 || b < a) {
+          throw new Error(`Invalid page range "${token}". Use format like 1-3, 5.`);
+        }
+        for (let p = a; p <= Math.min(b, maxP); p++) set.add(p);
+      } else {
+        const p = parseInt(token, 10);
+        if (!Number.isFinite(p) || p < 1) {
+          throw new Error(`Invalid page number "${token}".`);
+        }
+        if (p <= maxP) set.add(p);
+      }
+    }
+    const sorted = Array.from(set).sort((a, b) => a - b);
+    if (!sorted.length) throw new Error(`No pages matched within 1-${maxP}.`);
+    return sorted.slice(0, 40);
+  }
+  const all = [];
+  for (let p = 1; p <= Math.min(maxP, 40); p++) all.push(p);
+  return all;
+}
+
+ipcMain.handle('pdf:inspect', async (_event, { filePath }) => {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('PDF file not found.');
+  }
+  return inspectPdfFileMetadata(filePath);
+});
+
+ipcMain.handle('pdf:to-images', async (_event, { filePath, format = 'png', pageMode = 'all', customRange = '', currentPage = 1, highDpi = true }) => {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('Select or open a valid PDF file first.');
+  }
+  const meta = inspectPdfFileMetadata(filePath);
+  const pages = parsePdfPageSelection(pageMode, customRange, currentPage, meta.pageCount);
+  const ext = String(format || 'png').toLowerCase() === 'jpg' ? 'jpg' : 'png';
+  const mime = ext === 'jpg' ? 'image/jpeg' : 'image/png';
+  const aspect = Math.max(0.45, Math.min(2.2, meta.widthPt / meta.heightPt));
+  const targetH = highDpi ? 1480 : 1020;
+  const targetW = Math.round(targetH * aspect);
+  const baseName = sanitizeFilename(path.basename(filePath, path.extname(filePath)) || 'velo_pdf');
+  const downloadsDir = getDownloadsDir();
+
+  const renderWin = new BrowserWindow({
+    width: targetW,
+    height: targetH,
+    show: false,
+    backgroundColor: '#ffffff',
+    paintWhenInitiallyHidden: true,
+    webPreferences: {
+      plugins: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+
+  const exported = [];
+  try {
+    for (let i = 0; i < pages.length; i++) {
+      const pageNum = pages[i];
+      sendToRenderer('velo:pdf-export-progress', {
+        current: i + 1,
+        total: pages.length,
+        pageNumber: pageNum
+      });
+
+      // Reset to about:blank so Chromium PDFium reliably re-seeks to #page=N
+      await renderWin.loadURL('about:blank');
+      const targetUrl = `${meta.fileUrl}#page=${pageNum}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`;
+      await renderWin.loadURL(targetUrl);
+      await new Promise((r) => setTimeout(r, 650));
+
+      const image = await renderWin.webContents.capturePage();
+      const outBuf = ext === 'jpg' ? image.toJPEG(92) : image.toPNG();
+      if (!outBuf || outBuf.length < 128) {
+        throw new Error(`Could not render PDF page ${pageNum}.`);
+      }
+
+      const savePath = uniqueDestPath(downloadsDir, `${baseName}_page_${pageNum}.${ext}`);
+      fs.writeFileSync(savePath, outBuf);
+      const record = upsertDownloadRecord({
+        id: crypto.randomUUID(),
+        filename: path.basename(savePath),
+        filePath: savePath,
+        fileUrl: pathToFileURL(savePath).href,
+        url: `velo://pdf-to-image/${encodeURIComponent(meta.filename)}#page=${pageNum}`,
+        mimeType: mime,
+        mediaType: 'image',
+        receivedBytes: outBuf.length,
+        totalBytes: outBuf.length,
+        state: 'completed',
+        createdAt: Date.now()
+      });
+      exported.push({ ...record, pageNumber: pageNum });
+    }
+  } finally {
+    if (!renderWin.isDestroyed()) renderWin.close();
+  }
+
+  if (exported.length > 0) {
+    showDownloadCompleteNotification(exported[0]);
+  }
+  return {
+    sourceFilename: meta.filename,
+    totalPages: meta.pageCount,
+    exported
+  };
+});
+
+ipcMain.handle('pdf:text-to-pdf', async (_event, { title, body }) => {
+  const cleanBody = String(body || '').trim();
+  if (!cleanBody) throw new Error('Enter note content to export as PDF.');
+  const cleanTitle = String(title || 'Velo Note').trim() || 'Velo Note';
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    @page { size: A4; margin: 16mm; }
+    body { font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; line-height: 1.65; }
+    h1 { font-size: 20px; margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid #cbd5e1; }
+    pre { white-space: pre-wrap; word-wrap: break-word; font-family: inherit; font-size: 13px; margin: 0; }
+  </style></head><body><h1>${escapeHtmlText(cleanTitle)}</h1><pre>${escapeHtmlText(cleanBody)}</pre></body></html>`;
+
+  const pdfBuf = await renderHtmlToPdfBuffer(html, 'A4');
+  const baseName = sanitizeFilename(cleanTitle).replace(/\.pdf$/i, '');
+  const savePath = uniqueDestPath(getDownloadsDir(), `${baseName}.pdf`);
+  fs.writeFileSync(savePath, pdfBuf);
+
+  return upsertDownloadRecord({
+    id: crypto.randomUUID(),
+    filename: path.basename(savePath),
+    filePath: savePath,
+    fileUrl: pathToFileURL(savePath).href,
+    url: 'velo://notes-pdf',
+    mimeType: 'application/pdf',
+    mediaType: 'pdf',
+    receivedBytes: pdfBuf.length,
+    totalBytes: pdfBuf.length,
+    state: 'completed',
+    createdAt: Date.now()
+  });
+});
+
+// --- Webpage Screenshot (Visible & Full-Page Stitched), QR Save, Note TXT Export, Site Data Cleaner ---
+async function stitchImageSlicesDataUrls(slices) {
+  const stitchWin = new BrowserWindow({
+    width: 120,
+    height: 120,
+    show: false,
+    webPreferences: { contextIsolation: true, nodeIntegration: false }
+  });
+  try {
+    await stitchWin.loadURL('data:text/html;charset=utf-8,<html><body><canvas id="c"></canvas></body></html>');
+    const dataUrl = await stitchWin.webContents.executeJavaScript(`
+      (async () => {
+        const slices = ${JSON.stringify(slices)};
+        const imgs = await Promise.all(slices.map((s) => new Promise((res, rej) => {
+          const im = new Image();
+          im.onload = () => res({ im, cropTop: s.cropTop || 0 });
+          im.onerror = rej;
+          im.src = s.dataUrl;
+        })));
+        const width = imgs[0].im.width;
+        const totalHeight = imgs.reduce((sum, x) => sum + Math.max(0, x.im.height - x.cropTop), 0);
+        const canvas = document.getElementById('c');
+        canvas.width = width;
+        canvas.height = Math.min(totalHeight, 16000);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        let y = 0;
+        for (const item of imgs) {
+          const drawH = item.im.height - item.cropTop;
+          if (drawH > 0 && y < canvas.height) {
+            ctx.drawImage(item.im, 0, item.cropTop, item.im.width, drawH, 0, y, width, drawH);
+            y += drawH;
+          }
+        }
+        return canvas.toDataURL('image/png');
+      })();
+    `);
+    return dataUrl;
+  } finally {
+    if (!stitchWin.isDestroyed()) stitchWin.close();
+  }
+}
+
+ipcMain.handle('page:capture-screenshot', async (_event, { webContentsId, title, mode = 'visible', format = 'png' }) => {
+  const targetWc = webContents.fromId(Number(webContentsId));
+  if (!targetWc || targetWc.isDestroyed()) {
+    throw new Error('Open a webpage first to take a screenshot.');
+  }
+  const ext = String(format || 'png').toLowerCase() === 'jpg' ? 'jpg' : 'png';
+  const mime = ext === 'jpg' ? 'image/jpeg' : 'image/png';
+  const baseName = sanitizeFilename(`${title || 'velo_screenshot'}_${mode}_${Date.now()}`);
+  let outBuf;
+
+  if (mode === 'full') {
+    const metrics = await targetWc.executeJavaScript(`(() => ({
+      scrollY: window.scrollY || 0,
+      innerH: window.innerHeight || 720,
+      scrollH: Math.max(document.body.scrollHeight || 0, document.documentElement.scrollHeight || 0, window.innerHeight || 720),
+      dpr: window.devicePixelRatio || 1
+    }))()`);
+    const maxSlices = 7;
+    const stepH = Math.max(200, metrics.innerH);
+    const totalH = Math.min(metrics.scrollH, stepH * maxSlices);
+    const slices = [];
+    let y = 0;
+    try {
+      while (y < totalH && slices.length < maxSlices) {
+        const targetY = Math.min(y, Math.max(0, totalH - stepH));
+        await targetWc.executeJavaScript(`window.scrollTo(0, ${targetY});`);
+        await new Promise((r) => setTimeout(r, 180));
+        const img = await targetWc.capturePage();
+        const prevEnd = slices.length === 0 ? 0 : (slices.length * stepH);
+        const overlapCss = slices.length === 0 ? 0 : Math.max(0, prevEnd - targetY);
+        const cropTop = Math.round(overlapCss * (metrics.dpr || 1));
+        slices.push({ dataUrl: img.toDataURL(), cropTop });
+        if (targetY + stepH >= totalH) break;
+        y += stepH;
+      }
+    } finally {
+      await targetWc.executeJavaScript(`window.scrollTo(0, ${metrics.scrollY || 0});`).catch(() => {});
+    }
+
+    if (slices.length <= 1) {
+      const single = await targetWc.capturePage();
+      outBuf = ext === 'jpg' ? single.toJPEG(92) : single.toPNG();
+    } else {
+      const stitchedDataUrl = await stitchImageSlicesDataUrls(slices);
+      const rawPng = Buffer.from(stitchedDataUrl.replace(/^data:image\/\w+;base64,/, ''), 'base64');
+      if (ext === 'jpg') {
+        const ni = nativeImage.createFromBuffer(rawPng);
+        outBuf = ni.toJPEG(92);
+      } else {
+        outBuf = rawPng;
+      }
+    }
+  } else {
+    const img = await targetWc.capturePage();
+    outBuf = ext === 'jpg' ? img.toJPEG(92) : img.toPNG();
+  }
+
+  const savePath = uniqueDestPath(getDownloadsDir(), `${baseName}.${ext}`);
+  fs.writeFileSync(savePath, outBuf);
+  const record = upsertDownloadRecord({
+    id: crypto.randomUUID(),
+    filename: path.basename(savePath),
+    filePath: savePath,
+    fileUrl: pathToFileURL(savePath).href,
+    url: targetWc.getURL(),
+    mimeType: mime,
+    mediaType: 'image',
+    receivedBytes: outBuf.length,
+    totalBytes: outBuf.length,
+    state: 'completed',
+    createdAt: Date.now()
+  });
+  showDownloadCompleteNotification(record);
+  return record;
+});
+
+ipcMain.handle('qr:save-png', async (_event, { dataUrl, label }) => {
+  if (!dataUrl || !String(dataUrl).startsWith('data:image/png;base64,')) {
+    throw new Error('Invalid QR image data.');
+  }
+  const buf = Buffer.from(String(dataUrl).replace(/^data:image\/png;base64,/, ''), 'base64');
+  const baseName = sanitizeFilename(`velo_qr_${label || Date.now()}`);
+  const savePath = uniqueDestPath(getDownloadsDir(), `${baseName}.png`);
+  fs.writeFileSync(savePath, buf);
+  return upsertDownloadRecord({
+    id: crypto.randomUUID(),
+    filename: path.basename(savePath),
+    filePath: savePath,
+    fileUrl: pathToFileURL(savePath).href,
+    url: 'velo://qr-share',
+    mimeType: 'image/png',
+    mediaType: 'image',
+    receivedBytes: buf.length,
+    totalBytes: buf.length,
+    state: 'completed',
+    createdAt: Date.now()
+  });
+});
+
+ipcMain.handle('files:save-text', async (_event, { title, content }) => {
+  const baseName = sanitizeFilename(title || `velo_note_${Date.now()}`);
+  const savePath = uniqueDestPath(getDownloadsDir(), `${baseName}.txt`);
+  const buf = Buffer.from(String(content || ''), 'utf8');
+  fs.writeFileSync(savePath, buf);
+  return upsertDownloadRecord({
+    id: crypto.randomUUID(),
+    filename: path.basename(savePath),
+    filePath: savePath,
+    fileUrl: pathToFileURL(savePath).href,
+    url: 'velo://quick-notes',
+    mimeType: 'text/plain',
+    mediaType: 'file',
+    receivedBytes: buf.length,
+    totalBytes: buf.length,
+    state: 'completed',
+    createdAt: Date.now()
+  });
+});
+
+ipcMain.handle('site:clear-data', async (_event, { origin, scope = 'site' }) => {
+  const ses = session.fromPartition('persist:velo-main');
+  const storages = ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'shadercache'];
+  if (scope === 'all') {
+    await ses.clearCache();
+    await ses.clearStorageData({ storages });
+    return { ok: true, summary: 'Cleared all cookies, site storage, and browser cache.' };
+  }
+  if (!origin || !/^https?:\/\//i.test(origin)) {
+    throw new Error('Open a website to clear data for its origin.');
+  }
+  await ses.clearStorageData({ origin, storages });
+  return { ok: true, summary: `Cleared cookies and site storage for ${origin}.` };
+});
+
 // --- Real Internet Speed Test Meter ---
 function httpsPing(url, signal) {
   return new Promise((resolve, reject) => {

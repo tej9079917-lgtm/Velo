@@ -24,20 +24,26 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.FindInPage
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Splitscreen
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +75,10 @@ fun PowerToolsSheet(
     detectedVideosCount: Int,
     downloadedVideosCount: Int,
     savedPdfsCount: Int,
+    closedTabsCount: Int,
+    activeZoomPercent: Int,
+    activeTabMuted: Boolean,
+    activeAutoRefreshSec: Int,
     isSecretVaultConfigured: Boolean,
     onToggleSplitView: () -> Unit,
     onOpenReaderMode: () -> Unit,
@@ -85,6 +95,12 @@ fun PowerToolsSheet(
     onOpenPdfTools: () -> Unit,
     onOpenSpeedTest: () -> Unit,
     onOpenSecretVaultSetup: () -> Unit,
+    onOpenPageControls: () -> Unit,
+    onOpenQrShare: () -> Unit,
+    onOpenScreenshot: () -> Unit,
+    onOpenSiteDataCleaner: () -> Unit,
+    onOpenTabSearch: () -> Unit,
+    onReopenClosedTab: () -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -166,13 +182,93 @@ fun PowerToolsSheet(
                 PowerToolCard(
                     icon = Icons.Default.PictureAsPdf,
                     title = "PDF Viewer & Conv.",
-                    subtitle = "Read PDF, Webpage/Img/Text to PDF",
+                    subtitle = "PDF → PNG/JPG, Webpage/Img/Text → PDF",
                     badge = if (savedPdfsCount > 0) "$savedPdfsCount" else "PDF",
                     accent = MaterialTheme.colorScheme.error,
                     enabled = true,
                     onClick = onOpenPdfTools,
                     tag = "tool_pdf_tools"
                 )
+            }
+            item {
+                val ctrlBadge = when {
+                    activeAutoRefreshSec > 0 -> "${activeAutoRefreshSec}s"
+                    activeTabMuted -> "MUTE"
+                    activeZoomPercent != 100 -> "$activeZoomPercent%"
+                    else -> "TOOLS"
+                }
+                PowerToolCard(
+                    icon = Icons.Default.Tune,
+                    title = "Page Controls",
+                    subtitle = "Zoom, Mute, Dark Web, UA & Auto-Refresh",
+                    badge = ctrlBadge,
+                    accent = MaterialTheme.colorScheme.primary,
+                    enabled = true,
+                    onClick = onOpenPageControls,
+                    tag = "tool_page_controls"
+                )
+            }
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.PhotoCamera,
+                    title = "Page Screenshot",
+                    subtitle = if (hasActiveWebPage) "Capture visible or full-page PNG/JPG" else "Open a webpage first",
+                    badge = "CAPTURE",
+                    accent = ShieldEmerald,
+                    enabled = hasActiveWebPage,
+                    onClick = onOpenScreenshot,
+                    tag = "tool_page_screenshot"
+                )
+            }
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.QrCode2,
+                    title = "QR Code Share",
+                    subtitle = if (hasActiveWebPage) "Generate offline QR & save PNG" else "Open a webpage first",
+                    badge = "QR",
+                    accent = MaterialTheme.colorScheme.secondary,
+                    enabled = hasActiveWebPage,
+                    onClick = onOpenQrShare,
+                    tag = "tool_qr_share"
+                )
+            }
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.CleaningServices,
+                    title = "Site Data Cleaner",
+                    subtitle = "Clear cookies & storage for site or all",
+                    badge = "CLEAN",
+                    accent = WarningAmber,
+                    enabled = true,
+                    onClick = onOpenSiteDataCleaner,
+                    tag = "tool_site_data_cleaner"
+                )
+            }
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.Search,
+                    title = "Quick Tab Search",
+                    subtitle = "Filter open tabs & recently closed tabs",
+                    badge = if (closedTabsCount > 0) "$closedTabsCount CLOSED" else "TABS",
+                    accent = MaterialTheme.colorScheme.tertiary,
+                    enabled = true,
+                    onClick = onOpenTabSearch,
+                    tag = "tool_tab_search"
+                )
+            }
+            if (closedTabsCount > 0) {
+                item {
+                    PowerToolCard(
+                        icon = Icons.Default.History,
+                        title = "Reopen Closed Tab",
+                        subtitle = "Restore your most recently closed tab",
+                        badge = "$closedTabsCount",
+                        accent = ShieldEmerald,
+                        enabled = true,
+                        onClick = onReopenClosedTab,
+                        tag = "tool_reopen_closed_tab"
+                    )
+                }
             }
             item {
                 PowerToolCard(

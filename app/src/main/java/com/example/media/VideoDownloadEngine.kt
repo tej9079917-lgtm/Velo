@@ -1009,6 +1009,118 @@ class VideoDownloadEngine(private val context: Context) {
         return result.savedToDownloads || result.savedToGallery
     }
 
+    suspend fun importAndPublishLocalImage(
+        sourceFile: File,
+        title: String,
+        formatLabel: String,
+        mimeType: String,
+        qualityLabel: String,
+        sourceTag: String
+    ): Result<DownloadedVideoResult> = withContext(Dispatchers.IO) {
+        try {
+            val ext = if (formatLabel.equals("JPG", ignoreCase = true) || mimeType.contains("jpeg")) "jpg" else "png"
+            val id = "img_${UUID.randomUUID().toString().take(8)}"
+            val safeFile = createConfinedFile("$id.$ext")
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(safeFile).use { output ->
+                    input.copyTo(output, bufferSize = 16 * 1024)
+                    output.flush()
+                }
+            }
+            val cleanTitle = title.trim().ifBlank { "Velo_Image" }.take(60)
+            val pubName = sanitizePublicFileName("$cleanTitle.$ext")
+            val sharedSave = sharedStorageManager.publishToSharedStorage(safeFile, pubName, mimeType)
+            Result.success(
+                DownloadedVideoResult(
+                    id = id,
+                    title = cleanTitle,
+                    sourceUrl = sourceTag,
+                    localPath = safeFile.canonicalPath,
+                    mimeType = mimeType,
+                    formatLabel = formatLabel.uppercase(),
+                    qualityLabel = qualityLabel,
+                    byteSize = safeFile.length(),
+                    savedToPublicDownloads = sharedSave.savedToDownloads,
+                    savedToGallery = sharedSave.savedToGallery
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveImageBitmapToDownloadsAndGallery(
+        bitmap: Bitmap,
+        baseTitle: String,
+        useJpeg: Boolean = false,
+        sourceTag: String = "velo://capture"
+    ): Result<DownloadedVideoResult> = withContext(Dispatchers.IO) {
+        try {
+            val ext = if (useJpeg) "jpg" else "png"
+            val mime = if (useJpeg) "image/jpeg" else "image/png"
+            val fmtLabel = if (useJpeg) "JPG" else "PNG"
+            val id = "cap_${UUID.randomUUID().toString().take(8)}"
+            val safeFile = createConfinedFile("$id.$ext")
+            FileOutputStream(safeFile).use { out ->
+                if (useJpeg) {
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                } else {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                out.flush()
+            }
+            val friendlyTitle = baseTitle.trim().ifBlank { "Velo_Capture" }.take(56)
+            val pubName = sanitizePublicFileName("$friendlyTitle.$ext")
+            val sharedSave = sharedStorageManager.publishToSharedStorage(safeFile, pubName, mime)
+            Result.success(
+                DownloadedVideoResult(
+                    id = id,
+                    title = friendlyTitle,
+                    sourceUrl = sourceTag,
+                    localPath = safeFile.canonicalPath,
+                    mimeType = mime,
+                    formatLabel = fmtLabel,
+                    qualityLabel = "${bitmap.width}×${bitmap.height}",
+                    byteSize = safeFile.length(),
+                    savedToPublicDownloads = sharedSave.savedToDownloads,
+                    savedToGallery = sharedSave.savedToGallery
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveTextDocumentToDownloads(
+        title: String,
+        body: String
+    ): Result<DownloadedVideoResult> = withContext(Dispatchers.IO) {
+        try {
+            val id = "txt_${UUID.randomUUID().toString().take(8)}"
+            val safeFile = createConfinedFile("$id.txt")
+            safeFile.writeText(body, Charsets.UTF_8)
+            val friendlyTitle = title.trim().ifBlank { "Velo_Note" }.take(56)
+            val pubName = sanitizePublicFileName("$friendlyTitle.txt")
+            val sharedSave = sharedStorageManager.publishToSharedStorage(safeFile, pubName, "text/plain")
+            Result.success(
+                DownloadedVideoResult(
+                    id = id,
+                    title = friendlyTitle,
+                    sourceUrl = "velo://notes",
+                    localPath = safeFile.canonicalPath,
+                    mimeType = "text/plain",
+                    formatLabel = "TXT",
+                    qualityLabel = "Text Note",
+                    byteSize = safeFile.length(),
+                    savedToPublicDownloads = sharedSave.savedToDownloads,
+                    savedToGallery = false
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun fetchText(url: String, referer: String?, userAgent: String?): String? {
         val req = buildAuthenticatedRequest(url, referer, userAgent)
         val call = httpClient.newCall(req)

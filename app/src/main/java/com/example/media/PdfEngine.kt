@@ -405,44 +405,130 @@ class PdfEngine(private val context: Context) {
         }
     }
 
-    suspend fun convertPdfToPngImages(pdfFilePath: String, maxPages: Int = 15): Result<List<File>> =
-        withContext(Dispatchers.IO) {
-            val file = File(pdfFilePath)
-            if (!file.exists() || !isAllowedReadablePdf(file)) {
-                return@withContext Result.failure(IllegalArgumentException("PDF file not found."))
+    enum class PdfImageFormat(val label: String, val ext: String, val mimeType: String) {
+        PNG("PNG", "png", "image/png"),
+        JPG("JPG", "jpg", "image/jpeg")
+    }
+
+    data class ExtractedPdfPageImage(
+        val pageNumber: Int,
+        val file: File,
+        val width: Int,
+        val height: Int,
+        val format: PdfImageFormat
+    )
+
+    fun parsePageSelectionRange(
+        mode: String,
+        customRange: String,
+        currentPageOneBased: Int,
+        pageCount: Int
+    ): List<Int> {
+        if (pageCount <= 0) return emptyList()
+        return when (mode.lowercase()) {
+            "current" -> listOf((currentPageOneBased - 1).coerceIn(0, pageCount - 1))
+            "range" -> {
+                val selected = linkedSetOf<Int>()
+                customRange.split(",", ";", " ").forEach { rawToken ->
+                    val token = rawToken.trim()
+                    if (token.isBlank()) return@forEach
+                    if (token.contains("-")) {
+                        val parts = token.split("-", limit = 2)
+                        val start = parts.getOrNull(0)?.trim()?.toIntOrNull()
+                        val end = parts.getOrNull(1)?.trim()?.toIntOrNull()
+                        if (start != null && end != null) {
+                            val lo = min(start, end).coerceIn(1, pageCount)
+                            val hi = max(start, end).coerceIn(1, pageCount)
+                            for (p in lo..hi) selected.add(p - 1)
+                        }
+                    } else {
+                        val p = token.toIntOrNull()
+                        if (p != null && p in 1..pageCount) {
+                            selected.add(p - 1)
+                        }
+                    }
+                }
+                if (selected.isEmpty()) (0 until pageCount).toList() else selected.sorted()
             }
-            val outputFiles = mutableListOf<File>()
-            try {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        val count = min(renderer.pageCount, maxPages)
-                        val prefix = "img_${UUID.randomUUID().toString().take(8)}"
-                        for (i in 0 until count) {
-                            renderer.openPage(i).use { page ->
-                                val w = (page.width * 2f).toInt().coerceIn(595, 1800)
-                                val h = (page.height * 2f).toInt().coerceIn(842, 2600)
-                                val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                try {
-                                    Canvas(bmp).drawColor(Color.WHITE)
-                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    val pngFile = File(exportedImagesDir, "${prefix}_page_${i + 1}.png")
-                                    FileOutputStream(pngFile).use { out ->
+            else -> (0 until pageCount).toList()
+        }
+    }
+
+    suspend fun convertPdfPagesToImages(
+        pdfFilePath: String,
+        format: PdfImageFormat = PdfImageFormat.PNG,
+        pageIndices: List<Int>? = null,
+        highDpi: Boolean = true
+    ): Result<List<ExtractedPdfPageImage>> = withContext(Dispatchers.IO) {
+        val file = File(pdfFilePath)
+        if (!file.exists() || !isAllowedReadablePdf(file)) {
+            return@withContext Result.failure(IllegalArgumentException("PDF file not found or unreadable."))
+        }
+        val outputImages = mutableListOf<ExtractedPdfPageImage>()
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val total = renderer.pageCount
+                    if (total <= 0) {
+                        return@withContext Result.failure(IllegalArgumentException("PDF has no renderable pages."))
+                    }
+                    val targetPages = (pageIndices ?: (0 until total).toList())
+                        .filter { it in 0 until total }
+                        .distinct()
+                        .take(50)
+                    if (targetPages.isEmpty()) {
+                        return@withContext Result.failure(IllegalArgumentException("No valid pages matched that range."))
+                    }
+                    val scale = if (highDpi) 2.2f else 1.5f
+                    val maxW = if (highDpi) 2200 else 1400
+                    val maxH = if (highDpi) 3200 else 2000
+                    val prefix = "pdfimg_${UUID.randomUUID().toString().take(8)}"
+
+                    for (pageIdx in targetPages) {
+                        renderer.openPage(pageIdx).use { page ->
+                            val w = (page.width * scale).toInt().coerceIn(595, maxW)
+                            val h = (page.height * scale).toInt().coerceIn(842, maxH)
+                            val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                            try {
+                                Canvas(bmp).drawColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                val outFile = File(exportedImagesDir, "${prefix}_page_${pageIdx + 1}.${format.ext}")
+                                FileOutputStream(outFile).use { out ->
+                                    if (format == PdfImageFormat.JPG) {
+                                        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                                    } else {
                                         bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
-                                        out.flush()
                                     }
-                                    outputFiles.add(pngFile)
-                                } finally {
-                                    bmp.recycle()
+                                    out.flush()
                                 }
+                                outputImages.add(
+                                    ExtractedPdfPageImage(
+                                        pageNumber = pageIdx + 1,
+                                        file = outFile,
+                                        width = w,
+                                        height = h,
+                                        format = format
+                                    )
+                                )
+                            } finally {
+                                bmp.recycle()
                             }
                         }
                     }
                 }
-                Result.success(outputFiles)
-            } catch (e: Exception) {
-                Result.failure(e)
             }
+            Result.success(outputImages)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
+    }
+
+    suspend fun convertPdfToPngImages(pdfFilePath: String, maxPages: Int = 15): Result<List<File>> {
+        val count = getPageCount(pdfFilePath)
+        val indices = (0 until min(count, maxPages)).toList()
+        return convertPdfPagesToImages(pdfFilePath, PdfImageFormat.PNG, indices, highDpi = true)
+            .map { list -> list.map { it.file } }
+    }
 
     suspend fun exportPdfToUri(filePath: String, destinationUri: Uri): Result<Unit> =
         withContext(Dispatchers.IO) {
@@ -538,8 +624,11 @@ class PdfEngine(private val context: Context) {
             return false
         }
         val pdfBase = pdfDir.canonicalPath + File.separator
+        val downloadsBase = File(context.filesDir, "velo_downloads").canonicalPath + File.separator
         val previewBase = File(context.cacheDir, "vault_preview").canonicalPath + File.separator
-        return canonical.startsWith(pdfBase) || canonical.startsWith(previewBase)
+        return canonical.startsWith(pdfBase) ||
+            canonical.startsWith(downloadsBase) ||
+            canonical.startsWith(previewBase)
     }
 
     companion object {

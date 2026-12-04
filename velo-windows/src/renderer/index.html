@@ -19,6 +19,8 @@
       <div class="tab-actions">
         <button id="btn-new-tab" class="icon-btn" title="New Tab (Ctrl+T)">+</button>
         <button id="btn-new-private" class="icon-btn private-accent" title="New Private Tab (Ctrl+Shift+N)">Priv</button>
+        <button id="btn-tab-search" class="icon-btn" title="Search Open &amp; Closed Tabs (Ctrl+Shift+A)">Tabs</button>
+        <button id="btn-reopen-closed" class="icon-btn" title="Reopen Recently Closed Tab (Ctrl+Shift+T)">&#8630;</button>
         <button id="btn-split-toggle" class="icon-btn" title="Toggle Split-Screen">Split</button>
         <button id="btn-theme-toggle" class="icon-btn" title="Toggle Light / Dark Theme">Theme</button>
       </div>
@@ -42,10 +44,12 @@
           placeholder="Search the web or enter URL..."
           aria-label="Address and search bar"
         />
+        <button type="button" id="btn-copy-url" class="omni-inline-btn copy-url-btn" title="Copy Current URL to Clipboard">Copy</button>
         <button type="button" id="btn-bookmark" class="omni-inline-btn" title="Bookmark this page">&#9734;</button>
       </form>
 
       <div class="tool-controls">
+        <button id="btn-zoom-pill" class="pill-btn hidden" title="Click to reset page zoom to 100%">100%</button>
         <button id="btn-shield" class="pill-btn shield-on" title="Ad & Tracker Blocker">
           <span>Shield</span>
           <span id="shield-count" class="badge">0</span>
@@ -61,9 +65,78 @@
         <button id="btn-pdf-tools" class="pill-btn" title="PDF Viewer & Converter">PDF</button>
         <button id="btn-speedtest" class="pill-btn" title="Built-in Internet Speed Test">Speed</button>
         <button id="btn-pw-vault" class="pill-btn" title="3-Layer Encrypted Password Vault">Passwords</button>
+        <button id="btn-browser-tools" class="pill-btn accent-btn" title="Reader, Zoom, Find, QR, Screenshot, Notes, Dark Web &amp; More">Tools</button>
         <button id="btn-settings" class="icon-btn" title="Settings & History">&#9881;</button>
       </div>
     </nav>
+
+    <!-- Floating Right-Click Context Menu for #nav-bar -->
+    <div id="navbar-context-menu" class="context-menu hidden" role="menu" aria-label="Navigation bar options">
+      <button id="ctx-nav-copy-url" class="context-menu-item" role="menuitem">Copy Current URL</button>
+      <button id="ctx-nav-open-new-tab" class="context-menu-item" role="menuitem">Open in New Tab</button>
+      <button id="ctx-nav-duplicate-tab" class="context-menu-item" role="menuitem">Duplicate Tab</button>
+      <div class="context-menu-divider"></div>
+      <button id="ctx-nav-pin-tab" class="context-menu-item" role="menuitem">Pin Tab</button>
+    </div>
+
+    <!-- Floating Find in Page Bar (Ctrl+F) -->
+    <div id="find-in-page-bar" class="find-bar hidden">
+      <input id="find-in-page-input" type="text" class="text-input" placeholder="Find in page..." />
+      <span id="find-in-page-count" class="pip-time-text">0 / 0</span>
+      <button id="btn-find-prev" class="small-btn" title="Previous match (Shift+Enter)">&#8593;</button>
+      <button id="btn-find-next" class="small-btn" title="Next match (Enter)">&#8595;</button>
+      <button id="btn-find-close" class="small-btn danger-btn" title="Close (Esc)">&times;</button>
+    </div>
+
+    <!-- Floating Browser Power Tools Popover (13 Browser Features) -->
+    <div id="browser-tools-popover" class="tools-popover hidden">
+      <div class="tools-popover-header">
+        <strong>Browser Power Tools</strong>
+        <span class="modal-sub" style="margin:0;">Quick page &amp; tab utilities</span>
+      </div>
+      <div class="tools-zoom-row">
+        <span class="field-label">Page Zoom</span>
+        <div class="inline-row">
+          <button id="btn-tool-zoom-out" class="small-btn" title="Zoom Out (Ctrl+-)">&minus;</button>
+          <button id="btn-tool-zoom-reset" class="small-btn" title="Reset Zoom (Ctrl+0)"><span id="tools-zoom-val">100%</span></button>
+          <button id="btn-tool-zoom-in" class="small-btn" title="Zoom In (Ctrl++)">+</button>
+        </div>
+      </div>
+      <div class="tools-grid">
+        <button id="btn-tool-reader" class="tool-pop-btn">Reader + TTS</button>
+        <button id="btn-tool-find" class="tool-pop-btn">Find in Page</button>
+        <button id="btn-tool-qr" class="tool-pop-btn">QR Code Share</button>
+        <button id="btn-tool-notes" class="tool-pop-btn">Quick Notes</button>
+        <button id="btn-tool-screenshot-vis" class="tool-pop-btn">Screenshot View</button>
+        <button id="btn-tool-screenshot-full" class="tool-pop-btn">Full Screenshot</button>
+        <button id="btn-tool-mute" class="tool-pop-btn">Mute Tab</button>
+        <button id="btn-tool-dark-web" class="tool-pop-btn">Dark Webpages: OFF</button>
+        <button id="btn-tool-closed-tabs" class="tool-pop-btn">Recently Closed (0)</button>
+        <button id="btn-tool-site-data" class="tool-pop-btn">Site Data Cleaner</button>
+      </div>
+      <div class="tools-select-row">
+        <label class="field-label" for="tools-ua-select">User-Agent:</label>
+        <select id="tools-ua-select" class="select-input flex-1">
+          <option value="default">Default (Velo Chromium)</option>
+          <option value="desktop">Desktop Chrome (Win11)</option>
+          <option value="mobile">Mobile Android Chrome</option>
+          <option value="iphone">iPhone Safari (iOS 18)</option>
+          <option value="firefox">Desktop Firefox</option>
+        </select>
+      </div>
+      <div class="tools-select-row">
+        <label class="field-label" for="tools-autorefresh-select">Auto-Refresh:</label>
+        <select id="tools-autorefresh-select" class="select-input">
+          <option value="0">Off</option>
+          <option value="15">Every 15s</option>
+          <option value="30">Every 30s</option>
+          <option value="60">Every 1 min</option>
+          <option value="300">Every 5 min</option>
+          <option value="600">Every 10 min</option>
+        </select>
+        <span id="tools-autorefresh-countdown" class="pip-time-text"></span>
+      </div>
+    </div>
 
     <!-- All-in-One Docked Apps Bar -->
     <div id="apps-bar">
@@ -459,24 +532,62 @@
       </div>
     </div>
 
-    <!-- 5. PDF Viewer & Converter Modal -->
+    <!-- 5. PDF Viewer & Converter Modal (Including Fixed PDF -> Images Exporter) -->
     <div id="modal-pdf" class="modal-backdrop hidden">
       <div class="modal-window wide-modal tall-modal">
         <div class="modal-header">
           <div>
             <h2 id="pdf-viewer-title">PDF Viewer &amp; Converter</h2>
-            <p class="modal-sub">Open local PDFs, save the active webpage as PDF, or combine images into a PDF</p>
+            <p class="modal-sub">Open PDFs, export webpages or images to PDF, or convert PDF pages to PNG/JPG images</p>
           </div>
           <div class="header-actions">
             <button id="btn-pdf-open-local" class="small-btn">Open PDF</button>
-            <button id="btn-pdf-from-page" class="primary-btn">Current Page &rarr; PDF</button>
+            <button id="btn-pdf-from-page" class="small-btn">Page &rarr; PDF</button>
             <button id="btn-pdf-from-images" class="small-btn">Images &rarr; PDF</button>
+            <button id="btn-pdf-to-images-toggle" class="primary-btn">PDF &rarr; Images</button>
             <button class="icon-btn modal-close" data-close="modal-pdf">&times;</button>
           </div>
         </div>
         <div class="modal-body pdf-body">
+          <!-- Fixed PDF-to-Image Converter Panel -->
+          <div id="pdf-to-image-panel" class="pdf-export-panel hidden">
+            <div class="inline-row space-between">
+              <div class="inline-row">
+                <strong>PDF &rarr; Images Exporter</strong>
+                <span id="pdf-export-source-label" class="modal-sub" style="margin:0;">No PDF selected</span>
+              </div>
+              <button id="btn-pdf-export-pick" class="small-btn">Pick PDF File</button>
+            </div>
+            <div class="inline-row" style="margin-top:8px; flex-wrap:wrap;">
+              <label class="inline-row">Format:
+                <select id="pdf-export-format" class="select-input">
+                  <option value="png">PNG (Lossless)</option>
+                  <option value="jpg">JPG (Compact)</option>
+                </select>
+              </label>
+              <label class="inline-row">Pages:
+                <select id="pdf-export-page-mode" class="select-input">
+                  <option value="all">All Pages</option>
+                  <option value="current">Single Page</option>
+                  <option value="custom">Custom Range (e.g. 1-3, 5)</option>
+                </select>
+              </label>
+              <input id="pdf-export-current-page" type="number" min="1" value="1" class="text-input hidden" style="width:78px;" placeholder="Page #" />
+              <input id="pdf-export-range-input" type="text" class="text-input hidden" style="width:170px;" placeholder="e.g. 1-3, 5" />
+              <label class="inline-row">Quality:
+                <select id="pdf-export-dpi" class="select-input">
+                  <option value="hd">HD (2x Crisp)</option>
+                  <option value="std">Standard (1x Fast)</option>
+                </select>
+              </label>
+              <button id="btn-pdf-export-run" class="primary-btn">Export to Downloads\Velo</button>
+            </div>
+            <div id="pdf-export-progress" class="modal-sub hidden" style="margin-top:6px; color:var(--accent);"></div>
+            <div id="pdf-exported-grid" class="pdf-thumb-grid"></div>
+          </div>
+
           <div id="pdf-empty-state" class="empty-state">
-            <p>No PDF loaded yet. Click <strong>Open PDF</strong>, <strong>Current Page &rarr; PDF</strong>, or <strong>Images &rarr; PDF</strong>.</p>
+            <p>No PDF loaded yet. Click <strong>Open PDF</strong>, <strong>Page &rarr; PDF</strong>, <strong>Images &rarr; PDF</strong>, or <strong>PDF &rarr; Images</strong>.</p>
           </div>
           <iframe id="pdf-embed-frame" class="pdf-frame hidden" title="Velo PDF Viewer"></iframe>
         </div>
@@ -652,9 +763,155 @@
         </div>
       </div>
     </div>
+    <!-- 10. Reader Mode + Text-to-Speech Modal -->
+    <div id="modal-reader" class="modal-backdrop hidden">
+      <div id="reader-modal-window" class="modal-window wide-modal tall-modal" data-reader-theme="dark">
+        <div class="modal-header">
+          <div style="min-width:0; flex:1;">
+            <h2 id="reader-title">Reader Mode</h2>
+            <p class="modal-sub" id="reader-meta">Distraction-free reading with voice narration</p>
+          </div>
+          <div class="header-actions">
+            <select id="reader-font-select" class="select-input">
+              <option value="serif">Serif</option>
+              <option value="sans">Sans-Serif</option>
+              <option value="mono">Monospace</option>
+            </select>
+            <select id="reader-theme-select" class="select-input">
+              <option value="dark">Dark</option>
+              <option value="sepia">Sepia</option>
+              <option value="light">Light</option>
+            </select>
+            <button id="btn-reader-size-down" class="small-btn">A-</button>
+            <button id="btn-reader-size-up" class="small-btn">A+</button>
+            <select id="reader-tts-speed" class="select-input" title="Speech speed">
+              <option value="0.75">0.75x</option>
+              <option value="1" selected>1.0x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="2">2.0x</option>
+            </select>
+            <button id="btn-reader-tts" class="primary-btn">Read Aloud</button>
+            <button class="icon-btn modal-close" data-close="modal-reader">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body reader-article-wrap">
+          <article id="reader-article-body" class="reader-article"></article>
+        </div>
+      </div>
+    </div>
+
+    <!-- 11. Offline QR Code Page Sharer Modal -->
+    <div id="modal-qr" class="modal-backdrop hidden">
+      <div class="modal-window medium-modal">
+        <div class="modal-header">
+          <div>
+            <h2>QR Code Page Share</h2>
+            <p class="modal-sub">Scan with your phone camera to open this page instantly (100% offline)</p>
+          </div>
+          <button class="icon-btn modal-close" data-close="modal-qr">&times;</button>
+        </div>
+        <div class="modal-body qr-modal-body">
+          <div class="qr-canvas-frame">
+            <canvas id="qr-canvas" width="240" height="240"></canvas>
+          </div>
+          <div id="qr-url-label" class="qr-url-text"></div>
+          <div class="inline-row">
+            <button id="btn-qr-copy-url" class="small-btn">Copy URL</button>
+            <button id="btn-qr-save-png" class="primary-btn">Save QR PNG</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 12. Quick Notes & Web Clipper Modal -->
+    <div id="modal-notes" class="modal-backdrop hidden">
+      <div class="modal-window wide-modal">
+        <div class="modal-header">
+          <div>
+            <h2>Quick Notes &amp; Web Clipper</h2>
+            <p class="modal-sub">Save notes, clip text from the active webpage, and export to TXT or PDF</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-note-clip-page" class="primary-btn">Clip Active Page</button>
+            <button class="icon-btn modal-close" data-close="modal-notes">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <form id="note-editor-form" class="stacked-form">
+            <div class="inline-row">
+              <input id="note-title-input" type="text" class="text-input flex-1" placeholder="Note title..." />
+              <input id="note-tag-input" type="text" class="text-input" style="width:150px;" placeholder="Tag (optional)" />
+            </div>
+            <textarea id="note-body-input" class="text-input note-textarea" rows="3" placeholder="Write a quick note or click Clip Active Page..."></textarea>
+            <div class="inline-row space-between">
+              <span id="note-source-url" class="modal-sub" style="margin:0;"></span>
+              <button type="submit" class="primary-btn">Save Note</button>
+            </div>
+          </form>
+          <div class="inline-row" style="margin-top:10px;">
+            <input id="notes-search-input" type="text" class="text-input flex-1" placeholder="Search saved notes..." />
+          </div>
+          <div id="notes-list" class="item-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 13. Quick Tab Search & Recently Closed Tabs Modal -->
+    <div id="modal-tab-search" class="modal-backdrop hidden">
+      <div class="modal-window wide-modal">
+        <div class="modal-header">
+          <div>
+            <h2>Tab Search &amp; Recently Closed</h2>
+            <p class="modal-sub">Jump to any open tab or reopen closed tabs (Ctrl+Shift+A / Ctrl+Shift+T)</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-clear-closed-tabs" class="small-btn danger-btn">Clear Closed</button>
+            <button class="icon-btn modal-close" data-close="modal-tab-search">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <input id="tab-search-input" type="text" class="text-input" placeholder="Filter open and recently closed tabs..." />
+          <h3 class="section-label">Open Tabs</h3>
+          <div id="tab-search-open-list" class="item-list"></div>
+          <h3 class="section-label">Recently Closed Tabs</h3>
+          <div id="tab-search-closed-list" class="item-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 14. Site Data & Cookie Cleaner Modal -->
+    <div id="modal-site-data" class="modal-backdrop hidden">
+      <div class="modal-window medium-modal">
+        <div class="modal-header">
+          <div>
+            <h2>Site Data &amp; Cookie Cleaner</h2>
+            <p class="modal-sub">Remove cookies, localStorage, and cached files for this site or globally</p>
+          </div>
+          <button class="icon-btn modal-close" data-close="modal-site-data">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-row">
+            <div>
+              <strong>Active Site Origin</strong>
+              <p id="site-data-origin" class="modal-sub">No active website</p>
+            </div>
+            <button id="btn-clear-current-site" class="primary-btn">Clear Site Data</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>All Browsing Data &amp; Cache</strong>
+              <p class="modal-sub">Clears cookies, site storage, service workers, and HTTP cache across all websites</p>
+            </div>
+            <button id="btn-clear-all-site-data" class="small-btn danger-btn">Clear All</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="./pro-player.js"></script>
+  <script src="./browser-tools.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

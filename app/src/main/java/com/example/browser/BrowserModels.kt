@@ -30,6 +30,21 @@ enum class SplitPane {
     SECONDARY
 }
 
+enum class UserAgentMode(val label: String, val shortLabel: String) {
+    DEFAULT("Default (Auto)", "Auto"),
+    DESKTOP("Desktop (Chrome)", "Desktop"),
+    MOBILE("Mobile (Android)", "Android"),
+    IPHONE("iPhone (Safari)", "iPhone"),
+    FIREFOX("Desktop (Firefox)", "Firefox")
+}
+
+data class ClosedTabRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val url: String,
+    val closedAtMillis: Long = System.currentTimeMillis()
+)
+
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "New Tab",
@@ -42,6 +57,12 @@ data class BrowserTab(
     val isSecureHttps: Boolean = true,
     val blockedCount: Int = 0,
     val isDesktopMode: Boolean = false,
+    val isPinned: Boolean = false,
+    val isMuted: Boolean = false,
+    val zoomPercent: Int = 100,
+    val userAgentMode: UserAgentMode = UserAgentMode.DEFAULT,
+    val autoRefreshSec: Int = 0,
+    val autoRefreshRemaining: Int = 0,
     val isShowingOfflineSnapshot: Boolean = false,
     val insecureUpgradeBlockedUrl: String? = null,
     val focusBlockedHost: String? = null

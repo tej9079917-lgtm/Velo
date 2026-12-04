@@ -68,6 +68,9 @@ class WebViewTabManager(
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val currentHosts = ConcurrentHashMap<String, String>()
     private val httpBypassUrls = ConcurrentHashMap.newKeySet<String>()
+    private val mutedTabIds = ConcurrentHashMap.newKeySet<String>()
+    private val tabZoomLevels = ConcurrentHashMap<String, Int>()
+    private val tabUserAgents = ConcurrentHashMap<String, UserAgentMode>()
 
     @Volatile
     var adBlockEnabled: Boolean = true
@@ -337,6 +340,13 @@ class WebViewTabManager(
                             view.evaluateJavascript(appScript, null)
                         }
                         applyDarkPageStyle(view, darkWebPagesEnabled)
+                        if (mutedTabIds.contains(tab.id)) {
+                            applyTabMuteJs(view, true)
+                        }
+                        val desiredZoom = tabZoomLevels[tab.id] ?: 100
+                        if (view.settings.textZoom != desiredZoom) {
+                            view.settings.textZoom = desiredZoom
+                        }
                         scanPageForVideos(tab.id)
                         scanPageForImages(tab.id)
                     }
@@ -393,13 +403,153 @@ class WebViewTabManager(
     }
 
     fun applyDesktopMode(tabId: String, desktop: Boolean) {
+        setTabUserAgent(tabId, if (desktop) UserAgentMode.DESKTOP else UserAgentMode.DEFAULT)
+    }
+
+    fun setTabUserAgent(tabId: String, mode: UserAgentMode) {
+        tabUserAgents[tabId] = mode
         val wv = webViews[tabId] ?: return
-        wv.settings.userAgentString = if (desktop) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            null
+        wv.settings.userAgentString = resolveUserAgentString(mode)
+        wv.settings.useWideViewPort = true
+        wv.settings.loadWithOverviewMode = true
+        if (!wv.url.isNullOrBlank()) {
+            wv.reload()
         }
-        wv.reload()
+    }
+
+    private fun resolveUserAgentString(mode: UserAgentMode): String? = when (mode) {
+        UserAgentMode.DEFAULT -> null
+        UserAgentMode.DESKTOP -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        UserAgentMode.MOBILE -> "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        UserAgentMode.IPHONE -> "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+        UserAgentMode.FIREFOX -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0"
+    }
+
+    fun setTabZoom(tabId: String, zoomPercent: Int) {
+        val clamped = zoomPercent.coerceIn(50, 200)
+        tabZoomLevels[tabId] = clamped
+        webViews[tabId]?.settings?.textZoom = clamped
+    }
+
+    fun setTabMuted(tabId: String, muted: Boolean) {
+        if (muted) mutedTabIds.add(tabId) else mutedTabIds.remove(tabId)
+        webViews[tabId]?.let { applyTabMuteJs(it, muted) }
+    }
+
+    private fun applyTabMuteJs(webView: WebView, muted: Boolean) {
+        val flag = if (muted) "true" else "false"
+        val js = """
+            (function() {
+                window.__veloTabMuted = $flag;
+                function syncMedia() {
+                    var els = document.querySelectorAll('video, audio');
+                    for (var i = 0; i < els.length; i++) {
+                        try { els[i].muted = !!window.__veloTabMuted; } catch (e) {}
+                    }
+                }
+                syncMedia();
+                if (!window.__veloMuteObserver && window.MutationObserver && document.documentElement) {
+                    window.__veloMuteObserver = new MutationObserver(function() {
+                        if (window.__veloTabMuted) syncMedia();
+                    });
+                    window.__veloMuteObserver.observe(document.documentElement, { childList: true, subtree: true });
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
+     * Captures a visible viewport or full-page scrolled Bitmap of the active tab's WebView.
+     * Must be invoked on Main thread (handled safely via callback).
+     */
+    fun captureWebViewScreenshot(
+        tabId: String,
+        fullPage: Boolean,
+        onCaptured: (Bitmap?) -> Unit
+    ) {
+        val wv = webViews[tabId]
+        if (wv == null || wv.width <= 0 || wv.height <= 0) {
+            onCaptured(null)
+            return
+        }
+        mainHandler.post {
+            try {
+                val width = wv.width.coerceAtLeast(360)
+                if (!fullPage) {
+                    val height = wv.height.coerceAtLeast(360)
+                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(bmp)
+                    canvas.drawColor(android.graphics.Color.WHITE)
+                    canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
+                    wv.draw(canvas)
+                    onCaptured(bmp)
+                } else {
+                    val density = wv.resources.displayMetrics.density
+                    val rawContentHeight = (wv.contentHeight * density).toInt().coerceAtLeast(wv.height)
+                    val cappedHeight = rawContentHeight.coerceIn(wv.height, 9600)
+                    val scale = if (width > 1200) 1200f / width.toFloat() else 1f
+                    val outW = (width * scale).toInt().coerceAtLeast(320)
+                    val outH = (cappedHeight * scale).toInt().coerceAtLeast(320)
+                    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(bmp)
+                    canvas.drawColor(android.graphics.Color.WHITE)
+                    val origScrollX = wv.scrollX
+                    val origScrollY = wv.scrollY
+                    canvas.save()
+                    canvas.scale(scale, scale)
+                    wv.scrollTo(0, 0)
+                    wv.draw(canvas)
+                    canvas.restore()
+                    wv.scrollTo(origScrollX, origScrollY)
+                    onCaptured(bmp)
+                }
+            } catch (_: Throwable) {
+                onCaptured(null)
+            }
+        }
+    }
+
+    fun clearSiteData(originUrl: String?, clearAll: Boolean, onDone: (String) -> Unit) {
+        val cm = CookieManager.getInstance()
+        if (clearAll || originUrl.isNullOrBlank()) {
+            cm.removeAllCookies {
+                cm.flush()
+            }
+            WebStorage.getInstance().deleteAllData()
+            webViews.values.forEach { wv ->
+                wv.clearCache(true)
+                wv.clearFormData()
+            }
+            onDone("Cleared all cookies, site storage, and browser cache.")
+        } else {
+            val uri = try { originUrl.toUri() } catch (_: Exception) { null }
+            val host = uri?.host.orEmpty()
+            val scheme = uri?.scheme ?: "https"
+            val origin = if (host.isNotBlank()) "$scheme://$host" else originUrl
+            if (host.isNotBlank()) {
+                val existing = cm.getCookie(origin).orEmpty()
+                existing.split(";").forEach { pair ->
+                    val name = pair.substringBefore("=").trim()
+                    if (name.isNotBlank()) {
+                        cm.setCookie(origin, "$name=; Max-Age=0; Path=/")
+                        cm.setCookie(origin, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                    }
+                }
+                cm.flush()
+                WebStorage.getInstance().deleteOrigin(origin)
+            }
+            webViews.values.forEach { wv ->
+                if (wv.url?.toUri()?.host == host) {
+                    wv.evaluateJavascript(
+                        "(function(){try{localStorage.clear();sessionStorage.clear();}catch(e){}})();",
+                        null
+                    )
+                    wv.clearCache(false)
+                }
+            }
+            onDone("Cleared cookies & site storage for ${host.ifBlank { origin }}.")
+        }
     }
 
     fun applyDarkPagesToAll(enabled: Boolean) {
@@ -982,6 +1132,9 @@ class WebViewTabManager(
             wv.destroy()
         }
         currentHosts.remove(tabId)
+        mutedTabIds.remove(tabId)
+        tabZoomLevels.remove(tabId)
+        tabUserAgents.remove(tabId)
     }
 
     fun wipePrivateSessionData(privateTabIds: List<String>) {

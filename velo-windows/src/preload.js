@@ -35,10 +35,17 @@ contextBridge.exposeInMainWorld('velo', {
   pickSubtitleFile: () => ipcRenderer.invoke('media:pick-subtitle'),
   readTextFile: (filePath) => ipcRenderer.invoke('media:read-text-file', filePath),
 
-  // PDF & Local Files
+  // PDF, Screenshot, QR, Notes & Site Data Tools
   printWebviewToPdf: (payload) => ipcRenderer.invoke('pdf:print-webview', payload),
   pickLocalFiles: (payload) => ipcRenderer.invoke('files:pick', payload),
   imagesToPdf: (payload) => ipcRenderer.invoke('pdf:images-to-pdf', payload),
+  inspectPdf: (payload) => ipcRenderer.invoke('pdf:inspect', payload),
+  pdfToImages: (payload) => ipcRenderer.invoke('pdf:to-images', payload),
+  textToPdf: (payload) => ipcRenderer.invoke('pdf:text-to-pdf', payload),
+  captureScreenshot: (payload) => ipcRenderer.invoke('page:capture-screenshot', payload),
+  saveQrPng: (payload) => ipcRenderer.invoke('qr:save-png', payload),
+  saveTextFile: (payload) => ipcRenderer.invoke('files:save-text', payload),
+  clearSiteData: (payload) => ipcRenderer.invoke('site:clear-data', payload),
 
   // Real Internet Speed Test
   runSpeedTest: () => ipcRenderer.invoke('speedtest:run'),
@@ -75,5 +82,6 @@ contextBridge.exposeInMainWorld('velo', {
   onVaultsAutoLocked: (cb) => onEvent('velo:vaults-auto-locked', cb),
   onWindowMinimized: (cb) => onEvent('velo:window-minimized', cb),
   onPipReturned: (cb) => onEvent('velo:pip-returned', cb),
-  onPipClosed: (cb) => onEvent('velo:pip-closed', cb)
+  onPipClosed: (cb) => onEvent('velo:pip-closed', cb),
+  onPdfExportProgress: (cb) => onEvent('velo:pdf-export-progress', cb)
 });

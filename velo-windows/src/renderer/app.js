@@ -14,6 +14,8 @@
     totalBlockedCount: 0,
     bookmarks: [],
     history: [],
+    notes: [],
+    recentlyClosedTabs: [],
     tabs: [],
     activeTabId: null,
     splitOpen: false,
@@ -31,6 +33,7 @@
   const tabWebviews = new Map();
   const probedStreamCache = new Map();
   let proPlayer = null;
+  let browserTools = null;
   let splitWebview = null;
   let revealTimers = new Map();
   const inAppPipState = { active: false, payload: null };
@@ -92,6 +95,9 @@
   }
 
   function persistState() {
+    const pinnedTabs = state.tabs
+      .filter((t) => t.isPinned && !t.isPrivate && t.url && t.url !== NEWTAB_URL)
+      .map((t) => ({ title: t.title, url: t.url }));
     velo.saveState({
       theme: state.theme,
       adBlockEnabled: state.adBlockEnabled,
@@ -99,7 +105,10 @@
       searchEngine: state.searchEngine,
       appsBarVisible: state.appsBarVisible,
       bookmarks: state.bookmarks,
-      history: state.history.slice(0, 120)
+      history: state.history.slice(0, 120),
+      notes: (state.notes || []).slice(0, 100),
+      recentlyClosedTabs: (state.recentlyClosedTabs || []).slice(0, 20),
+      pinnedTabs
     }).catch(() => {});
   }
 
@@ -127,6 +136,9 @@
     if (id === 'modal-player' && proPlayer) {
       proPlayer.pauseAndClose();
     }
+    if (id === 'modal-reader' && browserTools) {
+      browserTools.stopReaderTts();
+    }
     if (id === 'modal-passwords' || id === 'modal-secret-vault') {
       velo.setContentProtection(false).catch(() => {});
     }
@@ -140,22 +152,41 @@
   function createTab(initialUrl = NEWTAB_URL, options = {}) {
     const id = `tab-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`;
     const isPrivate = Boolean(options.isPrivate);
+    const isPinned = Boolean(options.isPinned);
     const tab = {
       id,
       title: options.title || (isPrivate ? 'Private Tab' : 'New Tab'),
       url: initialUrl,
       isPrivate,
+      isPinned,
+      isMuted: false,
+      zoomPercent: 100,
+      userAgentMode: 'default',
+      darkWebPage: false,
+      darkWebCssKey: null,
+      autoRefreshSec: 0,
+      autoRefreshRemaining: 0,
       loading: false,
       canGoBack: false,
       canGoForward: false
     };
-    state.tabs.push(tab);
+    if (isPinned) {
+      const firstUnpinned = state.tabs.findIndex((t) => !t.isPinned);
+      if (firstUnpinned >= 0) state.tabs.splice(firstUnpinned, 0, tab);
+      else state.tabs.push(tab);
+    } else {
+      state.tabs.push(tab);
+    }
 
     if (initialUrl !== NEWTAB_URL) {
       ensureWebviewForTab(tab, initialUrl);
     }
 
-    selectTab(id);
+    if (!options.background) {
+      selectTab(id);
+    } else {
+      renderTabs();
+    }
     return tab;
   }
 
@@ -208,6 +239,10 @@
         if (e.url) createTab(e.url, { isPrivate: tab.isPrivate });
       });
 
+      if (browserTools) {
+        browserTools.attachWebviewToolListeners(tab, wv);
+      }
+
       $('webview-host').appendChild(wv);
       tabWebviews.set(tab.id, wv);
     }
@@ -243,6 +278,7 @@
     updateMediaBadges();
     renderTabs();
     syncNavChrome();
+    if (browserTools) browserTools.syncToolsUi();
     if (!showStart) {
       syncInterceptedStreamsForActiveTab().catch(() => {});
       scanActiveWebviewMedia().catch(() => {});
@@ -252,6 +288,23 @@
   function closeTab(id) {
     const idx = state.tabs.findIndex((t) => t.id === id);
     if (idx < 0) return;
+    const target = state.tabs[idx];
+    if (target.isPinned) {
+      toast('Tab is pinned. Right-click the nav bar to Unpin Tab first.');
+      return;
+    }
+    if (browserTools) browserTools.clearTabAutoRefresh(id);
+    if (!target.isPrivate && target.url && target.url !== NEWTAB_URL) {
+      state.recentlyClosedTabs = state.recentlyClosedTabs || [];
+      state.recentlyClosedTabs.unshift({
+        id: `closed-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        title: target.title || target.url,
+        url: target.url,
+        closedAt: Date.now()
+      });
+      state.recentlyClosedTabs = state.recentlyClosedTabs.slice(0, 20);
+      persistState();
+    }
     state.tabs.splice(idx, 1);
     const wv = tabWebviews.get(id);
     if (wv) {
@@ -267,6 +320,7 @@
       selectTab(nextTab.id);
     } else {
       renderTabs();
+      if (browserTools) browserTools.syncToolsUi();
     }
   }
 
@@ -286,14 +340,28 @@
     const strip = $('tabs-strip');
     clearChildren(strip);
     for (const tab of state.tabs) {
-      const item = el('div', {
-        className: `tab-item${tab.id === state.activeTabId ? ' active' : ''}${tab.isPrivate ? ' private-tab' : ''}`,
-        role: 'tab',
-        'aria-selected': tab.id === state.activeTabId ? 'true' : 'false',
-        onClick: () => selectTab(tab.id)
-      }, [
-        el('span', { className: 'tab-title', text: `${tab.isPrivate ? '[Private] ' : ''}${tab.title || 'New Tab'}` }),
-        el('button', {
+      const children = [];
+      if (tab.isPinned) {
+        children.push(el('span', { className: 'tab-badge', title: 'Pinned Tab', text: 'PIN' }));
+      }
+      children.push(el('span', { className: 'tab-title', text: `${tab.isPrivate ? '[Private] ' : ''}${tab.title || 'New Tab'}` }));
+      if (tab.autoRefreshSec > 0) {
+        children.push(el('span', { className: 'tab-badge refresh-badge', title: 'Auto-Refresh active', text: `${tab.autoRefreshRemaining || tab.autoRefreshSec}s` }));
+      }
+      if (tab.isMuted) {
+        children.push(el('button', {
+          className: 'tab-badge mute-badge',
+          title: 'Click to unmute tab',
+          text: 'MUTE',
+          onClick: (e) => {
+            e.stopPropagation();
+            tab.isMuted = false;
+            if (browserTools) browserTools.applyMuteToTab(tab);
+          }
+        }));
+      }
+      if (!tab.isPinned) {
+        children.push(el('button', {
           className: 'tab-close',
           title: 'Close tab',
           text: '×',
@@ -301,8 +369,15 @@
             e.stopPropagation();
             closeTab(tab.id);
           }
-        })
-      ]);
+        }));
+      }
+
+      const item = el('div', {
+        className: `tab-item${tab.id === state.activeTabId ? ' active' : ''}${tab.isPrivate ? ' private-tab' : ''}${tab.isPinned ? ' pinned-tab' : ''}`,
+        role: 'tab',
+        'aria-selected': tab.id === state.activeTabId ? 'true' : 'false',
+        onClick: () => selectTab(tab.id)
+      }, children);
       strip.appendChild(item);
     }
   }
@@ -1279,6 +1354,7 @@
       const frame = $('pdf-embed-frame');
       frame.classList.remove('hidden');
       frame.src = fileInfo.fileUrl;
+      if (browserTools) browserTools.setActivePdfForExport(fileInfo);
     }
     openModal('modal-pdf');
   }
@@ -2059,6 +2135,8 @@
     state.totalBlockedCount = saved.totalBlockedCount || 0;
     state.bookmarks = Array.isArray(saved.bookmarks) ? saved.bookmarks : [];
     state.history = Array.isArray(saved.history) ? saved.history : [];
+    state.notes = Array.isArray(saved.notes) ? saved.notes : [];
+    state.recentlyClosedTabs = Array.isArray(saved.recentlyClosedTabs) ? saved.recentlyClosedTabs : [];
 
     proPlayer = window.createVeloProPlayer({
       velo,
@@ -2071,12 +2149,44 @@
       getDownloads: () => state.downloads
     });
 
+    browserTools = window.createVeloBrowserTools({
+      velo,
+      $,
+      el,
+      clearChildren,
+      toast,
+      openModal,
+      closeModal,
+      state,
+      tabWebviews,
+      NEWTAB_URL,
+      getActiveTab,
+      getActiveWebContentsId,
+      selectTab,
+      createTab,
+      closeTab,
+      renderTabs,
+      syncNavChrome,
+      persistState,
+      openImageViewer,
+      openPdfViewer,
+      refreshDownloads
+    });
+
     applyTheme();
     renderBookmarks();
     wireUiEvents();
+    browserTools.wireAllToolEvents();
     wireMainEvents();
     refreshDownloads().catch(() => {});
     drawSpeedGauge(0, 'Ready to test');
+
+    const savedPinned = Array.isArray(saved.pinnedTabs) ? saved.pinnedTabs : [];
+    for (const pt of savedPinned.slice(0, 8)) {
+      if (pt && pt.url) {
+        createTab(pt.url, { title: pt.title || pt.url, isPinned: true, background: true });
+      }
+    }
     createTab(NEWTAB_URL);
   }
 

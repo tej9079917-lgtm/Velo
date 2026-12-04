@@ -2,6 +2,9 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.speech.RecognizerIntent
@@ -11,9 +14,11 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -42,9 +47,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Headphones
@@ -54,10 +63,14 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
@@ -66,6 +79,8 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -131,6 +146,7 @@ import com.example.viewmodel.VaultGateState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BrowserMainScreen(
     viewModel: BrowserViewModel,
@@ -202,6 +218,8 @@ fun BrowserMainScreen(
     val savedPdfs by viewModel.savedPdfs.collectAsStateWithLifecycle()
     val activePdfDocument by viewModel.activePdfDocument.collectAsStateWithLifecycle()
     val isPdfBusy by viewModel.isPdfBusy.collectAsStateWithLifecycle()
+    val lastExportedPdfImages by viewModel.lastExportedPdfImages.collectAsStateWithLifecycle()
+    val recentlyClosedTabs by viewModel.recentlyClosedTabs.collectAsStateWithLifecycle()
     val speedTestState by viewModel.speedTestState.collectAsStateWithLifecycle()
     val speedTestHistory by viewModel.speedTestHistory.collectAsStateWithLifecycle()
     val secretVaultConfig by viewModel.secretVaultConfig.collectAsStateWithLifecycle()
@@ -212,6 +230,32 @@ fun BrowserMainScreen(
     val secretImagePreview by viewModel.secretImagePreview.collectAsStateWithLifecycle()
     val pendingDeleteOriginalUris by viewModel.pendingDeleteOriginalUris.collectAsStateWithLifecycle()
     val backgroundAudioActive by viewModel.backgroundAudioActive.collectAsStateWithLifecycle()
+
+    var showNavBarContextMenu by remember { mutableStateOf(false) }
+    var justCopiedUrl by remember { mutableStateOf(false) }
+    var showQrShareDialog by remember { mutableStateOf(false) }
+    var showPageControlsDialog by remember { mutableStateOf(false) }
+    var showScreenshotDialog by remember { mutableStateOf(false) }
+    var showSiteDataCleanerDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(justCopiedUrl) {
+        if (justCopiedUrl) {
+            delay(1600)
+            justCopiedUrl = false
+        }
+    }
+
+    fun copyUrlToClipboard(urlToCopy: String) {
+        val clean = urlToCopy.trim()
+        if (clean.isBlank()) {
+            viewModel.showTransientBanner("Open a webpage first to copy its URL.")
+            return
+        }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Velo URL", clean))
+        justCopiedUrl = true
+        viewModel.showTransientBanner("Copied URL to clipboard.")
+    }
 
     var hasPublicStorageAccess by remember { mutableStateOf(viewModel.hasPublicStorageAccess()) }
     var hasNotificationPermission by remember { mutableStateOf(viewModel.hasNotificationPermission()) }
@@ -493,145 +537,287 @@ fun BrowserMainScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // Omnibox Pill
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .border(
-                                        width = if (isEditingAddress) 1.5.dp else 1.dp,
-                                        color = if (isEditingAddress) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                        shape = RoundedCornerShape(16.dp)
-                                    )
-                            ) {
-                                Row(
+                            // Omnibox Pill (long-press opens Nav-Bar Context Menu)
+                            val isBookmarked = remember(activeTab.url, shortcuts) {
+                                activeTab.url.startsWith("http") && shortcuts.any {
+                                    it.url.trimEnd('/').equals(activeTab.url.trimEnd('/'), ignoreCase = true)
+                                }
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(16.dp),
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    IconButton(
-                                        onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
-                                        modifier = Modifier.size(34.dp).testTag("omnibox_shield_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = when {
-                                                activeTab.isShowingOfflineSnapshot -> Icons.Default.OfflinePin
-                                                activeTab.isPrivate -> Icons.Default.VisibilityOff
-                                                activeTab.url.isBlank() -> Icons.Default.Shield
-                                                activeTab.isSecureHttps -> Icons.Default.Lock
-                                                else -> Icons.Default.Warning
-                                            },
-                                            contentDescription = stringResource(R.string.shield_status_cd),
-                                            tint = when {
-                                                activeTab.isShowingOfflineSnapshot -> ShieldEmerald
-                                                activeTab.isPrivate -> MaterialTheme.colorScheme.primary
-                                                activeTab.url.isBlank() -> MaterialTheme.colorScheme.primary
-                                                activeTab.isSecureHttps -> ShieldEmerald
-                                                else -> WarningAmber
-                                            },
-                                            modifier = Modifier.size(18.dp)
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .border(
+                                            width = if (isEditingAddress) 1.5.dp else 1.dp,
+                                            color = if (isEditingAddress) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                            shape = RoundedCornerShape(16.dp)
                                         )
-                                    }
-
-                                    Box(
-                                        modifier = Modifier.weight(1f),
-                                        contentAlignment = Alignment.CenterStart
-                                    ) {
-                                        if (addressText.isEmpty() && !isEditingAddress) {
-                                            Text(
-                                                text = if (activeTab.isPrivate) "Private search or URL"
-                                                else stringResource(R.string.search_or_url_hint),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        BasicTextField(
-                                            value = if (isEditingAddress) addressText else formatDisplayUrl(addressText),
-                                            onValueChange = { addressText = it },
-                                            singleLine = true,
-                                            textStyle = TextStyle(
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                fontSize = 13.sp,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            ),
-                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                            keyboardOptions = KeyboardOptions(
-                                                keyboardType = KeyboardType.Uri,
-                                                imeAction = ImeAction.Go
-                                            ),
-                                            keyboardActions = KeyboardActions(
-                                                onGo = {
-                                                    val submitted = addressText
-                                                    viewModel.handleOmniboxInput(
-                                                        rawInput = submitted,
-                                                        onSecretVaultTriggered = {
-                                                            addressText = activeTab.url
-                                                            focusManager.clearFocus()
-                                                            isEditingAddress = false
-                                                        },
-                                                        onProceedToWebNavigation = {
-                                                            navigateCurrentTab(submitted)
-                                                        }
-                                                    )
-                                                }
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .focusRequester(urlFocusRequester)
-                                                .onFocusChanged { focusStateField ->
-                                                    isEditingAddress = focusStateField.isFocused
-                                                    if (!focusStateField.isFocused && addressText.isBlank()) {
-                                                        addressText = activeTab.url
-                                                    }
-                                                }
-                                                .testTag("omnibox_input")
-                                        )
-                                    }
-
-                                    if (isEditingAddress && addressText.isNotEmpty()) {
-                                        IconButton(
-                                            onClick = { addressText = "" },
-                                            modifier = Modifier.size(34.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Close,
-                                                contentDescription = "Clear URL",
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else {
-                                        IconButton(
-                                            onClick = { launchVoiceSearch() },
-                                            modifier = Modifier.size(34.dp).testTag("omnibox_voice_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Mic,
-                                                contentDescription = stringResource(R.string.voice_search_cd),
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-
-                                    if (activeTab.url.isNotBlank() && !isEditingAddress) {
-                                        IconButton(
+                                        .combinedClickable(
                                             onClick = {
-                                                if (activeTab.isLoading) webViewManager.stopLoading(activeTab.id)
-                                                else webViewManager.reload(activeTab.id)
+                                                isEditingAddress = true
+                                                urlFocusRequester.requestFocus()
                                             },
-                                            modifier = Modifier.size(34.dp).testTag("omnibox_reload_button")
+                                            onLongClick = { showNavBarContextMenu = true }
+                                        )
+                                        .testTag("nav_bar_omnibox")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        IconButton(
+                                            onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                                            modifier = Modifier.size(32.dp).testTag("omnibox_shield_button")
                                         ) {
                                             Icon(
-                                                imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                                                contentDescription = if (activeTab.isLoading) stringResource(R.string.stop_button_cd)
-                                                else stringResource(R.string.reload_button_cd),
+                                                imageVector = when {
+                                                    activeTab.isShowingOfflineSnapshot -> Icons.Default.OfflinePin
+                                                    activeTab.isPrivate -> Icons.Default.VisibilityOff
+                                                    activeTab.url.isBlank() -> Icons.Default.Shield
+                                                    activeTab.isSecureHttps -> Icons.Default.Lock
+                                                    else -> Icons.Default.Warning
+                                                },
+                                                contentDescription = stringResource(R.string.shield_status_cd),
+                                                tint = when {
+                                                    activeTab.isShowingOfflineSnapshot -> ShieldEmerald
+                                                    activeTab.isPrivate -> MaterialTheme.colorScheme.primary
+                                                    activeTab.url.isBlank() -> MaterialTheme.colorScheme.primary
+                                                    activeTab.isSecureHttps -> ShieldEmerald
+                                                    else -> WarningAmber
+                                                },
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+
+                                        Box(
+                                            modifier = Modifier.weight(1f),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            if (addressText.isEmpty() && !isEditingAddress) {
+                                                Text(
+                                                    text = if (activeTab.isPrivate) "Private search or URL"
+                                                    else stringResource(R.string.search_or_url_hint),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = if (isEditingAddress) addressText else formatDisplayUrl(addressText),
+                                                onValueChange = { addressText = it },
+                                                singleLine = true,
+                                                textStyle = TextStyle(
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontSize = 13.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                keyboardOptions = KeyboardOptions(
+                                                    keyboardType = KeyboardType.Uri,
+                                                    imeAction = ImeAction.Go
+                                                ),
+                                                keyboardActions = KeyboardActions(
+                                                    onGo = {
+                                                        val submitted = addressText
+                                                        viewModel.handleOmniboxInput(
+                                                            rawInput = submitted,
+                                                            onSecretVaultTriggered = {
+                                                                addressText = activeTab.url
+                                                                focusManager.clearFocus()
+                                                                isEditingAddress = false
+                                                            },
+                                                            onProceedToWebNavigation = {
+                                                                navigateCurrentTab(submitted)
+                                                            }
+                                                        )
+                                                    }
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .focusRequester(urlFocusRequester)
+                                                    .onFocusChanged { focusStateField ->
+                                                        isEditingAddress = focusStateField.isFocused
+                                                        if (!focusStateField.isFocused && addressText.isBlank()) {
+                                                            addressText = activeTab.url
+                                                        }
+                                                    }
+                                                    .testTag("omnibox_input")
+                                            )
+                                        }
+
+                                        if (isEditingAddress && addressText.isNotEmpty()) {
+                                            IconButton(
+                                                onClick = { addressText = "" },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.Close,
+                                                    contentDescription = "Clear URL",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else if (activeTab.url.isBlank()) {
+                                            IconButton(
+                                                onClick = { launchVoiceSearch() },
+                                                modifier = Modifier.size(32.dp).testTag("omnibox_voice_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Mic,
+                                                    contentDescription = stringResource(R.string.voice_search_cd),
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (activeTab.url.startsWith("http") && !isEditingAddress) {
+                                            // Bookmark Star
+                                            IconButton(
+                                                onClick = { viewModel.toggleBookmarkShortcut(activeTab.title, activeTab.url) },
+                                                modifier = Modifier.size(32.dp).testTag("omnibox_bookmark_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isBookmarked) Icons.Default.Star else Icons.Default.StarOutline,
+                                                    contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
+                                                    tint = if (isBookmarked) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            // Copy Current URL Button right next to Bookmark Star
+                                            IconButton(
+                                                onClick = { copyUrlToClipboard(activeTab.url) },
+                                                modifier = Modifier.size(32.dp).testTag("omnibox_copy_url_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (justCopiedUrl) Icons.Default.Check else Icons.Default.ContentCopy,
+                                                    contentDescription = "Copy current URL",
+                                                    tint = if (justCopiedUrl) ShieldEmerald else MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                            // Reload / Stop
+                                            IconButton(
+                                                onClick = {
+                                                    if (activeTab.isLoading) webViewManager.stopLoading(activeTab.id)
+                                                    else webViewManager.reload(activeTab.id)
+                                                },
+                                                modifier = Modifier.size(30.dp).testTag("omnibox_reload_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                                    contentDescription = if (activeTab.isLoading) stringResource(R.string.stop_button_cd)
+                                                    else stringResource(R.string.reload_button_cd),
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                        }
+
+                                        // Nav-Bar Context Menu Trigger (Copy URL, Open in New Tab, Duplicate Tab, Pin Tab)
+                                        IconButton(
+                                            onClick = { showNavBarContextMenu = true },
+                                            modifier = Modifier.size(30.dp).testTag("omnibox_context_menu_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.MoreVert,
+                                                contentDescription = "Tab & URL options",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(17.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                DropdownMenu(
+                                    expanded = showNavBarContextMenu,
+                                    onDismissRequest = { showNavBarContextMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Copy Current URL") },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showNavBarContextMenu = false
+                                            copyUrlToClipboard(activeTab.url)
+                                        },
+                                        modifier = Modifier.testTag("navbar_ctx_copy_url")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Open in New Tab") },
+                                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showNavBarContextMenu = false
+                                            val newTab = viewModel.createNewTab(isPrivate = false, initialUrl = activeTab.url)
+                                            if (activeTab.url.startsWith("http")) {
+                                                navigateTab(newTab, activeTab.url)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("navbar_ctx_open_new_tab")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Duplicate Tab") },
+                                        leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showNavBarContextMenu = false
+                                            viewModel.duplicateTab(activeTab.id) { dupTab, url ->
+                                                navigateTab(dupTab, url)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("navbar_ctx_duplicate_tab")
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (activeTab.isPinned) "Unpin Tab" else "Pin Tab") },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.PushPin,
+                                                contentDescription = null,
+                                                tint = if (activeTab.isPinned) ShieldEmerald else MaterialTheme.colorScheme.onSurface,
                                                 modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showNavBarContextMenu = false
+                                            viewModel.togglePinTab(activeTab.id)
+                                        },
+                                        modifier = Modifier.testTag("navbar_ctx_pin_tab")
+                                    )
+                                }
+                            }
+
+                            // Active Auto-Refresh / Muted quick status pill
+                            if (activeTab.autoRefreshSec > 0 || activeTab.isMuted) {
+                                Surface(
+                                    color = if (activeTab.isMuted) WarningAmber.copy(alpha = 0.18f) else ShieldEmerald.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .height(34.dp)
+                                        .clickable { showPageControlsDialog = true }
+                                        .testTag("page_status_pill")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        if (activeTab.isMuted) {
+                                            Icon(
+                                                Icons.AutoMirrored.Filled.VolumeOff,
+                                                contentDescription = "Tab muted",
+                                                tint = WarningAmber,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                        if (activeTab.autoRefreshSec > 0) {
+                                            Text(
+                                                text = "${activeTab.autoRefreshRemaining}s",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                color = ShieldEmerald
                                             )
                                         }
                                     }
@@ -1626,6 +1812,7 @@ fun BrowserMainScreen(
 
                 ActiveOverlay.TAB_SWITCHER -> TabSwitcherOverlay(
                     tabs = tabs,
+                    recentlyClosedTabs = recentlyClosedTabs,
                     activeTabId = activeTab.id,
                     onSelectTab = { targetTabId ->
                         val prevTab = activeTab
@@ -1643,6 +1830,22 @@ fun BrowserMainScreen(
                             webViewManager.destroyTab(id, wasPrivate)
                         }
                     },
+                    onDuplicateTab = { tabId ->
+                        viewModel.duplicateTab(tabId) { dup, url ->
+                            navigateTab(dup, url)
+                        }
+                    },
+                    onTogglePinTab = { tabId -> viewModel.togglePinTab(tabId) },
+                    onToggleMuteTab = { tabId ->
+                        val muted = viewModel.toggleMuteTab(tabId)
+                        webViewManager.setTabMuted(tabId, muted)
+                    },
+                    onReopenClosedTab = { rec ->
+                        viewModel.reopenClosedTab(rec) { reopened, url ->
+                            navigateTab(reopened, url)
+                        }
+                    },
+                    onClearClosedTabs = { viewModel.clearClosedTabs() },
                     onNewTab = { isPrivate ->
                         val prevTab = activeTab
                         if (prevTab.url.startsWith("http")) {
@@ -1671,6 +1874,10 @@ fun BrowserMainScreen(
                     detectedVideosCount = detectedVideos.size,
                     downloadedVideosCount = downloadedMedia.size,
                     savedPdfsCount = savedPdfs.size,
+                    closedTabsCount = recentlyClosedTabs.size,
+                    activeZoomPercent = activeTab.zoomPercent,
+                    activeTabMuted = activeTab.isMuted,
+                    activeAutoRefreshSec = activeTab.autoRefreshSec,
                     isSecretVaultConfigured = secretVaultConfig != null,
                     onToggleSplitView = { viewModel.toggleSplitView() },
                     onOpenReaderMode = {
@@ -1739,6 +1946,28 @@ fun BrowserMainScreen(
                         viewModel.clearSecretVaultError()
                         viewModel.setOverlay(ActiveOverlay.SECRET_VAULT_SETUP)
                     },
+                    onOpenPageControls = {
+                        viewModel.setOverlay(ActiveOverlay.NONE)
+                        showPageControlsDialog = true
+                    },
+                    onOpenQrShare = {
+                        viewModel.setOverlay(ActiveOverlay.NONE)
+                        showQrShareDialog = true
+                    },
+                    onOpenScreenshot = {
+                        viewModel.setOverlay(ActiveOverlay.NONE)
+                        showScreenshotDialog = true
+                    },
+                    onOpenSiteDataCleaner = {
+                        viewModel.setOverlay(ActiveOverlay.NONE)
+                        showSiteDataCleanerDialog = true
+                    },
+                    onOpenTabSearch = { viewModel.setOverlay(ActiveOverlay.TAB_SWITCHER) },
+                    onReopenClosedTab = {
+                        viewModel.reopenClosedTab(null) { reopened, url ->
+                            navigateTab(reopened, url)
+                        }
+                    },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -1765,6 +1994,12 @@ fun BrowserMainScreen(
                         viewModel.saveScratchpadClip(id, title, url, content, tag)
                     },
                     onDeleteClip = { viewModel.deleteScratchpadClip(it) },
+                    onExportClipToText = { title, body ->
+                        runWithStoragePermission { viewModel.exportClipToTextFile(title, body) }
+                    },
+                    onExportClipToPdf = { title, body ->
+                        runWithStoragePermission { viewModel.convertTextToPdf(title, body) }
+                    },
                     onOpenUrl = { url ->
                         viewModel.setOverlay(ActiveOverlay.NONE)
                         navigateCurrentTab(url)
@@ -2073,10 +2308,14 @@ fun BrowserMainScreen(
                     pdfEngine = viewModel.pdfEngine,
                     savedPdfs = savedPdfs,
                     activePdf = activePdfDocument,
+                    lastExportedImages = lastExportedPdfImages,
                     isBusy = isPdfBusy,
                     hasActiveWebPage = activeTab.url.startsWith("http"),
                     activePageTitle = activeTab.title,
                     onImportPdfUri = { viewModel.importPdfFromUri(it) },
+                    onImportPdfUriForImages = { uri, onReady ->
+                        viewModel.importPdfFromUriForImages(uri, onReady)
+                    },
                     onConvertImagesToPdf = { uris, title -> viewModel.convertImagesToPdf(uris, title) },
                     onConvertTextToPdf = { title, body -> viewModel.convertTextToPdf(title, body) },
                     onConvertWebPageToPdf = {
@@ -2087,7 +2326,22 @@ fun BrowserMainScreen(
                     },
                     onOpenPdf = { viewModel.openPdfDocument(it) },
                     onCloseActivePdf = { viewModel.closeActivePdfDocument() },
-                    onExtractPdfToImages = { viewModel.extractPdfToPngImages(it) },
+                    onExtractPdfToImages = { doc, fmt, mode, range, curPage, highDpi ->
+                        runWithStoragePermission {
+                            viewModel.extractPdfPagesToImages(
+                                item = doc,
+                                format = fmt,
+                                selectionMode = mode,
+                                customRange = range,
+                                currentPageOneBased = curPage,
+                                highDpi = highDpi
+                            )
+                        }
+                    },
+                    onOpenExportedImage = { img -> viewModel.openDownloadedItem(img) },
+                    onShareExportedImage = { img -> viewModel.shareDownloadedItem(img) },
+                    onClearExportedImages = { viewModel.clearLastExportedPdfImages() },
+                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
                     onExportPdfToUri = { doc, uri -> viewModel.exportPdfToUri(doc, uri) },
                     onHidePdfInVault = { doc ->
                         viewModel.hideLocalFileInSecretVault(
@@ -2247,6 +2501,94 @@ fun BrowserMainScreen(
                         Text("Cancel")
                     }
                 }
+            )
+        }
+
+        // --- NEW BROWSER EXTRAS DIALOGS (QR SHARE, PAGE CONTROLS, SCREENSHOT, SITE DATA CLEANER) ---
+        if (showQrShareDialog) {
+            QrCodeShareDialog(
+                url = activeTab.url,
+                pageTitle = activeTab.title,
+                onSaveQrBitmap = { bmp, label ->
+                    runWithStoragePermission { viewModel.saveQrCodeBitmap(bmp, label) }
+                },
+                onCopyUrl = { copyUrlToClipboard(it) },
+                onDismiss = { showQrShareDialog = false }
+            )
+        }
+
+        if (showPageControlsDialog) {
+            PageControlsDialog(
+                tab = activeTab,
+                darkWebPagesEnabled = settings.darkWebPagesEnabled,
+                onZoomChange = { pct ->
+                    val clamped = viewModel.setTabZoom(activeTab.id, pct)
+                    webViewManager.setTabZoom(activeTab.id, clamped)
+                },
+                onToggleMute = {
+                    val muted = viewModel.toggleMuteTab(activeTab.id)
+                    webViewManager.setTabMuted(activeTab.id, muted)
+                },
+                onToggleDarkWebPages = { enabled ->
+                    viewModel.setDarkWebPagesEnabled(enabled)
+                },
+                onSelectUserAgent = { mode ->
+                    viewModel.setTabUserAgent(activeTab.id, mode)
+                    webViewManager.setTabUserAgent(activeTab.id, mode)
+                },
+                onSelectAutoRefresh = { sec ->
+                    viewModel.setTabAutoRefresh(activeTab.id, sec) { targetTabId ->
+                        webViewManager.reload(targetTabId)
+                    }
+                },
+                onDismiss = { showPageControlsDialog = false }
+            )
+        }
+
+        if (showScreenshotDialog) {
+            ScreenshotChooserDialog(
+                pageTitle = activeTab.title,
+                onCaptureVisible = { useJpeg ->
+                    webViewManager.captureWebViewScreenshot(activeTab.id, fullPage = false) { bmp ->
+                        if (bmp != null) {
+                            runWithStoragePermission {
+                                viewModel.saveWebpageScreenshot(bmp, activeTab.title, fullPage = false, useJpeg = useJpeg)
+                            }
+                        } else {
+                            viewModel.showTransientBanner("Could not capture webpage screenshot.")
+                        }
+                    }
+                },
+                onCaptureFullPage = { useJpeg ->
+                    webViewManager.captureWebViewScreenshot(activeTab.id, fullPage = true) { bmp ->
+                        if (bmp != null) {
+                            runWithStoragePermission {
+                                viewModel.saveWebpageScreenshot(bmp, activeTab.title, fullPage = true, useJpeg = useJpeg)
+                            }
+                        } else {
+                            viewModel.showTransientBanner("Could not capture full-page screenshot.")
+                        }
+                    }
+                },
+                onDismiss = { showScreenshotDialog = false }
+            )
+        }
+
+        if (showSiteDataCleanerDialog) {
+            SiteDataCleanerDialog(
+                currentHost = currentHost,
+                hasActiveSite = activeTab.url.startsWith("http"),
+                onClearCurrentSite = {
+                    webViewManager.clearSiteData(activeTab.url, clearAll = false) { msg ->
+                        viewModel.showTransientBanner(msg)
+                    }
+                },
+                onClearAllData = {
+                    webViewManager.clearSiteData(null, clearAll = true) { msg ->
+                        viewModel.showTransientBanner(msg)
+                    }
+                },
+                onDismiss = { showSiteDataCleanerDialog = false }
             )
         }
     }

@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -64,6 +66,8 @@ fun ScratchpadSheet(
     onRequestClipCurrentPage: (onCaptured: (snippet: String) -> Unit) -> Unit,
     onSaveClip: (id: String?, title: String, sourceUrl: String, content: String, tag: String) -> Unit,
     onDeleteClip: (String) -> Unit,
+    onExportClipToText: (title: String, body: String) -> Unit,
+    onExportClipToPdf: (title: String, body: String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onCopiedNotice: (String) -> Unit,
     onDismiss: () -> Unit
@@ -286,6 +290,39 @@ fun ScratchpadSheet(
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val body = buildString {
+                                            append(clip.title).append("\n")
+                                            if (clip.sourceUrl.isNotBlank()) append("Source: ").append(clip.sourceUrl).append("\n")
+                                            append("\n").append(clip.content)
+                                        }
+                                        onExportClipToText(clip.title, body)
+                                    },
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Description,
+                                        contentDescription = "Export note as TXT",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val body = buildString {
+                                            if (clip.sourceUrl.isNotBlank()) append("Source: ").append(clip.sourceUrl).append("\n\n")
+                                            append(clip.content)
+                                        }
+                                        onExportClipToPdf(clip.title, body)
+                                    },
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.PictureAsPdf,
+                                        contentDescription = "Export note as PDF",
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                 }
                                 IconButton(
                                     onClick = {

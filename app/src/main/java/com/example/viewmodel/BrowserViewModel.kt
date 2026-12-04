@@ -20,6 +20,7 @@ import com.example.browser.ActiveOverlay
 import com.example.browser.AdBlockerEngine
 import com.example.browser.BrowserSettings
 import com.example.browser.BrowserTab
+import com.example.browser.ClosedTabRecord
 import com.example.browser.DetectedImageMedia
 import com.example.browser.DetectedVideoMedia
 import com.example.browser.DownloadTransferStatus
@@ -44,6 +45,7 @@ import com.example.browser.SpeedTestPhase
 import com.example.browser.SpeedTestRecord
 import com.example.browser.SplitPane
 import com.example.browser.ThemeMode
+import com.example.browser.UserAgentMode
 import com.example.browser.VaultCredential
 import com.example.browser.VideoPlayerRequest
 import com.example.browser.WebAppIntegrationMode
@@ -173,6 +175,11 @@ class BrowserViewModel(
     val activeTab: StateFlow<BrowserTab> = combine(primaryTab, secondaryTab, _activePane) { primary, secondary, pane ->
         if (pane == SplitPane.SECONDARY && secondary != null) secondary else primary
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), initialTab)
+
+    private val _recentlyClosedTabs = MutableStateFlow<List<ClosedTabRecord>>(emptyList())
+    val recentlyClosedTabs: StateFlow<List<ClosedTabRecord>> = _recentlyClosedTabs.asStateFlow()
+
+    private val autoRefreshJobs = ConcurrentHashMap<String, Job>()
 
     private val _activeOverlay = MutableStateFlow(ActiveOverlay.NONE)
     val activeOverlay: StateFlow<ActiveOverlay> = _activeOverlay.asStateFlow()
@@ -339,6 +346,9 @@ class BrowserViewModel(
 
     private val _isPdfBusy = MutableStateFlow(false)
     val isPdfBusy: StateFlow<Boolean> = _isPdfBusy.asStateFlow()
+
+    private val _lastExportedPdfImages = MutableStateFlow<List<DownloadedMediaItem>>(emptyList())
+    val lastExportedPdfImages: StateFlow<List<DownloadedMediaItem>> = _lastExportedPdfImages.asStateFlow()
 
     // --- SPEED TEST METER STATE ---
     private val _speedTestState = MutableStateFlow(SpeedTestLiveState())
@@ -823,6 +833,17 @@ class BrowserViewModel(
 
     fun closeTab(tabId: String, onWebViewDestroy: (String, Boolean) -> Unit) {
         val target = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        if (target.isPinned) {
+            showTransientBanner("Tab is pinned. Unpin it first to close.")
+            return
+        }
+        autoRefreshJobs.remove(tabId)?.cancel()
+        if (!target.isPrivate && target.url.startsWith("http")) {
+            _recentlyClosedTabs.update { prev ->
+                (listOf(ClosedTabRecord(title = target.title.ifBlank { target.url }, url = target.url)) +
+                    prev.filterNot { it.url == target.url }).take(20)
+            }
+        }
         onWebViewDestroy(target.id, target.isPrivate)
         val remaining = _tabs.value.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
@@ -847,6 +868,213 @@ class BrowserViewModel(
             }
         }
         _detectedVideosByTab.update { it - tabId }
+    }
+
+    fun duplicateTab(tabId: String, onLoadUrlInNewTab: (BrowserTab, String) -> Unit) {
+        val src = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        val dup = createNewTab(isPrivate = src.isPrivate, initialUrl = src.url)
+        _tabs.update { list ->
+            list.map {
+                if (it.id == dup.id) it.copy(
+                    title = src.title,
+                    zoomPercent = src.zoomPercent,
+                    userAgentMode = src.userAgentMode,
+                    isDesktopMode = src.isDesktopMode
+                ) else it
+            }
+        }
+        if (src.url.startsWith("http")) {
+            onLoadUrlInNewTab(dup, src.url)
+        }
+        showTransientBanner("Duplicated tab.")
+    }
+
+    fun togglePinTab(tabId: String) {
+        var nowPinned = false
+        _tabs.update { list ->
+            val mapped = list.map { tab ->
+                if (tab.id == tabId) {
+                    nowPinned = !tab.isPinned
+                    tab.copy(isPinned = nowPinned)
+                } else tab
+            }
+            mapped.sortedByDescending { it.isPinned }
+        }
+        showTransientBanner(if (nowPinned) "Tab pinned." else "Tab unpinned.")
+    }
+
+    fun toggleMuteTab(tabId: String): Boolean {
+        var nowMuted = false
+        _tabs.update { list ->
+            list.map { tab ->
+                if (tab.id == tabId) {
+                    nowMuted = !tab.isMuted
+                    tab.copy(isMuted = nowMuted)
+                } else tab
+            }
+        }
+        showTransientBanner(if (nowMuted) "Tab audio muted." else "Tab audio unmuted.")
+        return nowMuted
+    }
+
+    fun setTabZoom(tabId: String, zoomPercent: Int): Int {
+        val clamped = zoomPercent.coerceIn(50, 200)
+        _tabs.update { list ->
+            list.map { if (it.id == tabId) it.copy(zoomPercent = clamped) else it }
+        }
+        return clamped
+    }
+
+    fun setTabUserAgent(tabId: String, mode: UserAgentMode) {
+        _tabs.update { list ->
+            list.map {
+                if (it.id == tabId) it.copy(
+                    userAgentMode = mode,
+                    isDesktopMode = mode == UserAgentMode.DESKTOP || mode == UserAgentMode.FIREFOX
+                ) else it
+            }
+        }
+        showTransientBanner("User-Agent set to ${mode.label}.")
+    }
+
+    fun setTabAutoRefresh(tabId: String, intervalSec: Int, onTriggerReload: (String) -> Unit) {
+        autoRefreshJobs.remove(tabId)?.cancel()
+        val safeSec = intervalSec.coerceIn(0, 3600)
+        _tabs.update { list ->
+            list.map {
+                if (it.id == tabId) it.copy(
+                    autoRefreshSec = safeSec,
+                    autoRefreshRemaining = safeSec
+                ) else it
+            }
+        }
+        if (safeSec <= 0) {
+            showTransientBanner("Auto-Refresh turned off.")
+            return
+        }
+        showTransientBanner("Auto-Refresh set to every ${formatIntervalShort(safeSec)}.")
+        autoRefreshJobs[tabId] = viewModelScope.launch {
+            var remaining = safeSec
+            while (isActive) {
+                delay(1000L)
+                val tabExists = _tabs.value.any { it.id == tabId && it.autoRefreshSec == safeSec }
+                if (!tabExists) break
+                remaining -= 1
+                if (remaining <= 0) {
+                    remaining = safeSec
+                    onTriggerReload(tabId)
+                }
+                _tabs.update { list ->
+                    list.map {
+                        if (it.id == tabId) it.copy(autoRefreshRemaining = remaining) else it
+                    }
+                }
+            }
+        }
+    }
+
+    private fun formatIntervalShort(sec: Int): String = when {
+        sec >= 60 && sec % 60 == 0 -> "${sec / 60}m"
+        else -> "${sec}s"
+    }
+
+    fun reopenClosedTab(record: ClosedTabRecord? = null, onLoadUrlInNewTab: (BrowserTab, String) -> Unit) {
+        val list = _recentlyClosedTabs.value
+        val target = record ?: list.firstOrNull()
+        if (target == null) {
+            showTransientBanner("No recently closed tabs to reopen.")
+            return
+        }
+        _recentlyClosedTabs.update { prev -> prev.filterNot { it.id == target.id } }
+        val created = createNewTab(isPrivate = false, initialUrl = target.url)
+        onLoadUrlInNewTab(created, target.url)
+        showTransientBanner("Reopened \"${target.title.take(36)}\".")
+    }
+
+    fun clearClosedTabs() {
+        _recentlyClosedTabs.value = emptyList()
+        showTransientBanner("Cleared recently closed tabs.")
+    }
+
+    fun toggleBookmarkShortcut(title: String, rawUrl: String) {
+        val cleanUrl = rawUrl.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+            showTransientBanner("Open a webpage first to bookmark it.")
+            return
+        }
+        val existing = shortcuts.value.firstOrNull {
+            it.url.trimEnd('/').equals(cleanUrl.trimEnd('/'), ignoreCase = true)
+        }
+        if (existing != null) {
+            deleteShortcut(existing.id)
+            showTransientBanner("Removed bookmark \"${existing.title}\".")
+        } else {
+            val label = title.trim().ifBlank { cleanUrl.toUri().host?.removePrefix("www.") ?: "Bookmark" }.take(36)
+            addShortcut(label, cleanUrl, "#06B6D4")
+        }
+    }
+
+    fun saveWebpageScreenshot(
+        bitmap: android.graphics.Bitmap,
+        pageTitle: String,
+        fullPage: Boolean,
+        useJpeg: Boolean = false,
+        openPreview: Boolean = true
+    ) {
+        viewModelScope.launch {
+            val tag = if (fullPage) "FullPage" else "Screenshot"
+            val base = "${pageTitle.ifBlank { "Webpage" }.take(36)}_$tag"
+            videoDownloadEngine.saveImageBitmapToDownloadsAndGallery(
+                bitmap = bitmap,
+                baseTitle = base,
+                useJpeg = useJpeg,
+                sourceTag = "velo://screenshot"
+            ).onSuccess { done ->
+                handleCompletedDownload(done, autoOpenIfPdf = false)
+                showTransientBanner("Saved ${if (fullPage) "full-page " else ""}screenshot to Downloads/Velo & Gallery!")
+                if (openPreview) {
+                    openImageViewer(
+                        ImageViewerRequest(
+                            title = done.title,
+                            source = done.localPath,
+                            isContentUri = false
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                showTransientBanner(err.localizedMessage ?: "Failed to save screenshot.")
+            }
+        }
+    }
+
+    fun saveQrCodeBitmap(bitmap: android.graphics.Bitmap, label: String) {
+        viewModelScope.launch {
+            val base = "QR_${label.ifBlank { "Link" }.take(32)}"
+            videoDownloadEngine.saveImageBitmapToDownloadsAndGallery(
+                bitmap = bitmap,
+                baseTitle = base,
+                useJpeg = false,
+                sourceTag = "velo://qrcode"
+            ).onSuccess { done ->
+                handleCompletedDownload(done, autoOpenIfPdf = false)
+                showTransientBanner("QR Code saved to Downloads/Velo & Gallery!")
+            }.onFailure { err ->
+                showTransientBanner(err.localizedMessage ?: "Failed to save QR code.")
+            }
+        }
+    }
+
+    fun exportClipToTextFile(title: String, body: String) {
+        viewModelScope.launch {
+            videoDownloadEngine.saveTextDocumentToDownloads(title, body)
+                .onSuccess { done ->
+                    handleCompletedDownload(done, autoOpenIfPdf = false)
+                    showTransientBanner("Exported \"${done.title}.txt\" to Downloads/Velo.")
+                }
+                .onFailure { err ->
+                    showTransientBanner(err.localizedMessage ?: "Failed to export note.")
+                }
+        }
     }
 
     fun wipeAllPrivateTabs(onWipePrivateWebViews: (List<String>) -> Unit) {
@@ -2845,21 +3073,109 @@ class BrowserViewModel(
         }
     }
 
-    fun extractPdfToPngImages(item: PdfDocumentItem) {
+    fun clearLastExportedPdfImages() {
+        _lastExportedPdfImages.value = emptyList()
+    }
+
+    fun importPdfFromUriForImages(uri: Uri, onReadyToConfigure: (PdfDocumentItem) -> Unit) {
         viewModelScope.launch {
             _isPdfBusy.value = true
             try {
-                pdfEngine.convertPdfToPngImages(item.filePath)
-                    .onSuccess { files ->
-                        showTransientBanner("Extracted ${files.size} PNG page images from \"${item.title}\".")
+                pdfEngine.importPdfFromUri(uri)
+                    .onSuccess { doc ->
+                        refreshSavedPdfs()
+                        onReadyToConfigure(doc)
                     }
                     .onFailure { err ->
-                        showTransientBanner(err.localizedMessage ?: "PDF-to-Images extraction failed.")
+                        showTransientBanner(err.localizedMessage ?: "Unable to read selected PDF.")
                     }
             } finally {
                 _isPdfBusy.value = false
             }
         }
+    }
+
+    fun extractPdfPagesToImages(
+        item: PdfDocumentItem,
+        format: PdfEngine.PdfImageFormat = PdfEngine.PdfImageFormat.PNG,
+        selectionMode: String = "all",
+        customRange: String = "",
+        currentPageOneBased: Int = 1,
+        highDpi: Boolean = true
+    ) {
+        viewModelScope.launch {
+            _isPdfBusy.value = true
+            try {
+                val pageIndices = pdfEngine.parsePageSelectionRange(
+                    mode = selectionMode,
+                    customRange = customRange,
+                    currentPageOneBased = currentPageOneBased,
+                    pageCount = item.pageCount
+                )
+                pdfEngine.convertPdfPagesToImages(
+                    pdfFilePath = item.filePath,
+                    format = format,
+                    pageIndices = pageIndices,
+                    highDpi = highDpi
+                ).onSuccess { extracted ->
+                    val savedItems = mutableListOf<DownloadedMediaItem>()
+                    var galleryCount = 0
+                    for (img in extracted) {
+                        val pageTitle = "${item.title}_page_${img.pageNumber}"
+                        val pubRes = videoDownloadEngine.importAndPublishLocalImage(
+                            sourceFile = img.file,
+                            title = pageTitle,
+                            formatLabel = img.format.label,
+                            mimeType = img.format.mimeType,
+                            qualityLabel = "${img.width}×${img.height}",
+                            sourceTag = "velo://pdf-to-image"
+                        )
+                        pubRes.onSuccess { done ->
+                            if (done.savedToGallery || done.savedToPublicDownloads) galleryCount++
+                            val now = System.currentTimeMillis()
+                            downloadedMediaDao.upsert(
+                                DownloadedMediaEntity(
+                                    id = done.id,
+                                    title = done.title,
+                                    sourceUrl = done.sourceUrl,
+                                    localPath = done.localPath,
+                                    mimeType = done.mimeType,
+                                    formatLabel = done.formatLabel,
+                                    qualityLabel = done.qualityLabel,
+                                    byteSize = done.byteSize,
+                                    createdAtMillis = now
+                                )
+                            )
+                            savedItems.add(
+                                DownloadedMediaItem(
+                                    id = done.id,
+                                    title = done.title,
+                                    sourceUrl = done.sourceUrl,
+                                    localPath = done.localPath,
+                                    mimeType = done.mimeType,
+                                    formatLabel = done.formatLabel,
+                                    qualityLabel = done.qualityLabel,
+                                    byteSize = done.byteSize,
+                                    createdAtMillis = now
+                                )
+                            )
+                        }
+                        try { img.file.delete() } catch (_: Exception) {}
+                    }
+                    _lastExportedPdfImages.value = savedItems
+                    val where = if (galleryCount > 0) "Downloads/Velo & Gallery" else "Velo Downloads"
+                    showTransientBanner("Exported ${savedItems.size} ${format.label} page image(s) to $where!")
+                }.onFailure { err ->
+                    showTransientBanner(err.localizedMessage ?: "PDF-to-Images extraction failed.")
+                }
+            } finally {
+                _isPdfBusy.value = false
+            }
+        }
+    }
+
+    fun extractPdfToPngImages(item: PdfDocumentItem) {
+        extractPdfPagesToImages(item = item, format = PdfEngine.PdfImageFormat.PNG, selectionMode = "all")
     }
 
     fun exportPdfToUri(item: PdfDocumentItem, destUri: Uri) {
