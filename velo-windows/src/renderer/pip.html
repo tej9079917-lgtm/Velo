@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' file: blob: data: https: http:;" />
+  <title>Velo Floating Player</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #f1f5f9;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      overflow: hidden;
+      user-select: none;
+    }
+    .pip-root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    .pip-top {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      background: linear-gradient(180deg, rgba(2,6,23,0.86), transparent);
+      -webkit-app-region: drag;
+      opacity: 0;
+      transition: opacity 0.18s;
+    }
+    .pip-bottom {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px 7px;
+      background: linear-gradient(0deg, rgba(2,6,23,0.9), transparent);
+      opacity: 0;
+      transition: opacity 0.18s;
+    }
+    .pip-root:hover .pip-top,
+    .pip-root:hover .pip-bottom,
+    .pip-root.paused .pip-top,
+    .pip-root.paused .pip-bottom {
+      opacity: 1;
+    }
+    .pip-title {
+      flex: 1;
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    button {
+      -webkit-app-region: no-drag;
+      border: 1px solid rgba(148,163,184,0.35);
+      background: rgba(15,23,42,0.8);
+      color: #f8fafc;
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: #38bdf8;
+      background: #0284c7;
+    }
+    .danger:hover {
+      background: #dc2626;
+      border-color: #ef4444;
+    }
+    .controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .controls-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .time-label {
+      font-family: "Cascadia Code", "Consolas", monospace;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: #38bdf8;
+      cursor: pointer;
+    }
+    .vol-range {
+      width: 68px !important;
+    }
+  </style>
+</head>
+<body>
+  <div id="pip-root" class="pip-root paused">
+    <video id="pip-video" playsinline></video>
+    <div class="pip-top">
+      <span id="pip-title" class="pip-title">Velo Floating Player</span>
+      <button id="btn-return" title="Expand back into Velo Browser">Expand</button>
+      <button id="btn-close" class="danger" title="Close floating player">&times;</button>
+    </div>
+    <div class="pip-bottom">
+      <input id="pip-seek" type="range" min="0" max="100" value="0" step="0.1" />
+      <div class="controls-row">
+        <div class="controls-left">
+          <button id="btn-rew">-10s</button>
+          <button id="btn-play">Play</button>
+          <button id="btn-fwd">+10s</button>
+          <span id="pip-time" class="time-label">00:00 / 00:00</span>
+        </div>
+        <div class="controls-left">
+          <button id="btn-mute">Vol</button>
+          <input id="pip-vol" class="vol-range" type="range" min="0" max="1" step="0.05" value="1" />
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="./pip.js"></script>
+</body>
+</html>

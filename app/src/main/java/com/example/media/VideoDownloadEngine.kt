@@ -40,6 +40,19 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+import com.example.browser.StreamQualityVariant
+import java.util.concurrent.ConcurrentHashMap
+
+data class StreamProbeResult(
+    val fileName: String,
+    val formatLabel: String,
+    val mimeType: String,
+    val qualityLabel: String,
+    val byteSize: Long,
+    val isAudio: Boolean,
+    val hlsVariants: List<StreamQualityVariant> = emptyList()
+)
+
 data class DownloadedVideoResult(
     val id: String,
     val title: String,
@@ -77,9 +90,244 @@ class VideoDownloadEngine(private val context: Context) {
         .build()
 
     private val activeCallRef = AtomicReference<Call?>(null)
+    private val activeCallsByTransfer = ConcurrentHashMap<String, Call>()
 
-    fun cancelActiveDownload() {
-        activeCallRef.getAndSet(null)?.cancel()
+    fun cancelActiveDownload(transferId: String? = null) {
+        if (!transferId.isNullOrBlank()) {
+            activeCallsByTransfer.remove(transferId)?.cancel()
+        } else {
+            activeCallRef.getAndSet(null)?.cancel()
+            activeCallsByTransfer.values.forEach { it.cancel() }
+            activeCallsByTransfer.clear()
+        }
+    }
+
+    /**
+     * Proves a detected stream URL via lightweight HEAD (or Range: bytes=0-0 fallback)
+     * and HLS master playlist inspection to return exact filename, quality, file size, and MIME type.
+     */
+    suspend fun probeStreamMetadata(
+        rawUrl: String,
+        referer: String? = null,
+        userAgent: String? = null
+    ): StreamProbeResult? = withContext(Dispatchers.IO) {
+        val cleanUrl = rawUrl.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+            !cleanUrl.startsWith("https://", ignoreCase = true)
+        ) return@withContext null
+        if (isRestrictedVideoHost(cleanUrl)) return@withContext null
+
+        val isHlsHint = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8")
+        try {
+            if (isHlsHint) {
+                val text = fetchTextTransient(cleanUrl, referer, userAgent) ?: return@withContext null
+                val variants = parseHlsMasterVariants(text, cleanUrl)
+                val bestQuality = variants.firstOrNull()?.qualityLabel ?: "HLS Stream"
+                val inferredName = deriveTitleFromUrl(cleanUrl) + ".mp4"
+                return@withContext StreamProbeResult(
+                    fileName = inferredName,
+                    formatLabel = "HLS",
+                    mimeType = "application/vnd.apple.mpegurl",
+                    qualityLabel = bestQuality,
+                    byteSize = -1L,
+                    isAudio = false,
+                    hlsVariants = variants
+                )
+            }
+
+            // Try HEAD first
+            val headReq = buildAuthenticatedRequest(cleanUrl, referer, userAgent)
+                .newBuilder()
+                .head()
+                .build()
+            var contentType = ""
+            var contentLength = -1L
+            var disposition = ""
+            var finalUrl = cleanUrl
+            var headOk = false
+
+            try {
+                httpClient.newCall(headReq).execute().use { resp ->
+                    finalUrl = resp.request.url.toString()
+                    if (resp.isSuccessful) {
+                        headOk = true
+                        contentType = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
+                        disposition = resp.header("Content-Disposition").orEmpty()
+                        contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            // Fallback to Range: bytes=0-0 if HEAD was rejected or didn't expose Content-Length
+            if (!headOk || contentLength <= 0L) {
+                try {
+                    val rangeReq = buildAuthenticatedRequest(cleanUrl, referer, userAgent)
+                        .newBuilder()
+                        .header("Range", "bytes=0-0")
+                        .build()
+                    httpClient.newCall(rangeReq).execute().use { resp ->
+                        finalUrl = resp.request.url.toString()
+                        if (resp.isSuccessful || resp.code == 206) {
+                            val ct = resp.header("Content-Type").orEmpty().substringBefore(';').trim()
+                            if (ct.isNotBlank()) contentType = ct
+                            val disp = resp.header("Content-Disposition").orEmpty()
+                            if (disp.isNotBlank()) disposition = disp
+                            val cr = resp.header("Content-Range").orEmpty()
+                            val rangeTotal = Regex("/(\\d+)$").find(cr)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            val cl = resp.header("Content-Length")?.toLongOrNull()
+                            contentLength = when {
+                                rangeTotal != null && rangeTotal > 0L -> rangeTotal
+                                resp.code == 200 && cl != null && cl > 0L -> cl
+                                else -> contentLength
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // If server actually returned an HLS playlist without .m3u8 extension
+            if (contentType.lowercase().contains("mpegurl")) {
+                val text = fetchTextTransient(finalUrl, referer, userAgent)
+                val variants = if (text != null) parseHlsMasterVariants(text, finalUrl) else emptyList()
+                return@withContext StreamProbeResult(
+                    fileName = deriveTitleFromUrl(finalUrl) + ".mp4",
+                    formatLabel = "HLS",
+                    mimeType = "application/vnd.apple.mpegurl",
+                    qualityLabel = variants.firstOrNull()?.qualityLabel ?: "HLS Stream",
+                    byteSize = -1L,
+                    isAudio = false,
+                    hlsVariants = variants
+                )
+            }
+
+            val dispName = extractFileNameFromDisposition(disposition)
+            val guessed = dispName?.takeIf { it.isNotBlank() } ?: try {
+                URLUtil.guessFileName(finalUrl, disposition, contentType)
+            } catch (_: Exception) {
+                ""
+            }
+            val (fmtLabel, mime, ext) = inferFormatAndMime(
+                urlOrName = if (guessed.contains(".")) guessed else finalUrl,
+                contentType = contentType
+            )
+            val isAudio = mime.startsWith("audio/", ignoreCase = true) ||
+                fmtLabel in setOf("MP3", "M4A", "AAC", "OPUS", "WAV", "OGG", "FLAC", "AUDIO")
+            val resolvedName = guessed.takeIf { it.isNotBlank() && !it.startsWith("downloadfile", ignoreCase = true) }
+                ?: "${deriveTitleFromUrl(finalUrl)}.$ext"
+            val urlLow = finalUrl.lowercase()
+            val quality = when {
+                isAudio -> fmtLabel
+                urlLow.contains("2160") || urlLow.contains("4k") -> "4K"
+                urlLow.contains("1440") || urlLow.contains("2k") -> "1440p"
+                urlLow.contains("1080") -> "1080p"
+                urlLow.contains("720") -> "720p"
+                urlLow.contains("480") -> "480p"
+                urlLow.contains("360") -> "360p"
+                else -> if (fmtLabel in setOf("MP4", "WEBM", "MKV", "MOV", "M4V")) "HD" else fmtLabel
+            }
+
+            StreamProbeResult(
+                fileName = resolvedName,
+                formatLabel = fmtLabel,
+                mimeType = mime,
+                qualityLabel = quality,
+                byteSize = contentLength,
+                isAudio = isAudio
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Saves a captured video frame bitmap as a PNG snapshot in Downloads/Velo and Pictures/Velo (Gallery).
+     */
+    suspend fun saveFrameSnapshotBitmap(
+        bitmap: Bitmap,
+        baseTitle: String
+    ): Result<DownloadedVideoResult> = withContext(Dispatchers.IO) {
+        try {
+            val id = "snap_${UUID.randomUUID().toString().take(8)}"
+            val safeFile = createConfinedFile("$id.png")
+            FileOutputStream(safeFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.flush()
+            }
+            val friendlyTitle = "${baseTitle.trim().ifBlank { "Velo_Video" }.take(40)}_Snapshot"
+            val pubName = sanitizePublicFileName("$friendlyTitle.png")
+            val sharedSave = sharedStorageManager.publishToSharedStorage(safeFile, pubName, "image/png")
+            Result.success(
+                DownloadedVideoResult(
+                    id = id,
+                    title = friendlyTitle,
+                    sourceUrl = "velo://snapshot",
+                    localPath = safeFile.canonicalPath,
+                    mimeType = "image/png",
+                    formatLabel = "PNG",
+                    qualityLabel = "${bitmap.width}×${bitmap.height}",
+                    byteSize = safeFile.length(),
+                    savedToPublicDownloads = sharedSave.savedToDownloads,
+                    savedToGallery = sharedSave.savedToGallery
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun fetchTextTransient(url: String, referer: String?, userAgent: String?): String? {
+        val req = buildAuthenticatedRequest(url, referer, userAgent)
+        return try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseHlsMasterVariants(text: String, baseUrl: String): List<StreamQualityVariant> {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val variants = mutableListOf<StreamQualityVariant>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val res = Regex("RESOLUTION=(\\d+x\\d+)").find(line)?.groupValues?.getOrNull(1).orEmpty()
+                val height = res.substringAfter('x', "").toIntOrNull() ?: 0
+                val label = when {
+                    height >= 2160 -> "4K (${res})"
+                    height >= 1440 -> "1440p"
+                    height >= 1080 -> "1080p"
+                    height >= 720 -> "720p"
+                    height >= 480 -> "480p"
+                    height > 0 -> "${height}p"
+                    bw >= 3_500_000 -> "1080p"
+                    bw >= 1_500_000 -> "720p"
+                    bw > 0 -> "${bw / 1000} kbps"
+                    else -> "HLS Stream"
+                }
+                var nextIdx = i + 1
+                while (nextIdx < lines.size && lines[nextIdx].startsWith("#")) nextIdx++
+                if (nextIdx < lines.size) {
+                    variants.add(
+                        StreamQualityVariant(
+                            qualityLabel = label,
+                            resolution = res,
+                            bandwidthBps = bw,
+                            url = resolveRelativeUrl(baseUrl, lines[nextIdx])
+                        )
+                    )
+                }
+                i = nextIdx + 1
+            } else {
+                i++
+            }
+        }
+        return variants.distinctBy { it.url }.sortedByDescending { it.bandwidthBps }
     }
 
     suspend fun downloadVideo(
@@ -108,6 +356,7 @@ class VideoDownloadEngine(private val context: Context) {
         hintMimeType: String = "",
         referer: String? = null,
         userAgent: String? = null,
+        transferId: String? = null,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<DownloadedVideoResult> = withContext(Dispatchers.IO) {
         val cleanUrl = rawUrl.trim()
@@ -141,6 +390,7 @@ class VideoDownloadEngine(private val context: Context) {
                     qualityLabel = qualityLabel,
                     referer = referer,
                     userAgent = userAgent,
+                    transferId = transferId,
                     onProgress = onProgress
                 )
             } else {
@@ -153,12 +403,16 @@ class VideoDownloadEngine(private val context: Context) {
                     hintMimeType = hintMimeType,
                     referer = referer,
                     userAgent = userAgent,
+                    transferId = transferId,
                     onProgress = onProgress
                 )
             }
         } catch (e: Exception) {
             Result.failure(e)
         } finally {
+            if (!transferId.isNullOrBlank()) {
+                activeCallsByTransfer.remove(transferId)
+            }
             activeCallRef.set(null)
         }
     }
@@ -383,11 +637,13 @@ class VideoDownloadEngine(private val context: Context) {
         hintMimeType: String,
         referer: String?,
         userAgent: String?,
+        transferId: String? = null,
         onProgress: (Long, Long) -> Unit
     ): Result<DownloadedVideoResult> {
         val request = buildAuthenticatedRequest(url, referer, userAgent)
         val call = httpClient.newCall(request)
         activeCallRef.set(call)
+        if (!transferId.isNullOrBlank()) activeCallsByTransfer[transferId] = call
 
         var targetFile: File? = null
         return try {
@@ -411,6 +667,7 @@ class VideoDownloadEngine(private val context: Context) {
                         qualityLabel = qualityLabel,
                         referer = referer,
                         userAgent = userAgent,
+                        transferId = transferId,
                         onProgress = onProgress
                     )
                 }
@@ -495,11 +752,12 @@ class VideoDownloadEngine(private val context: Context) {
         qualityLabel: String,
         referer: String?,
         userAgent: String?,
+        transferId: String? = null,
         onProgress: (Long, Long) -> Unit
     ): Result<DownloadedVideoResult> {
         val text = fetchText(playlistUrl, referer, userAgent)
             ?: return Result.failure(IllegalStateException("Could not load HLS playlist."))
-        return assembleHlsFromText(id, playlistUrl, text, title, qualityLabel, referer, userAgent, onProgress)
+        return assembleHlsFromText(id, playlistUrl, text, title, qualityLabel, referer, userAgent, transferId, onProgress)
     }
 
     private suspend fun assembleHlsFromText(
@@ -510,6 +768,7 @@ class VideoDownloadEngine(private val context: Context) {
         qualityLabel: String,
         referer: String?,
         userAgent: String?,
+        transferId: String? = null,
         onProgress: (Long, Long) -> Unit
     ): Result<DownloadedVideoResult> {
         val lines = initialText.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -601,6 +860,7 @@ class VideoDownloadEngine(private val context: Context) {
                     val req = buildAuthenticatedRequest(segUrl, referer ?: mediaPlaylistUrl, userAgent)
                     val call = httpClient.newCall(req)
                     activeCallRef.set(call)
+                    if (!transferId.isNullOrBlank()) activeCallsByTransfer[transferId] = call
                     call.execute().use { resp ->
                         if (resp.isSuccessful) {
                             val rawBytes = resp.body?.bytes()

@@ -22,10 +22,18 @@ contextBridge.exposeInMainWorld('velo', {
   cancelDownload: (id) => ipcRenderer.invoke('downloads:cancel', id),
   listInterceptedStreams: (webContentsId) => ipcRenderer.invoke('streams:list', webContentsId),
   clearInterceptedStreams: (webContentsId) => ipcRenderer.invoke('streams:clear', webContentsId),
+  probeStreamMetadata: (payload) => ipcRenderer.invoke('streams:probe', payload),
   downloadStream: (payload) => ipcRenderer.invoke('streams:download', payload),
   openExternalFile: (filePath) => ipcRenderer.invoke('downloads:open-external', filePath),
   showInFolder: (filePath) => ipcRenderer.invoke('downloads:show-in-folder', filePath),
   deleteDownload: (id) => ipcRenderer.invoke('downloads:delete', id),
+
+  // Floating Always-on-Top PiP & Pro Media Player
+  openFloatingPip: (payload) => ipcRenderer.invoke('pip:open', payload),
+  closeFloatingPip: () => ipcRenderer.invoke('pip:close'),
+  saveVideoSnapshot: (payload) => ipcRenderer.invoke('media:save-snapshot', payload),
+  pickSubtitleFile: () => ipcRenderer.invoke('media:pick-subtitle'),
+  readTextFile: (filePath) => ipcRenderer.invoke('media:read-text-file', filePath),
 
   // PDF & Local Files
   printWebviewToPdf: (payload) => ipcRenderer.invoke('pdf:print-webview', payload),
@@ -64,5 +72,8 @@ contextBridge.exposeInMainWorld('velo', {
   onStreamsUpdated: (cb) => onEvent('velo:streams-updated', cb),
   onSpeedTestProgress: (cb) => onEvent('velo:speedtest-progress', cb),
   onOpenExternalTarget: (cb) => onEvent('velo:open-external-target', cb),
-  onVaultsAutoLocked: (cb) => onEvent('velo:vaults-auto-locked', cb)
+  onVaultsAutoLocked: (cb) => onEvent('velo:vaults-auto-locked', cb),
+  onWindowMinimized: (cb) => onEvent('velo:window-minimized', cb),
+  onPipReturned: (cb) => onEvent('velo:pip-returned', cb),
+  onPipClosed: (cb) => onEvent('velo:pip-closed', cb)
 });

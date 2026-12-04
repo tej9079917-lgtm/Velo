@@ -263,18 +263,22 @@ class BrowserViewModel(
         val title: String,
         val mimeType: String,
         val qualityLabel: String,
+        val referer: String? = null,
+        val userAgent: String = "",
+        val contentDisposition: String = "",
+        val fallbackToInApp: Boolean = true,
         val autoOpenIfPdf: Boolean,
         val savedToPublicDownloads: Boolean
     )
 
     private val trackedSystemDownloads = ConcurrentHashMap<Long, TrackedSystemDownload>()
     private val finalizedSystemDownloadIds = ConcurrentHashMap.newKeySet<Long>()
+    private val probedStreamUrls = ConcurrentHashMap.newKeySet<String>()
 
     private val _activeDownloads = MutableStateFlow<List<ActiveDownloadProgress>>(emptyList())
     val activeDownloads: StateFlow<List<ActiveDownloadProgress>> = _activeDownloads.asStateFlow()
 
-    private var downloadJob: Job? = null
-    private var activeInAppTransferId: String? = null
+    private val inAppDownloadJobs = ConcurrentHashMap<String, Job>()
     private var systemDownloadPollJob: Job? = null
     private var downloadCompleteReceiverRegistered = false
 
@@ -319,6 +323,9 @@ class BrowserViewModel(
 
     private val _videoPlayerRequest = MutableStateFlow<VideoPlayerRequest?>(null)
     val videoPlayerRequest: StateFlow<VideoPlayerRequest?> = _videoPlayerRequest.asStateFlow()
+
+    private val _floatingPipRequest = MutableStateFlow<VideoPlayerRequest?>(null)
+    val floatingPipRequest: StateFlow<VideoPlayerRequest?> = _floatingPipRequest.asStateFlow()
     private val _imageViewerRequest = MutableStateFlow<ImageViewerRequest?>(null)
     val imageViewerRequest: StateFlow<ImageViewerRequest?> = _imageViewerRequest.asStateFlow()
     private var returnOverlayAfterMedia: ActiveOverlay = ActiveOverlay.NONE
@@ -1645,23 +1652,73 @@ class BrowserViewModel(
     // --- VIDEO DETECTOR, DOWNLOADER & PLAYER ---
 
     fun recordDetectedVideo(tabId: String, media: DetectedVideoMedia) {
+        val cleanUrl = media.url.trim()
+        if (cleanUrl.isBlank()) return
         _detectedVideosByTab.update { currentMap ->
             val list = currentMap[tabId].orEmpty().toMutableList()
-            val existingIdx = list.indexOfFirst { it.url == media.url }
+            val existingIdx = list.indexOfFirst { it.url == cleanUrl }
             if (existingIdx >= 0) {
                 val old = list[existingIdx]
                 list[existingIdx] = old.copy(
                     title = media.title.ifBlank { old.title },
+                    fileName = media.fileName.ifBlank { old.fileName },
+                    mimeType = media.mimeType.ifBlank { old.mimeType },
+                    byteSize = if (media.byteSize > 0L) media.byteSize else old.byteSize,
                     qualityLabel = if (media.qualityLabel != "Auto") media.qualityLabel else old.qualityLabel,
-                    isPlaying = media.isPlaying || old.isPlaying
+                    isAudio = media.isAudio || old.isAudio,
+                    isPlaying = media.isPlaying || old.isPlaying,
+                    hlsVariants = if (media.hlsVariants.isNotEmpty()) media.hlsVariants else old.hlsVariants,
+                    metadataProbed = media.metadataProbed || old.metadataProbed
                 )
             } else {
                 list.add(0, media)
-                if (list.size > 15) {
+                if (list.size > 20) {
                     list.removeAt(list.lastIndex)
                 }
             }
             currentMap + (tabId to list)
+        }
+
+        // Proactively probe filename, exact quality, file size, MIME type, and HLS variants
+        val probeKey = "$tabId::$cleanUrl"
+        if (!media.metadataProbed && probedStreamUrls.add(probeKey)) {
+            val referer = tabs.value.firstOrNull { it.id == tabId }?.url?.takeIf { it.startsWith("http") }
+            viewModelScope.launch {
+                val probed = videoDownloadEngine.probeStreamMetadata(
+                    rawUrl = cleanUrl,
+                    referer = referer
+                ) ?: return@launch
+                _detectedVideosByTab.update { currentMap ->
+                    val list = currentMap[tabId].orEmpty().toMutableList()
+                    val idx = list.indexOfFirst { it.url == cleanUrl }
+                    if (idx >= 0) {
+                        val old = list[idx]
+                        val cleanTitle = probed.fileName
+                            .substringBeforeLast('.')
+                            .replace('_', ' ')
+                            .trim()
+                            .takeIf { it.length >= 3 && !it.equals("master", true) && !it.equals("index", true) && !it.equals("playlist", true) }
+                            ?: old.title
+                        val resolvedQuality = when {
+                            probed.hlsVariants.isNotEmpty() -> probed.hlsVariants.first().qualityLabel
+                            old.qualityLabel !in setOf("", "Auto", "Stream") -> old.qualityLabel
+                            else -> probed.qualityLabel
+                        }
+                        list[idx] = old.copy(
+                            title = cleanTitle,
+                            fileName = probed.fileName.ifBlank { old.fileName },
+                            formatLabel = probed.formatLabel.ifBlank { old.formatLabel },
+                            mimeType = probed.mimeType.ifBlank { old.mimeType },
+                            qualityLabel = resolvedQuality,
+                            byteSize = if (probed.byteSize > 0L) probed.byteSize else old.byteSize,
+                            isAudio = probed.isAudio || old.isAudio,
+                            hlsVariants = probed.hlsVariants.ifEmpty { old.hlsVariants },
+                            metadataProbed = true
+                        )
+                    }
+                    currentMap + (tabId to list)
+                }
+            }
         }
     }
 
@@ -1834,18 +1891,16 @@ class BrowserViewModel(
 
     fun downloadAllDetectedMedia(
         videos: List<DetectedVideoMedia>,
-        images: List<DetectedImageMedia>,
+        images: List<DetectedImageMedia> = emptyList(),
         referer: String? = null
     ) {
         val effectiveReferer = referer ?: activeTab.value.url.takeIf { it.startsWith("http") }
         val seenUrls = LinkedHashSet<String>()
         var queuedSystemCount = 0
-        var queuedInlineCount = 0
         var queuedHlsCount = 0
         var skippedRestrictedCount = 0
-        var firstHlsVideo: DetectedVideoMedia? = null
 
-        // 1. Queue all eligible detected videos simultaneously via Android DownloadManager
+        // Queue all detected video & audio streams simultaneously (images are intentionally excluded from Video Downloader)
         for (video in videos) {
             val cleanUrl = video.url.trim()
             if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
@@ -1857,107 +1912,49 @@ class BrowserViewModel(
                 continue
             }
             val isHls = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
-                video.formatLabel.equals("HLS", ignoreCase = true)
+                video.formatLabel.equals("HLS", ignoreCase = true) ||
+                video.mimeType.lowercase().contains("mpegurl")
             if (isHls) {
-                if (firstHlsVideo == null) {
-                    firstHlsVideo = video
-                }
+                queuedHlsCount++
+                startInAppStreamingDownload(
+                    cleanUrl = cleanUrl,
+                    suggestedTitle = video.title,
+                    qualityLabel = video.qualityLabel.ifBlank { "HLS" },
+                    userAgent = "",
+                    contentDisposition = "",
+                    mimeType = "application/vnd.apple.mpegurl",
+                    referer = effectiveReferer,
+                    autoOpenIfPdf = false,
+                    silentBanner = true
+                )
                 continue
             }
             val enqueued = enqueueTrackedSystemDownload(
                 url = cleanUrl,
-                suggestedTitle = video.title,
-                qualityLabel = video.qualityLabel.ifBlank { video.formatLabel.ifBlank { "Video" } },
+                suggestedTitle = video.fileName.ifBlank { video.title },
+                qualityLabel = video.qualityLabel.ifBlank { video.formatLabel.ifBlank { if (video.isAudio) "Audio" else "Video" } },
                 userAgent = "",
                 contentDisposition = "",
-                mimeType = VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second,
+                mimeType = video.mimeType.ifBlank { VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second },
                 referer = effectiveReferer,
                 autoOpenIfPdf = false,
-                fallbackToInApp = false,
+                fallbackToInApp = true,
                 silentBanner = true
             )
             if (enqueued) queuedSystemCount++
         }
 
-        // 2. Queue all eligible detected full-size images simultaneously via Android DownloadManager
-        val inlineImages = mutableListOf<DetectedImageMedia>()
-        for (image in images) {
-            val cleanUrl = image.url.trim()
-            if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
-            if (cleanUrl.startsWith("data:", ignoreCase = true)) {
-                inlineImages.add(image)
-                continue
-            }
-            if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
-                continue
-            }
-            val inferredMime = VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second
-                .takeIf { it.startsWith("image/", ignoreCase = true) }
-                ?: "image/jpeg"
-            val enqueued = enqueueTrackedSystemDownload(
-                url = cleanUrl,
-                suggestedTitle = image.title.ifBlank { "velo_image" },
-                qualityLabel = image.resolutionLabel.ifBlank { "Full Size" },
-                userAgent = "",
-                contentDisposition = "",
-                mimeType = inferredMime,
-                referer = effectiveReferer,
-                autoOpenIfPdf = false,
-                fallbackToInApp = false,
-                silentBanner = true
-            )
-            if (enqueued) queuedSystemCount++
-        }
-
-        // 3. Save any inline data: URI images in parallel
-        if (inlineImages.isNotEmpty()) {
-            queuedInlineCount = inlineImages.size
-            viewModelScope.launch {
-                for (img in inlineImages) {
-                    val comma = img.url.indexOf(',')
-                    if (comma <= 0) continue
-                    val header = img.url.substring(5, comma)
-                    val mime = header.substringBefore(';').ifBlank { "image/png" }
-                    val payload = img.url.substring(comma + 1)
-                    if (header.contains("base64", ignoreCase = true)) {
-                        videoDownloadEngine.saveInlineBase64File(
-                            suggestedName = img.title.ifBlank { "velo_image_${System.currentTimeMillis()}" },
-                            mimeType = mime,
-                            base64Payload = payload
-                        ).onSuccess { done ->
-                            handleCompletedDownload(done, autoOpenIfPdf = false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Start first HLS stream via in-app engine if present
-        if (firstHlsVideo != null) {
-            queuedHlsCount = 1
-            startInAppStreamingDownload(
-                cleanUrl = firstHlsVideo.url.trim(),
-                suggestedTitle = firstHlsVideo.title,
-                qualityLabel = firstHlsVideo.qualityLabel.ifBlank { "HLS" },
-                userAgent = "",
-                contentDisposition = "",
-                mimeType = "application/vnd.apple.mpegurl",
-                referer = effectiveReferer,
-                autoOpenIfPdf = false
-            )
-        }
-
-        val totalQueued = queuedSystemCount + queuedInlineCount + queuedHlsCount
+        val totalQueued = queuedSystemCount + queuedHlsCount
         when {
             totalQueued > 0 -> {
                 val skipNote = if (skippedRestrictedCount > 0) " ($skippedRestrictedCount DRM/restricted skipped)" else ""
-                showTransientBanner("Queued $totalQueued file(s) simultaneously in DownloadManager$skipNote.")
+                showTransientBanner("Queued $totalQueued video/audio stream(s) simultaneously$skipNote.")
             }
             skippedRestrictedCount > 0 -> {
                 showTransientBanner("Detected videos are on DRM-restricted hosts and cannot be downloaded.")
             }
             else -> {
-                showTransientBanner("No downloadable media files detected on this page.")
+                showTransientBanner("No downloadable video or audio streams detected on this page.")
             }
         }
     }
@@ -1992,6 +1989,10 @@ class BrowserViewModel(
                 title = enq.fileName.substringBeforeLast('.').ifBlank { enq.fileName },
                 mimeType = enq.mimeType,
                 qualityLabel = qualityLabel.ifBlank { "File" },
+                referer = referer,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                fallbackToInApp = fallbackToInApp,
                 autoOpenIfPdf = autoOpenIfPdf,
                 savedToPublicDownloads = enq.savedToPublicDownloads
             )
@@ -2012,11 +2013,12 @@ class BrowserViewModel(
             )
             ensureSystemDownloadPollerRunning()
             if (!silentBanner) {
-                val destNote = if (enq.savedToPublicDownloads) "Downloads/Velo" else "Velo Downloads"
+                val destNote = if (enq.savedToPublicDownloads) "Downloads" else "Velo Downloads"
                 showTransientBanner("Downloading \"${enq.fileName}\" to $destNote...")
             }
         }.onFailure { err ->
             if (fallbackToInApp && !VideoDownloadEngine.isRestrictedVideoHost(url)) {
+                succeeded = true
                 startInAppStreamingDownload(
                     cleanUrl = url,
                     suggestedTitle = suggestedTitle,
@@ -2025,7 +2027,8 @@ class BrowserViewModel(
                     contentDisposition = contentDisposition,
                     mimeType = mimeType,
                     referer = referer,
-                    autoOpenIfPdf = autoOpenIfPdf
+                    autoOpenIfPdf = autoOpenIfPdf,
+                    silentBanner = silentBanner
                 )
             } else if (!silentBanner) {
                 showTransientBanner(err.localizedMessage ?: "Unable to start download.")
@@ -2042,14 +2045,10 @@ class BrowserViewModel(
         contentDisposition: String,
         mimeType: String,
         referer: String?,
-        autoOpenIfPdf: Boolean
+        autoOpenIfPdf: Boolean,
+        silentBanner: Boolean = false
     ) {
-        activeInAppTransferId?.let { removeActiveDownload(it) }
-        downloadJob?.cancel()
-        videoDownloadEngine.cancelActiveDownload()
-
         val transferId = "app_${UUID.randomUUID().toString().take(8)}"
-        activeInAppTransferId = transferId
         val displayTitle = suggestedTitle.trim().ifBlank { VideoDownloadEngine.deriveTitleFromUrl(cleanUrl) }
         upsertActiveDownload(
             ActiveDownloadProgress(
@@ -2060,12 +2059,14 @@ class BrowserViewModel(
                 totalBytes = -1L,
                 mimeType = mimeType,
                 status = DownloadTransferStatus.RUNNING,
-                statusDetail = "Assembling stream in Velo",
+                statusDetail = "Downloading via Velo Stream Engine",
                 isSystemManaged = false
             )
         )
-        showTransientBanner("Downloading \"$displayTitle\"...")
-        downloadJob = viewModelScope.launch {
+        if (!silentBanner) {
+            showTransientBanner("Downloading \"$displayTitle\"...")
+        }
+        val job = viewModelScope.launch {
             val result = videoDownloadEngine.downloadAnyFile(
                 rawUrl = cleanUrl,
                 suggestedTitle = suggestedTitle,
@@ -2074,6 +2075,7 @@ class BrowserViewModel(
                 hintMimeType = mimeType,
                 referer = referer,
                 userAgent = userAgent,
+                transferId = transferId,
                 onProgress = { downloaded, total ->
                     upsertActiveDownload(
                         ActiveDownloadProgress(
@@ -2084,15 +2086,13 @@ class BrowserViewModel(
                             totalBytes = total,
                             mimeType = mimeType,
                             status = DownloadTransferStatus.RUNNING,
-                            statusDetail = "Downloading stream",
+                            statusDetail = "Streaming directly to Downloads/Velo",
                             isSystemManaged = false
                         )
                     )
                 }
             )
-            if (activeInAppTransferId == transferId) {
-                activeInAppTransferId = null
-            }
+            inAppDownloadJobs.remove(transferId)
             result.onSuccess { done ->
                 removeActiveDownload(transferId)
                 handleCompletedDownload(done, autoOpenIfPdf = autoOpenIfPdf)
@@ -2117,6 +2117,7 @@ class BrowserViewModel(
                 }
             }
         }
+        inAppDownloadJobs[transferId] = job
     }
 
     private fun ensureSystemDownloadPollerRunning() {
@@ -2255,10 +2256,32 @@ class BrowserViewModel(
 
     private fun markSystemDownloadFailed(meta: TrackedSystemDownload, reason: String?) {
         trackedSystemDownloads.remove(meta.downloadId)
+        val dmTransferId = "dm_${meta.downloadId}"
+        // Automatic resilient fallback: if Android DownloadManager fails (e.g. CDN headers/redirects/storage path),
+        // seamlessly restart via Velo's authenticated OkHttp streaming engine + MediaStore publisher!
+        if (meta.fallbackToInApp && !VideoDownloadEngine.isRestrictedVideoHost(meta.url)) {
+            removeActiveDownload(dmTransferId)
+            viewModelScope.launch(Dispatchers.IO) {
+                systemDownloadManager.cancelSystemDownload(meta.downloadId)
+            }
+            startInAppStreamingDownload(
+                cleanUrl = meta.url,
+                suggestedTitle = meta.title,
+                qualityLabel = meta.qualityLabel,
+                userAgent = meta.userAgent,
+                contentDisposition = meta.contentDisposition,
+                mimeType = meta.mimeType,
+                referer = meta.referer,
+                autoOpenIfPdf = meta.autoOpenIfPdf,
+                silentBanner = true
+            )
+            showTransientBanner("Switching \"${meta.title}\" to Velo Stream Engine...")
+            return
+        }
         val msg = reason ?: "Download failed"
         upsertActiveDownload(
             ActiveDownloadProgress(
-                transferId = "dm_${meta.downloadId}",
+                transferId = dmTransferId,
                 url = meta.url,
                 title = meta.title,
                 downloadedBytes = 0L,
@@ -2551,12 +2574,8 @@ class BrowserViewModel(
             removeActiveDownload(transferId)
             showTransientBanner("Canceled \"${target.title}\".")
         } else {
-            if (activeInAppTransferId == transferId) {
-                activeInAppTransferId = null
-                videoDownloadEngine.cancelActiveDownload()
-                downloadJob?.cancel()
-                downloadJob = null
-            }
+            videoDownloadEngine.cancelActiveDownload(transferId)
+            inAppDownloadJobs.remove(transferId)?.cancel()
             removeActiveDownload(transferId)
             showTransientBanner("Download canceled.")
         }
@@ -2568,9 +2587,12 @@ class BrowserViewModel(
 
     fun retryFailedDownload(progress: ActiveDownloadProgress) {
         removeActiveDownload(progress.transferId)
-        startWebFileDownload(
-            url = progress.url,
+        startInAppStreamingDownload(
+            cleanUrl = progress.url,
             suggestedTitle = progress.title,
+            qualityLabel = "Retry",
+            userAgent = "",
+            contentDisposition = "",
             mimeType = progress.mimeType,
             referer = activeTab.value.url.takeIf { it.startsWith("http") },
             autoOpenIfPdf = false
@@ -2597,9 +2619,70 @@ class BrowserViewModel(
         request: VideoPlayerRequest,
         returnTo: ActiveOverlay = ActiveOverlay.NONE
     ) {
+        _floatingPipRequest.value = null
         returnOverlayAfterMedia = returnTo
         _videoPlayerRequest.value = request
         _activeOverlay.value = ActiveOverlay.VIDEO_PLAYER
+    }
+
+    fun minimizePlayerToFloatingPip(request: VideoPlayerRequest, positionMs: Int) {
+        _videoPlayerRequest.value = null
+        _activeOverlay.value = ActiveOverlay.NONE
+        _floatingPipRequest.value = request.copy(
+            initialPositionMs = positionMs.coerceAtLeast(0),
+            startAsFloatingMini = true
+        )
+    }
+
+    fun openFloatingPipForWebVideo(url: String, title: String, positionMs: Int) {
+        if (url.isBlank()) return
+        _floatingPipRequest.value = VideoPlayerRequest(
+            title = title.ifBlank { "Web Video" },
+            primarySource = url,
+            isLocalFile = false,
+            isAudioOnly = false,
+            initialPositionMs = positionMs.coerceAtLeast(0),
+            startAsFloatingMini = true
+        )
+    }
+
+    fun expandFloatingPipToFullPlayer(currentPositionMs: Int) {
+        val pipReq = _floatingPipRequest.value ?: return
+        _floatingPipRequest.value = null
+        _videoPlayerRequest.value = pipReq.copy(
+            initialPositionMs = currentPositionMs.coerceAtLeast(0),
+            startAsFloatingMini = false
+        )
+        _activeOverlay.value = ActiveOverlay.VIDEO_PLAYER
+    }
+
+    fun dismissFloatingPip() {
+        _floatingPipRequest.value = null
+    }
+
+    fun saveVideoFrameSnapshot(bitmap: android.graphics.Bitmap, title: String) {
+        viewModelScope.launch {
+            val res = videoDownloadEngine.saveFrameSnapshotBitmap(bitmap, title)
+            res.onSuccess { done ->
+                handleCompletedDownload(done, autoOpenIfPdf = false)
+                showTransientBanner("Snapshot saved to Downloads/Velo & Gallery!")
+            }.onFailure { err ->
+                showTransientBanner(err.localizedMessage ?: "Failed to save frame snapshot.")
+            }
+        }
+    }
+
+    fun setMediaBackgroundAudioRunning(active: Boolean, title: String, subtitle: String) {
+        _backgroundAudioActive.value = active
+        if (active) {
+            MediaPlaybackForegroundService.start(
+                context = appContext,
+                title = title.ifBlank { "Velo Media Player" },
+                subtitle = subtitle.ifBlank { "Playing in background" }
+            )
+        } else {
+            MediaPlaybackForegroundService.stop(appContext)
+        }
     }
 
     fun closeVideoPlayer() {
@@ -3332,7 +3415,8 @@ class BrowserViewModel(
     override fun onCleared() {
         super.onCleared()
         focusTimerJob?.cancel()
-        downloadJob?.cancel()
+        inAppDownloadJobs.values.forEach { it.cancel() }
+        inAppDownloadJobs.clear()
         systemDownloadPollJob?.cancel()
         speedTestJob?.cancel()
         if (downloadCompleteReceiverRegistered) {

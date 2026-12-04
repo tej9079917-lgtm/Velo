@@ -572,11 +572,18 @@ class WebViewTabManager(
             (function() {
                 var results = [];
                 var seen = {};
-                function pushUrl(u, q, playing) {
+                function pushUrl(u, q, playing, isAudio, titleHint, mimeHint) {
                     if (!u || seen[u]) return;
                     if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
                     seen[u] = true;
-                    results.push({ url: u, quality: q || 'Auto', playing: !!playing });
+                    results.push({
+                        url: u,
+                        quality: q || (isAudio ? 'Audio' : 'Auto'),
+                        playing: !!playing,
+                        isAudio: !!isAudio,
+                        title: (titleHint || '').trim().slice(0, 80),
+                        mime: (mimeHint || '').trim()
+                    });
                 }
                 function scanDoc(doc) {
                     if (!doc) return;
@@ -584,21 +591,45 @@ class WebViewTabManager(
                     for (var i = 0; i < videos.length; i++) {
                         var v = videos[i];
                         var h = v.videoHeight || 0;
-                        var q = h >= 2160 ? '4K' : (h >= 1080 ? '1080p' : (h >= 720 ? '720p' : (h >= 480 ? '480p' : (h > 0 ? (h + 'p') : 'Auto'))));
+                        var q = h >= 2160 ? '4K' : (h >= 1440 ? '1440p' : (h >= 1080 ? '1080p' : (h >= 720 ? '720p' : (h >= 480 ? '480p' : (h > 0 ? (h + 'p') : 'Auto')))));
                         var playing = !v.paused && !v.ended && v.readyState > 1;
-                        if (v.currentSrc) pushUrl(v.currentSrc, q, playing);
-                        if (v.src) pushUrl(v.src, q, playing);
+                        var tHint = v.getAttribute('title') || v.getAttribute('aria-label') || doc.title || '';
+                        if (v.currentSrc) pushUrl(v.currentSrc, q, playing, false, tHint, '');
+                        if (v.src) pushUrl(v.src, q, playing, false, tHint, '');
                         var sources = v.querySelectorAll('source');
                         for (var j = 0; j < sources.length; j++) {
                             var s = sources[j];
                             var label = s.getAttribute('label') || s.getAttribute('size') || q;
-                            if (s.src) pushUrl(s.src, label, playing);
+                            if (s.src) pushUrl(s.src, label, playing, false, tHint, s.type || '');
+                        }
+                    }
+                    var audios = doc.querySelectorAll('audio');
+                    for (var aIdx = 0; aIdx < audios.length; aIdx++) {
+                        var a = audios[aIdx];
+                        var aPlaying = !a.paused && !a.ended && a.readyState > 1;
+                        var aHint = a.getAttribute('title') || a.getAttribute('aria-label') || doc.title || 'Page Audio';
+                        if (a.currentSrc) pushUrl(a.currentSrc, 'Audio', aPlaying, true, aHint, '');
+                        if (a.src) pushUrl(a.src, 'Audio', aPlaying, true, aHint, '');
+                        var aSources = a.querySelectorAll('source');
+                        for (var aj = 0; aj < aSources.length; aj++) {
+                            var asrc = aSources[aj];
+                            if (asrc.src) pushUrl(asrc.src, 'Audio', aPlaying, true, aHint, asrc.type || '');
+                        }
+                    }
+                    var links = doc.querySelectorAll('a[href]');
+                    for (var l = 0; l < links.length && results.length < 25; l++) {
+                        var href = links[l].href || '';
+                        var lowH = href.toLowerCase().split('?')[0].split('#')[0];
+                        if (/\.(mp4|m3u8|webm|mkv|mov|m4v)$/.test(lowH)) {
+                            pushUrl(href, 'HD', false, false, links[l].textContent || doc.title || '', '');
+                        } else if (/\.(mp3|m4a|aac|wav|ogg|flac)$/.test(lowH)) {
+                            pushUrl(href, 'Audio', false, true, links[l].textContent || doc.title || '', '');
                         }
                     }
                     var metas = doc.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]');
                     for (var m = 0; m < metas.length; m++) {
                         var c = metas[m].getAttribute('content');
-                        if (c) pushUrl(c, 'HD', false);
+                        if (c) pushUrl(c, 'HD', false, false, doc.title || '', '');
                     }
                 }
                 scanDoc(document);
@@ -615,12 +646,14 @@ class WebViewTabManager(
                             var name = (entries[k] && entries[k].name) ? String(entries[k].name) : '';
                             var low = name.toLowerCase().split('?')[0];
                             if (low.endsWith('.mp4') || low.endsWith('.m3u8') || low.endsWith('.webm') || low.endsWith('.mkv') || low.endsWith('.mov') || name.toLowerCase().indexOf('mime=video') !== -1) {
-                                pushUrl(name, 'Stream', true);
+                                pushUrl(name, 'Stream', true, false, document.title || '', '');
+                            } else if (low.endsWith('.mp3') || low.endsWith('.m4a') || low.endsWith('.aac') || low.endsWith('.ogg') || low.endsWith('.wav') || low.endsWith('.flac') || name.toLowerCase().indexOf('mime=audio') !== -1) {
+                                pushUrl(name, 'Audio', true, true, document.title || '', '');
                             }
                         }
                     }
                 } catch (e) {}
-                return JSON.stringify({ title: document.title || '', items: results.slice(0, 20) });
+                return JSON.stringify({ title: document.title || '', items: results.slice(0, 25) });
             })();
         """.trimIndent()
         wv.evaluateJavascript(js) { rawResult ->
@@ -636,22 +669,74 @@ class WebViewTabManager(
                     if ((mediaUrl.startsWith("http://") || mediaUrl.startsWith("https://")) &&
                         !com.example.media.VideoDownloadEngine.isRestrictedVideoHost(mediaUrl)
                     ) {
-                        val quality = item.optString("quality", "Auto").ifBlank { "Auto" }
+                        val isAudio = item.optBoolean("isAudio", false)
+                        val quality = item.optString("quality", if (isAudio) "Audio" else "Auto").ifBlank { if (isAudio) "Audio" else "Auto" }
                         val playing = item.optBoolean("playing", false)
-                        val format = detectFormatLabel(mediaUrl)
+                        val mimeHint = item.optString("mime", "")
+                        val (fmt, inferredMime, ext) = com.example.media.VideoDownloadEngine.inferFormatAndMime(mediaUrl, mimeHint)
+                        val itemTitle = item.optString("title", "").ifBlank { pageTitle }.ifBlank {
+                            com.example.media.VideoDownloadEngine.deriveTitleFromUrl(mediaUrl)
+                        }
+                        val derivedFileName = "${itemTitle.take(48)}.$ext"
                         callbacks.onVideoDetected(
                             tabId,
                             DetectedVideoMedia(
                                 url = mediaUrl,
-                                title = pageTitle.ifBlank { mediaUrl.toUri().host ?: "Web Video" },
-                                formatLabel = format,
+                                title = itemTitle,
+                                formatLabel = fmt,
                                 qualityLabel = quality,
+                                fileName = derivedFileName,
+                                mimeType = inferredMime,
+                                isAudio = isAudio || inferredMime.startsWith("audio/"),
                                 isPlaying = playing
                             )
                         )
                     }
                 }
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Checks if an HTML5 <video> is actively playing in the specified tab and pauses it while returning
+     * its stream URL, title, and current timestamp so Velo can seamlessly pop it into floating PiP.
+     */
+    fun capturePlayingWebVideoForPip(
+        tabId: String,
+        onResult: (url: String?, title: String, positionMs: Int) -> Unit
+    ) {
+        val wv = webViews[tabId]
+        if (wv == null) {
+            onResult(null, "", 0)
+            return
+        }
+        val js = """
+            (function() {
+                var vids = document.querySelectorAll('video');
+                for (var i = 0; i < vids.length; i++) {
+                    var v = vids[i];
+                    if (!v.paused && !v.ended && v.readyState >= 2) {
+                        var src = v.currentSrc || v.src || '';
+                        if (src && (src.indexOf('http://') === 0 || src.indexOf('https://') === 0)) {
+                            var pos = Math.floor((v.currentTime || 0) * 1000);
+                            try { v.pause(); } catch (e) {}
+                            return JSON.stringify({ url: src, title: document.title || 'Web Video', positionMs: pos });
+                        }
+                    }
+                }
+                return JSON.stringify({ url: '', title: '', positionMs: 0 });
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js) { raw ->
+            try {
+                val obj = JSONObject(JSONTokenerUnwrap(raw))
+                val url = obj.optString("url", "").takeIf { it.isNotBlank() }
+                val title = obj.optString("title", "Web Video")
+                val pos = obj.optInt("positionMs", 0).coerceAtLeast(0)
+                onResult(url, title, pos)
+            } catch (_: Exception) {
+                onResult(null, "", 0)
             }
         }
     }
@@ -791,41 +876,52 @@ class WebViewTabManager(
         }
         val lower = url.lowercase()
         val path = lower.substringBefore('?').substringBefore('#')
-        val isMedia = path.endsWith(".mp4") ||
+        val isVideo = path.endsWith(".mp4") ||
             path.endsWith(".webm") ||
             path.endsWith(".m3u8") ||
             path.endsWith(".mkv") ||
             path.endsWith(".mov") ||
             path.endsWith(".m4v") ||
+            lower.contains("playlist.m3u8") ||
+            lower.contains("master.m3u8") ||
+            lower.contains("manifest.m3u8") ||
             lower.contains("mime=video")
-        if (!isMedia) return null
+        val isAudio = !isVideo && (
+            path.endsWith(".mp3") ||
+                path.endsWith(".m4a") ||
+                path.endsWith(".aac") ||
+                path.endsWith(".ogg") ||
+                path.endsWith(".wav") ||
+                path.endsWith(".flac") ||
+                lower.contains("mime=audio")
+            )
+        if (!isVideo && !isAudio) return null
+        val (fmt, mime, ext) = com.example.media.VideoDownloadEngine.inferFormatAndMime(url, "")
         val quality = when {
+            isAudio -> fmt
             lower.contains("2160") || lower.contains("4k") -> "4K"
+            lower.contains("1440") -> "1440p"
             lower.contains("1080") -> "1080p"
             lower.contains("720") -> "720p"
             lower.contains("480") -> "480p"
             lower.contains("360") -> "360p"
             else -> "HD"
         }
+        val cleanTitle = pageTitle.ifBlank { com.example.media.VideoDownloadEngine.deriveTitleFromUrl(url) }
         return DetectedVideoMedia(
             url = url,
-            title = pageTitle.ifBlank { url.toUri().host ?: "Detected Video" },
-            formatLabel = detectFormatLabel(url),
+            title = cleanTitle,
+            formatLabel = fmt,
             qualityLabel = quality,
+            fileName = "${cleanTitle.take(48)}.$ext",
+            mimeType = mime,
+            isAudio = isAudio,
             isPlaying = true
         )
     }
 
     private fun detectFormatLabel(url: String): String {
-        val path = url.substringBefore('?').lowercase()
-        return when {
-            path.endsWith(".m3u8") -> "HLS"
-            path.endsWith(".webm") -> "WEBM"
-            path.endsWith(".mkv") -> "MKV"
-            path.endsWith(".mov") -> "MOV"
-            path.endsWith(".m4v") -> "M4V"
-            else -> "MP4"
-        }
+        return com.example.media.VideoDownloadEngine.inferFormatAndMime(url, "").first
     }
 
     fun goBack(tabId: String): Boolean {

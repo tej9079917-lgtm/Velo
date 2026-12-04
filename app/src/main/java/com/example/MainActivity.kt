@@ -1,9 +1,15 @@
 package com.example
 
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -19,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -39,6 +46,7 @@ import com.example.media.VideoDownloadEngine
 import com.example.system.NetworkConnectivityObserver
 import com.example.system.VeloNotificationManager
 import com.example.ui.BrowserMainScreen
+import com.example.ui.PipRemoteCommand
 import com.example.ui.theme.VeloBrowserTheme
 import com.example.viewmodel.BrowserViewModel
 import com.google.firebase.Firebase
@@ -46,6 +54,9 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flowOf
 
 class MainActivity : ComponentActivity() {
@@ -54,20 +65,58 @@ class MainActivity : ComponentActivity() {
     private var pendingExternalFile by mutableStateOf<ExternalOpenRequest?>(null)
     private var isInPipMode by mutableStateOf(false)
 
+    private var shouldAutoEnterPip: Boolean = false
+    private var isPipMediaPlaying: Boolean = false
+    private var pipAspectWidth: Int = 16
+    private var pipAspectHeight: Int = 9
+
+    private val _pipCommandFlow = MutableSharedFlow<PipRemoteCommand>(extraBufferCapacity = 8)
+    private val pipCommandFlow: SharedFlow<PipRemoteCommand> = _pipCommandFlow.asSharedFlow()
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_PLAY_PAUSE -> _pipCommandFlow.tryEmit(PipRemoteCommand.TOGGLE_PLAY_PAUSE)
+                ACTION_PIP_REWIND -> _pipCommandFlow.tryEmit(PipRemoteCommand.REWIND_10)
+                ACTION_PIP_FORWARD -> _pipCommandFlow.tryEmit(PipRemoteCommand.FORWARD_10)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         captureExternalIntent(intent)
+
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_PLAY_PAUSE)
+            addAction(ACTION_PIP_REWIND)
+            addAction(ACTION_PIP_FORWARD)
+        }
+        ContextCompat.registerReceiver(this, pipActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
         setContent {
             VeloBrowserApp(
                 pendingExternalUrl = pendingExternalUrl,
                 pendingExternalFile = pendingExternalFile,
                 isInPipMode = isInPipMode,
+                pipCommandFlow = pipCommandFlow,
                 onConsumeExternalUrl = { pendingExternalUrl = null },
                 onConsumeExternalFile = { pendingExternalFile = null },
+                onUpdatePipPlaybackState = { isPlaying, width, height ->
+                    updatePipPlaybackState(isPlaying, width, height)
+                },
                 onEnterPipMode = { enterBrowserPipMode() }
             )
         }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(pipActionReceiver)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -76,23 +125,108 @@ class MainActivity : ComponentActivity() {
         captureExternalIntent(intent)
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Auto-PiP on minimize fallback for Android 8.0–11 (API 26–30)
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            shouldAutoEnterPip && !isInPipMode
+        ) {
+            enterBrowserPipMode()
+        }
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipMode = isInPictureInPictureMode
     }
 
+    private fun updatePipPlaybackState(isPlaying: Boolean, width: Int, height: Int) {
+        isPipMediaPlaying = isPlaying
+        shouldAutoEnterPip = isPlaying
+        if (width > 0 && height > 0) {
+            pipAspectWidth = width
+            pipAspectHeight = height
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                setPictureInPictureParams(buildPipParams())
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildPipParams(): PictureInPictureParams {
+        val rawRatio = pipAspectWidth.toFloat() / pipAspectHeight.toFloat().coerceAtLeast(1f)
+        val safeRational = when {
+            rawRatio < 0.42f -> Rational(1, 2)
+            rawRatio > 2.35f -> Rational(21, 9)
+            else -> Rational(pipAspectWidth.coerceAtLeast(1), pipAspectHeight.coerceAtLeast(1))
+        }
+
+        val rewindPending = PendingIntent.getBroadcast(
+            this,
+            501,
+            Intent(ACTION_PIP_REWIND).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val playPausePending = PendingIntent.getBroadcast(
+            this,
+            502,
+            Intent(ACTION_PIP_PLAY_PAUSE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val forwardPending = PendingIntent.getBroadcast(
+            this,
+            503,
+            Intent(ACTION_PIP_FORWARD).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val actions = listOf(
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_rew),
+                "Rewind 10s",
+                "Rewind 10 seconds",
+                rewindPending
+            ),
+            RemoteAction(
+                Icon.createWithResource(
+                    this,
+                    if (isPipMediaPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                ),
+                if (isPipMediaPlaying) "Pause" else "Play",
+                if (isPipMediaPlaying) "Pause playback" else "Resume playback",
+                playPausePending
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_ff),
+                "Forward 10s",
+                "Forward 10 seconds",
+                forwardPending
+            )
+        )
+
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(safeRational)
+            .setActions(actions)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val sourceRect = Rect()
+            window.decorView.getGlobalVisibleRect(sourceRect)
+            builder
+                .setSourceRectHint(sourceRect)
+                .setAutoEnterEnabled(shouldAutoEnterPip)
+                .setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
     private fun enterBrowserPipMode() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val sourceRect = Rect()
-                window.decorView.getGlobalVisibleRect(sourceRect)
-                builder
-                    .setSourceRectHint(sourceRect)
-                    .setAutoEnterEnabled(true)
+            try {
+                enterPictureInPictureMode(buildPipParams())
+            } catch (_: Exception) {
             }
-            enterPictureInPictureMode(builder.build())
         }
     }
 
@@ -113,15 +247,18 @@ class MainActivity : ComponentActivity() {
                 val pathLower = uri.path?.lowercase().orEmpty()
                 val isDirectMediaOrPdf = resolvedMime == "application/pdf" ||
                     resolvedMime?.startsWith("video/") == true ||
+                    resolvedMime?.startsWith("audio/") == true ||
                     resolvedMime?.startsWith("image/") == true ||
                     pathLower.endsWith(".pdf") ||
-                    pathLower.endsWith(".mp4")
+                    pathLower.endsWith(".mp4") ||
+                    pathLower.endsWith(".mp3")
                 if (isDirectMediaOrPdf) {
                     pendingExternalFile = ExternalOpenRequest(
                         uriString = uri.toString(),
                         mimeType = resolvedMime ?: when {
                             pathLower.endsWith(".pdf") -> "application/pdf"
                             pathLower.endsWith(".mp4") -> "video/mp4"
+                            pathLower.endsWith(".mp3") -> "audio/mpeg"
                             else -> null
                         }
                     )
@@ -144,6 +281,12 @@ class MainActivity : ComponentActivity() {
         }
         return null
     }
+
+    companion object {
+        private const val ACTION_PIP_PLAY_PAUSE = "com.example.velo.PIP_PLAY_PAUSE"
+        private const val ACTION_PIP_REWIND = "com.example.velo.PIP_REWIND"
+        private const val ACTION_PIP_FORWARD = "com.example.velo.PIP_FORWARD"
+    }
 }
 
 @Composable
@@ -151,8 +294,10 @@ private fun VeloBrowserApp(
     pendingExternalUrl: String?,
     pendingExternalFile: ExternalOpenRequest?,
     isInPipMode: Boolean,
+    pipCommandFlow: SharedFlow<PipRemoteCommand>,
     onConsumeExternalUrl: () -> Unit,
     onConsumeExternalFile: () -> Unit,
+    onUpdatePipPlaybackState: (Boolean, Int, Int) -> Unit,
     onEnterPipMode: () -> Unit
 ) {
     val context = LocalContext.current
@@ -167,18 +312,18 @@ private fun VeloBrowserApp(
     val user = currentUser
     val sessionKey = user?.uid ?: "local_guest"
 
-    // Launches directly into Velo Browser with ZERO startup login wall.
-    // Cloud Sync & E2EE Password Vault remain optionally accessible from Settings or Vault.
     key(sessionKey) {
         BrowserWorkspaceRoot(
             sessionKey = sessionKey,
             currentUserId = user?.uid,
             userEmail = user?.email,
             isInPipMode = isInPipMode,
+            pipCommandFlow = pipCommandFlow,
             pendingExternalUrl = pendingExternalUrl,
             pendingExternalFile = pendingExternalFile,
             onConsumeExternalUrl = onConsumeExternalUrl,
             onConsumeExternalFile = onConsumeExternalFile,
+            onUpdatePipPlaybackState = onUpdatePipPlaybackState,
             onEnterPipMode = onEnterPipMode
         )
     }
@@ -190,10 +335,12 @@ private fun BrowserWorkspaceRoot(
     currentUserId: String?,
     userEmail: String?,
     isInPipMode: Boolean,
+    pipCommandFlow: SharedFlow<PipRemoteCommand>,
     pendingExternalUrl: String?,
     pendingExternalFile: ExternalOpenRequest?,
     onConsumeExternalUrl: () -> Unit,
     onConsumeExternalFile: () -> Unit,
+    onUpdatePipPlaybackState: (Boolean, Int, Int) -> Unit,
     onEnterPipMode: () -> Unit
 ) {
     val context = LocalContext.current
@@ -248,10 +395,12 @@ private fun BrowserWorkspaceRoot(
             viewModel = viewModel,
             userEmail = userEmail,
             isInPipMode = isInPipMode,
+            pipCommandFlow = pipCommandFlow,
             initialExternalUrl = pendingExternalUrl,
             initialExternalFile = pendingExternalFile,
             onConsumeExternalUrl = onConsumeExternalUrl,
             onConsumeExternalFile = onConsumeExternalFile,
+            onUpdatePipPlaybackState = onUpdatePipPlaybackState,
             onEnterPipMode = onEnterPipMode,
             onSignOut = { signOutGoogle(context, credentialManager, scope) }
         )

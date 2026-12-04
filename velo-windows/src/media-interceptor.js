@@ -60,14 +60,55 @@ function normalizeStreamKey(rawUrl) {
   }
 }
 
-function deriveStreamLabel(rawUrl, format) {
+function inferQualityHint(rawUrl, mimeType) {
+  const lower = `${rawUrl || ''} ${mimeType || ''}`.toLowerCase();
+  if (lower.includes('2160') || lower.includes('4k') || lower.includes('uhd')) return '4K (2160p)';
+  if (lower.includes('1440') || lower.includes('2k')) return '1440p QHD';
+  if (lower.includes('1080') || lower.includes('fullhd') || lower.includes('fhd')) return '1080p Full HD';
+  if (lower.includes('720') || lower.includes('_hd') || lower.includes('hd720')) return '720p HD';
+  if (lower.includes('480')) return '480p SD';
+  if (lower.includes('360')) return '360p';
+  if (lower.includes('240')) return '240p';
+  if (isM3u8UrlOrMime(rawUrl, mimeType)) return 'HLS Adaptive';
+  if (String(mimeType || '').toLowerCase().startsWith('audio/') || /\.(mp3|m4a|aac|ogg|wav|flac)(\?|$)/i.test(lower)) {
+    return 'Audio';
+  }
+  return 'Auto';
+}
+
+function extractFilenameFromDisposition(disposition) {
+  if (!disposition) return '';
+  const utfMatch = disposition.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+  if (utfMatch && utfMatch[1]) {
+    try { return decodeURIComponent(utfMatch[1].trim().replace(/^"|"$/g, '')); } catch { return utfMatch[1].trim(); }
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+  return plainMatch && plainMatch[1] ? plainMatch[1].trim() : '';
+}
+
+function deriveCleanFileName(rawUrl, format, disposition) {
+  const fromDisp = extractFilenameFromDisposition(disposition);
+  if (fromDisp) return fromDisp;
   try {
     const parsed = new URL(rawUrl);
-    const base = path.basename(parsed.pathname) || parsed.hostname;
-    const cleanBase = decodeURIComponent(base).slice(0, 48);
-    return `${format.toUpperCase()} • ${cleanBase} (${parsed.hostname})`;
+    const base = decodeURIComponent(path.basename(parsed.pathname) || '').trim();
+    if (base && base !== '/' && base.length > 1) {
+      if (/\.[a-z0-9]{2,5}$/i.test(base)) return base.slice(0, 120);
+      const ext = format === 'm3u8' ? 'm3u8' : (format === 'audio' ? 'mp3' : (format || 'mp4'));
+      return `${base.slice(0, 96)}.${ext}`;
+    }
+  } catch {}
+  const ext = format === 'm3u8' ? 'm3u8' : (format === 'audio' ? 'mp3' : (format || 'mp4'));
+  return `velo_stream.${ext}`;
+}
+
+function deriveStreamLabel(rawUrl, format, fileName) {
+  try {
+    const parsed = new URL(rawUrl);
+    const base = fileName || decodeURIComponent(path.basename(parsed.pathname) || parsed.hostname);
+    return `${base.slice(0, 64)} (${parsed.hostname})`;
   } catch {
-    return `${format.toUpperCase()} Stream`;
+    return fileName || `${String(format || 'mp4').toUpperCase()} Stream`;
   }
 }
 
@@ -111,16 +152,26 @@ function createMediaInterceptor({ onStreamsChanged }) {
     const key = normalizeStreamKey(entry.url);
     const map = getTabMap(wcId);
     const prev = map.get(key);
+    const fmt = entry.format || (prev && prev.format) || 'mp4';
+    const mime = entry.mimeType || (prev && prev.mimeType) || '';
+    const fileName = entry.fileName || (prev && prev.fileName) || deriveCleanFileName(entry.url, fmt, '');
+    const quality = (entry.quality && entry.quality !== 'Auto')
+      ? entry.quality
+      : ((prev && prev.quality && prev.quality !== 'Auto') ? prev.quality : inferQualityHint(entry.url, mime));
+    const isAudio = fmt === 'audio' || String(mime).toLowerCase().startsWith('audio/');
     const merged = {
       id: prev ? prev.id : crypto.randomUUID(),
       webContentsId: wcId,
       url: entry.url,
-      format: entry.format,
-      mimeType: entry.mimeType || (prev && prev.mimeType) || '',
+      format: fmt,
+      mimeType: mime,
+      fileName,
+      quality,
+      isAudio,
       contentLength: Math.max(Number(entry.contentLength) || 0, Number(prev && prev.contentLength) || 0),
       referer: entry.referer || (prev && prev.referer) || '',
       origin: entry.origin || (prev && prev.origin) || '',
-      label: deriveStreamLabel(entry.url, entry.format),
+      label: deriveStreamLabel(entry.url, fmt, fileName),
       source: 'network',
       detectedAt: prev ? prev.detectedAt : Date.now()
     };
@@ -183,12 +234,14 @@ function createMediaInterceptor({ onStreamsChanged }) {
           let contentType = '';
           let contentLength = 0;
           let contentRangeTotal = 0;
+          let contentDisposition = '';
 
           for (const [k, vals] of Object.entries(respHeaders)) {
             const lk = k.toLowerCase();
             const v = Array.isArray(vals) ? String(vals[0] || '') : String(vals || '');
             if (lk === 'content-type') contentType = v.split(';')[0].trim().toLowerCase();
             else if (lk === 'content-length') contentLength = parseInt(v, 10) || 0;
+            else if (lk === 'content-disposition') contentDisposition = v;
             else if (lk === 'content-range') {
               const m = v.match(/\/(\d+)$/);
               if (m) contentRangeTotal = parseInt(m[1], 10) || 0;
@@ -206,7 +259,9 @@ function createMediaInterceptor({ onStreamsChanged }) {
               recordStream(wcId, {
                 url,
                 format,
-                mimeType: contentType || (format === 'm3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4'),
+                mimeType: contentType || (format === 'm3u8' ? 'application/vnd.apple.mpegurl' : (format === 'audio' ? 'audio/mpeg' : 'video/mp4')),
+                fileName: deriveCleanFileName(url, format, contentDisposition),
+                quality: inferQualityHint(url, contentType),
                 contentLength: totalSize,
                 referer: savedHeaders.referer || '',
                 origin: savedHeaders.origin || ''
@@ -514,10 +569,97 @@ async function downloadDirectStream({ ses, url, referer, origin, savePath, onPro
   }
 }
 
+async function probeStreamMetadata({ ses, url, referer, origin }) {
+  const headers = buildFetchHeaders(ses, referer, origin);
+  let mimeType = '';
+  let contentLength = 0;
+  let disposition = '';
+  let finalUrl = url;
+
+  const ac = new AbortController();
+  const timeout = setTimeout(() => ac.abort(), 7000);
+  try {
+    let res = null;
+    try {
+      res = await ses.fetch(url, { method: 'HEAD', headers, redirect: 'follow', signal: ac.signal });
+    } catch {}
+
+    if (!res || !res.ok || (!res.headers.get('content-length') && !isM3u8UrlOrMime(url, res.headers.get('content-type') || ''))) {
+      try {
+        const rangeRes = await ses.fetch(url, {
+          method: 'GET',
+          headers: { ...headers, Range: 'bytes=0-0' },
+          redirect: 'follow',
+          signal: ac.signal
+        });
+        if (rangeRes && (rangeRes.ok || rangeRes.status === 206)) {
+          res = rangeRes;
+        }
+      } catch {}
+    }
+
+    if (res) {
+      finalUrl = res.url || url;
+      mimeType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      disposition = res.headers.get('content-disposition') || '';
+      const rangeHdr = res.headers.get('content-range') || '';
+      const rangeMatch = rangeHdr.match(/\/(\d+)$/);
+      const cl = parseInt(res.headers.get('content-length') || '0', 10) || 0;
+      contentLength = rangeMatch ? (parseInt(rangeMatch[1], 10) || cl) : cl;
+    }
+
+    const format = classifyStreamFormat(finalUrl, mimeType);
+    const fileName = deriveCleanFileName(finalUrl, format, disposition);
+    let quality = inferQualityHint(finalUrl, mimeType);
+    let variants = [];
+
+    if (format === 'm3u8') {
+      try {
+        const { text, finalUrl: manifestUrl } = await fetchText(ses, finalUrl, headers, ac.signal);
+        if (text && text.includes('#EXT-X-STREAM-INF:')) {
+          const parsed = parseMasterPlaylist(text, manifestUrl);
+          variants = parsed.map((v) => {
+            const hMatch = String(v.resolution || '').match(/x(\d+)/i);
+            const height = hMatch ? parseInt(hMatch[1], 10) : 0;
+            const resLabel = height >= 2160 ? '4K (2160p)' : (height > 0 ? `${height}p` : (v.bandwidth ? `${Math.round(v.bandwidth / 1000)} kbps` : 'HLS'));
+            const bwText = v.bandwidth > 0 ? ` • ${(v.bandwidth / 1e6).toFixed(1)} Mbps` : '';
+            return {
+              label: `${resLabel}${bwText}`,
+              resolution: v.resolution || '',
+              bandwidth: v.bandwidth || 0,
+              url: v.url
+            };
+          });
+          if (variants.length > 0) {
+            quality = variants[0].label.split('•')[0].trim();
+          }
+        }
+      } catch {}
+    }
+
+    return {
+      url,
+      finalUrl,
+      format,
+      mimeType: mimeType || (format === 'm3u8' ? 'application/vnd.apple.mpegurl' : (format === 'audio' ? 'audio/mpeg' : 'video/mp4')),
+      fileName,
+      contentLength,
+      quality,
+      isAudio: format === 'audio' || mimeType.startsWith('audio/'),
+      variants
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 module.exports = {
   createMediaInterceptor,
   isM3u8UrlOrMime,
   classifyStreamFormat,
+  inferQualityHint,
+  deriveCleanFileName,
+  probeStreamMetadata,
   parseMasterPlaylist,
   parseMediaPlaylist,
   downloadHlsStream,

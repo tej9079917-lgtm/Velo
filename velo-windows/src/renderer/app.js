@@ -20,7 +20,7 @@
     downloads: [],
     downloadsFilter: 'all',
     downloadsSort: 'date-desc',
-    detectedMedia: { videos: [], images: [] },
+    detectedMedia: { videos: [] },
     interceptedStreams: [],
     imageViewer: { filePath: null, scale: 1, rotation: 0 },
     vaultFilter: 'all',
@@ -29,8 +29,11 @@
   };
 
   const tabWebviews = new Map();
+  const probedStreamCache = new Map();
+  let proPlayer = null;
   let splitWebview = null;
   let revealTimers = new Map();
+  const inAppPipState = { active: false, payload: null };
 
   // --- DOM Helpers (strictly safe textContent, never innerHTML with dynamic data) ---
   const $ = (id) => document.getElementById(id);
@@ -121,9 +124,8 @@
 
   function closeModal(id) {
     $(id).classList.add('hidden');
-    if (id === 'modal-player') {
-      $('velo-video-el').pause();
-      $('velo-audio-el').pause();
+    if (id === 'modal-player' && proPlayer) {
+      proPlayer.pauseAndClose();
     }
     if (id === 'modal-passwords' || id === 'modal-secret-vault') {
       velo.setContentProtection(false).catch(() => {});
@@ -217,6 +219,17 @@
   }
 
   function selectTab(id) {
+    const prevTab = state.activeTabId && state.activeTabId !== id ? getActiveTab() : null;
+    if (prevTab && prevTab.url !== NEWTAB_URL) {
+      capturePlayingVideoFromWebview(prevTab, true)
+        .then((captured) => {
+          if (captured && captured.url) {
+            openInAppPip(captured);
+          }
+        })
+        .catch(() => {});
+    }
+
     state.activeTabId = id;
     const activeTab = getActiveTab();
     for (const [tid, wv] of tabWebviews.entries()) {
@@ -225,7 +238,7 @@
     }
     const showStart = !activeTab || activeTab.url === NEWTAB_URL;
     $('start-page').classList.toggle('hidden', !showStart);
-    state.detectedMedia = { videos: [], images: [] };
+    state.detectedMedia = { videos: [] };
     state.interceptedStreams = [];
     updateMediaBadges();
     renderTabs();
@@ -403,11 +416,11 @@
     navigateActiveTab(normalizeUserInputToUrl(text));
   }
 
-  // --- Universal Webpage Video & Full-Size Image Sniffer ---
+  // --- Video & Audio Stream Sniffer (Webpage Images Excluded) ---
   async function scanActiveWebviewMedia() {
     const tab = getActiveTab();
     if (!tab || tab.url === NEWTAB_URL) {
-      state.detectedMedia = { videos: [], images: [] };
+      state.detectedMedia = { videos: [] };
       updateMediaBadges();
       return;
     }
@@ -418,88 +431,58 @@
       (() => {
         const videos = [];
         const seenV = new Set();
-        const addVid = (url, kind, label) => {
-          if (!url || url.startsWith('blob:') || seenV.has(url)) return;
+        const pageTitle = (document.title || '').trim();
+        const addVid = (url, kind, label, width, height, mime) => {
+          if (!url || url.startsWith('blob:') || url.startsWith('data:') || seenV.has(url)) return;
           seenV.add(url);
-          videos.push({ url, kind, label });
+          let quality = '';
+          if (height >= 2160) quality = '4K (2160p)';
+          else if (height >= 1440) quality = '1440p';
+          else if (height >= 1080) quality = '1080p';
+          else if (height >= 720) quality = '720p';
+          else if (height >= 480) quality = '480p';
+          else if (height > 0) quality = height + 'p';
+          videos.push({
+            url,
+            kind,
+            label: label || pageTitle || (kind === 'audio' ? 'Page Audio' : 'Page Video'),
+            quality,
+            mimeType: mime || ''
+          });
         };
         document.querySelectorAll('video').forEach((v, i) => {
-          if (v.currentSrc) addVid(v.currentSrc, 'video', v.title || ('Page Video #' + (i + 1)));
-          if (v.src) addVid(v.src, 'video', v.title || ('Page Video #' + (i + 1)));
+          const title = v.title || v.getAttribute('aria-label') || pageTitle || ('Page Video #' + (i + 1));
+          const w = v.videoWidth || 0;
+          const h = v.videoHeight || 0;
+          if (v.currentSrc) addVid(v.currentSrc, 'video', title, w, h, '');
+          if (v.src) addVid(v.src, 'video', title, w, h, '');
           v.querySelectorAll('source').forEach((s) => {
-            if (s.src) addVid(s.src, 'video', s.type || ('Video Source #' + (i + 1)));
+            if (s.src) addVid(s.src, 'video', title, w, h, s.type || '');
           });
         });
         document.querySelectorAll('audio').forEach((a, i) => {
-          if (a.currentSrc) addVid(a.currentSrc, 'audio', 'Page Audio #' + (i + 1));
-          if (a.src) addVid(a.src, 'audio', 'Page Audio #' + (i + 1));
+          const title = a.title || a.getAttribute('aria-label') || pageTitle || ('Page Audio #' + (i + 1));
+          if (a.currentSrc) addVid(a.currentSrc, 'audio', title, 0, 0, '');
+          if (a.src) addVid(a.src, 'audio', title, 0, 0, '');
           a.querySelectorAll('source').forEach((s) => {
-            if (s.src) addVid(s.src, 'audio', 'Audio Source #' + (i + 1));
+            if (s.src) addVid(s.src, 'audio', title, 0, 0, s.type || '');
           });
         });
         document.querySelectorAll('a[href]').forEach((a) => {
           const href = a.href || '';
-          if (/\\.(mp4|webm|mkv|mov|m3u8|mp3|wav|m4a)(\\?|$)/i.test(href)) {
-            addVid(href, 'video', a.textContent.trim().slice(0, 50) || 'Linked Media');
+          if (/\\.(mp4|webm|mkv|mov|m3u8|mp3|wav|m4a|aac|ogg|flac)(\\?|$)/i.test(href)) {
+            const isAud = /\\.(mp3|wav|m4a|aac|ogg|flac)(\\?|$)/i.test(href);
+            addVid(href, isAud ? 'audio' : 'video', a.textContent.trim().slice(0, 70) || pageTitle || 'Linked Media', 0, 0, '');
           }
         });
-
-        // Full-size image resolution helper (checks srcset largest candidate, data-src, parent anchor, og:image)
-        const images = [];
-        const seenI = new Set();
-        const pickBestSrcset = (srcset) => {
-          if (!srcset) return '';
-          let bestUrl = '';
-          let bestScore = -1;
-          srcset.split(',').forEach((entry) => {
-            const parts = entry.trim().split(/\\s+/);
-            if (!parts[0]) return;
-            const desc = parts[1] || '1x';
-            const num = parseFloat(desc) || 1;
-            const score = desc.endsWith('w') ? num : num * 1000;
-            if (score > bestScore) {
-              bestScore = score;
-              bestUrl = parts[0];
-            }
-          });
-          return bestUrl;
-        };
-
-        const addImg = (rawUrl, w, h, alt) => {
-          if (!rawUrl || rawUrl.startsWith('blob:')) return;
-          let abs = rawUrl;
-          try { abs = new URL(rawUrl, location.href).href; } catch {}
-          if (seenI.has(abs)) return;
-          seenI.add(abs);
-          images.push({ url: abs, width: w || 0, height: h || 0, alt: (alt || '').slice(0, 60) });
-        };
-
-        const ogImg = document.querySelector('meta[property="og:image"]');
-        if (ogImg && ogImg.content) addImg(ogImg.content, 1200, 630, 'Page Hero Image');
-
-        document.querySelectorAll('img').forEach((img) => {
-          const w = img.naturalWidth || img.width || 0;
-          const h = img.naturalHeight || img.height || 0;
-          if (w < 80 && h < 80) return;
-          const best =
-            pickBestSrcset(img.srcset) ||
-            img.getAttribute('data-full-url') ||
-            img.getAttribute('data-original') ||
-            img.getAttribute('data-src') ||
-            img.currentSrc ||
-            img.src;
-          addImg(best, w, h, img.alt || 'Web Image');
-        });
-
-        return { videos: videos.slice(0, 30), images: images.slice(0, 48) };
+        return { videos: videos.slice(0, 30) };
       })();
     `;
 
     try {
       const result = await wv.executeJavaScript(snifferScript, false);
       state.detectedMedia = {
-        videos: Array.isArray(result?.videos) ? result.videos : [],
-        images: Array.isArray(result?.images) ? result.images : []
+        videos: Array.isArray(result?.videos) ? result.videos : []
       };
       await syncInterceptedStreamsForActiveTab();
       updateMediaBadges();
@@ -533,61 +516,149 @@
     updateMediaBadges();
   }
 
+  function inferFileNameFromUrl(rawUrl, fmt) {
+    try {
+      const pathname = new URL(rawUrl).pathname;
+      const base = decodeURIComponent(pathname.split('/').pop() || '').trim();
+      if (base && base.length > 2) return base;
+    } catch {}
+    const ext = fmt === 'm3u8' ? 'mp4' : (fmt === 'audio' ? 'mp3' : (fmt || 'mp4'));
+    return `velo_stream.${ext}`;
+  }
+
   function getMergedVideoStreams() {
     const seen = new Set();
     const merged = [];
-    const activeTabTitle = getActiveTab()?.title || '';
-    // Network-intercepted M3U8/MP4 streams take priority
+    const activeTab = getActiveTab();
+    const activeTabTitle = activeTab && activeTab.title && activeTab.title !== 'New Tab' ? activeTab.title : '';
+    const activeTabUrl = activeTab && activeTab.url !== NEWTAB_URL ? activeTab.url : '';
+    const activeWcId = getActiveWebContentsId();
+
+    const buildEntry = (raw, intercepted) => {
+      const probed = probedStreamCache.get(raw.url) || null;
+      const fmt = String(probed?.format || raw.format || 'mp4').toLowerCase();
+      const isHls = fmt === 'm3u8' || fmt === 'hls' || /\.m3u8(\?|$)/i.test(raw.url);
+      const mimeType = probed?.mimeType || raw.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : (fmt === 'audio' ? 'audio/mpeg' : 'video/mp4'));
+      const isAudio = Boolean(probed?.isAudio || raw.isAudio || fmt === 'audio' || mimeType.startsWith('audio/'));
+      const contentLength = Math.max(Number(probed?.contentLength) || 0, Number(raw.contentLength) || 0);
+      const fileName = probed?.fileName || raw.fileName || inferFileNameFromUrl(raw.url, isHls ? 'm3u8' : fmt);
+      const quality = (probed?.quality && probed.quality !== 'Auto')
+        ? probed.quality
+        : ((raw.quality && raw.quality !== 'Auto') ? raw.quality : (isHls ? 'HLS Adaptive' : (isAudio ? 'Audio' : 'Auto')));
+      const title = raw.title || activeTabTitle || fileName;
+      const variants = Array.isArray(probed?.variants) ? probed.variants : [];
+      const typeLabel = isHls
+        ? 'HLS Stream (M3U8 → MP4)'
+        : `${fmt.toUpperCase()} • ${mimeType}`;
+
+      return {
+        url: raw.url,
+        format: isHls ? 'm3u8' : fmt,
+        mimeType,
+        isAudio,
+        quality,
+        contentLength,
+        fileName,
+        filename: fileName,
+        title,
+        typeLabel,
+        variants,
+        probed: Boolean(probed),
+        referer: raw.referer || activeTabUrl,
+        origin: raw.origin || '',
+        webContentsId: raw.webContentsId || activeWcId,
+        intercepted
+      };
+    };
+
+    // Network-intercepted M3U8/MP4/Audio streams take priority
     for (const s of state.interceptedStreams) {
       if (!s || !s.url || seen.has(s.url)) continue;
       seen.add(s.url);
-      const fmt = String(s.format || 'mp4').toLowerCase();
-      const isHls = fmt === 'm3u8' || fmt === 'hls' || /\.m3u8(\?|$)/i.test(s.url);
-      const tag = isHls ? 'HLS M3U8' : fmt.toUpperCase();
-      const sizeStr = s.contentLength ? ` • ${formatBytes(s.contentLength)}` : '';
-      merged.push({
+      merged.push(buildEntry({
         url: s.url,
-        format: isHls ? 'm3u8' : fmt,
-        mimeType: s.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : ''),
-        referer: s.referer || (getActiveTab()?.url || ''),
-        origin: s.origin || '',
-        filename: activeTabTitle && activeTabTitle !== 'New Tab' ? activeTabTitle : '',
-        webContentsId: s.webContentsId || getActiveWebContentsId(),
-        label: `[${tag}] ${s.label || 'Intercepted Video Stream'}${sizeStr}`,
-        intercepted: true
-      });
+        format: s.format,
+        mimeType: s.mimeType,
+        isAudio: s.isAudio,
+        quality: s.quality,
+        contentLength: s.contentLength,
+        fileName: s.fileName,
+        title: activeTabTitle || s.label || s.fileName,
+        referer: s.referer,
+        origin: s.origin,
+        webContentsId: s.webContentsId
+      }, true));
     }
+
     // Append DOM-detected video/audio tags not already intercepted
     for (const v of state.detectedMedia.videos) {
       if (!v || !v.url || seen.has(v.url)) continue;
       seen.add(v.url);
       const isHls = /\.m3u8(\?|$)/i.test(v.url);
-      merged.push({
+      merged.push(buildEntry({
         url: v.url,
         format: isHls ? 'm3u8' : (v.kind === 'audio' ? 'audio' : 'mp4'),
-        mimeType: isHls ? 'application/vnd.apple.mpegurl' : '',
-        referer: getActiveTab()?.url || '',
-        origin: '',
-        filename: activeTabTitle && activeTabTitle !== 'New Tab' ? activeTabTitle : '',
-        webContentsId: getActiveWebContentsId(),
-        label: v.label || (isHls ? '[HLS M3U8] Detected Stream' : 'Detected Page Video'),
-        intercepted: false
-      });
+        mimeType: v.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : (v.kind === 'audio' ? 'audio/mpeg' : 'video/mp4')),
+        isAudio: v.kind === 'audio',
+        quality: v.quality || '',
+        contentLength: 0,
+        title: v.label || activeTabTitle,
+        referer: activeTabUrl,
+        webContentsId: activeWcId
+      }, false));
     }
+
     return merged;
+  }
+
+  let probingInFlight = false;
+  async function probeDetectedStreams(force = false) {
+    if (probingInFlight) return;
+    const streams = getMergedVideoStreams();
+    const toProbe = streams.filter((s) => force || !probedStreamCache.has(s.url)).slice(0, 12);
+    const statusEl = $('stream-probe-status');
+    if (!toProbe.length) {
+      if (statusEl) statusEl.textContent = streams.length ? `${streams.length} stream(s) inspected` : '';
+      return;
+    }
+
+    probingInFlight = true;
+    if (statusEl) statusEl.textContent = `Inspecting ${toProbe.length} stream(s) for quality, size & type...`;
+    try {
+      await Promise.all(toProbe.map(async (s) => {
+        try {
+          const meta = await velo.probeStreamMetadata({
+            url: s.url,
+            referer: s.referer,
+            origin: s.origin,
+            webContentsId: s.webContentsId
+          });
+          if (meta) {
+            probedStreamCache.set(s.url, meta);
+          }
+        } catch {}
+      }));
+    } finally {
+      probingInFlight = false;
+      if (statusEl) statusEl.textContent = `${getMergedVideoStreams().length} stream(s) ready`;
+      updateMediaBadges();
+      if (!$('modal-media').classList.contains('hidden')) {
+        renderDetectedMediaModal();
+      }
+    }
   }
 
   async function triggerStreamDownload(streamObj) {
     const tab = getActiveTab();
     const wcId = streamObj.webContentsId || getActiveWebContentsId();
     const isHls = streamObj.format === 'm3u8' || streamObj.format === 'hls' || /\.m3u8(\?|$)/i.test(streamObj.url);
-    toast(isHls ? 'Downloading HLS M3U8 stream to Downloads\\Velo...' : 'Downloading video stream to Downloads\\Velo...');
+    toast(isHls ? 'Downloading HLS M3U8 stream to Downloads\\Velo...' : 'Downloading media stream to Downloads\\Velo...');
     const rec = await velo.downloadStream({
       url: streamObj.url,
       mimeType: streamObj.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : ''),
       referer: streamObj.referer || (tab ? tab.url : ''),
       origin: streamObj.origin || '',
-      filename: streamObj.filename || '',
+      filename: streamObj.fileName || streamObj.filename || '',
       webContentsId: wcId
     });
     toast(`Saved ${rec.filename} to Downloads\\Velo`);
@@ -596,18 +667,19 @@
 
   function updateMediaBadges() {
     const mergedVideos = getMergedVideoStreams();
-    const total = mergedVideos.length + state.detectedMedia.images.length;
+    const total = mergedVideos.length;
     $('media-count').textContent = String(total);
     const fab = $('fab-save-media');
     if (total > 0 && getActiveTab() && getActiveTab().url !== NEWTAB_URL) {
       fab.classList.remove('hidden');
-      if (mergedVideos.length === 1) {
-        const tag = mergedVideos[0].format === 'm3u8' ? 'M3U8' : String(mergedVideos[0].format || 'MP4').toUpperCase();
-        $('fab-media-label').textContent = `Download Video (${tag})`;
-      } else if (mergedVideos.length > 1) {
-        $('fab-media-label').textContent = `Download Video (${mergedVideos.length} streams)`;
+      if (total === 1) {
+        const s = mergedVideos[0];
+        const q = s.quality && s.quality !== 'Auto' ? `${s.quality} ` : '';
+        const fmt = s.format === 'm3u8' ? 'M3U8' : String(s.format || 'MP4').toUpperCase();
+        const sizeStr = s.contentLength > 0 ? ` • ${formatBytes(s.contentLength)}` : '';
+        $('fab-media-label').textContent = `Download ${q}${fmt}${sizeStr}`;
       } else {
-        $('fab-media-label').textContent = `Save Media (${total})`;
+        $('fab-media-label').textContent = `Download Video (${total} streams)`;
       }
     } else {
       fab.classList.add('hidden');
@@ -615,116 +687,115 @@
   }
 
   function renderDetectedMediaModal() {
-    const tab = getActiveTab();
-    const referer = tab ? tab.url : '';
     const vList = $('detected-videos-list');
     clearChildren(vList);
 
     const mergedVideos = getMergedVideoStreams();
-    const images = state.detectedMedia.images || [];
-    const totalDetected = mergedVideos.length + images.length;
-
     const dlAllBtn = $('btn-download-all-media');
     if (dlAllBtn) {
-      dlAllBtn.classList.toggle('hidden', totalDetected === 0);
-      dlAllBtn.textContent = `Download All (${totalDetected})`;
-    }
-    const dlAllVideosBtn = $('btn-download-all-videos');
-    if (dlAllVideosBtn) {
-      dlAllVideosBtn.classList.toggle('hidden', mergedVideos.length < 2);
-      dlAllVideosBtn.textContent = `Download All Videos (${mergedVideos.length})`;
-    }
-    const dlAllImagesBtn = $('btn-download-all-images');
-    if (dlAllImagesBtn) {
-      dlAllImagesBtn.classList.toggle('hidden', images.length < 2);
-      dlAllImagesBtn.textContent = `Download All Images (${images.length})`;
+      dlAllBtn.classList.toggle('hidden', mergedVideos.length < 2);
+      dlAllBtn.textContent = `Download All (${mergedVideos.length})`;
     }
 
     if (!mergedVideos.length) {
       vList.appendChild(el('div', {
         className: 'empty-state',
-        text: 'No M3U8/MP4 video streams detected yet. Start playing a video on the page to intercept its stream automatically, or paste a URL above.'
+        text: 'No video or audio streams detected yet. Start playing a video on the page to intercept its stream automatically, or paste a stream URL above. (Webpage images are hidden here.)'
       }));
-    } else {
-      for (const vid of mergedVideos) {
-        vList.appendChild(el('div', { className: 'list-card' }, [
+      return;
+    }
+
+    for (const vid of mergedVideos) {
+      let selectedUrl = vid.url;
+      let selectedQuality = vid.quality;
+
+      const sizeText = vid.contentLength > 0
+        ? formatBytes(vid.contentLength)
+        : (vid.format === 'm3u8' ? 'HLS Adaptive Size' : (vid.probed ? 'Size Unknown' : 'Checking size...'));
+
+      const pills = [
+        el('span', { className: 'meta-pill meta-pill-quality', text: `Quality: ${vid.quality}` }),
+        el('span', { className: 'meta-pill meta-pill-size', text: `Size: ${sizeText}` }),
+        el('span', { className: 'meta-pill meta-pill-type', text: `Type: ${vid.typeLabel}` }),
+        el('span', { className: 'meta-pill', text: vid.isAudio ? 'Audio Track' : (vid.intercepted ? 'Intercepted Stream' : 'Page Video') })
+      ];
+
+      const extraNodes = [];
+      if (vid.variants && vid.variants.length > 1) {
+        const variantSelect = el('select', { className: 'select-input', title: 'Select HLS Stream Quality' });
+        vid.variants.forEach((v) => {
+          variantSelect.appendChild(el('option', { value: v.url, text: v.label }));
+        });
+        variantSelect.addEventListener('change', (e) => {
+          selectedUrl = e.target.value;
+          const matched = vid.variants.find((x) => x.url === selectedUrl);
+          if (matched) selectedQuality = matched.label;
+        });
+        extraNodes.push(el('div', { className: 'inline-row', style: 'margin-top:6px;' }, [
+          el('span', { className: 'field-label', text: 'HLS Quality:' }),
+          variantSelect
+        ]));
+      }
+
+      vList.appendChild(el('div', { className: 'stream-card' }, [
+        el('div', { className: 'stream-card-top' }, [
           el('div', { className: 'list-card-info' }, [
-            el('div', { className: 'list-card-title', text: vid.label || 'Detected Stream' }),
-            el('div', { className: 'list-card-sub', text: vid.url })
+            el('div', { className: 'list-card-title', text: vid.title }),
+            el('div', { className: 'stream-filename', text: `File: ${vid.fileName}` })
           ]),
           el('div', { className: 'list-card-actions' }, [
             el('button', {
+              className: 'small-btn',
+              text: 'Play',
+              onClick: () => {
+                closeModal('modal-media');
+                openMediaPlayer({
+                  title: vid.title,
+                  url: selectedUrl,
+                  mimeType: vid.mimeType,
+                  mediaType: vid.isAudio ? 'audio' : 'video'
+                });
+              }
+            }),
+            el('button', {
               className: 'primary-btn',
-              text: vid.format === 'm3u8' ? 'Download Stream' : 'Download Video',
+              text: vid.isAudio ? 'Download Audio' : 'Download Video',
               onClick: async () => {
                 try {
-                  await triggerStreamDownload(vid);
+                  await triggerStreamDownload({
+                    ...vid,
+                    url: selectedUrl,
+                    quality: selectedQuality
+                  });
                 } catch (err) {
                   toast(`Stream download failed: ${err.message}`);
                 }
               }
             })
           ])
-        ]));
-      }
-    }
-
-    const iGrid = $('detected-images-grid');
-    clearChildren(iGrid);
-    if (!images.length) {
-      iGrid.appendChild(el('div', { className: 'empty-state', text: 'No full-size images detected on this page.' }));
-    } else {
-      for (const img of images) {
-        const preview = el('img', { src: img.url, alt: img.alt || 'Image' });
-        iGrid.appendChild(el('div', { className: 'media-img-card' }, [
-          preview,
-          el('div', { className: 'media-img-meta' }, [
-            el('span', {
-              className: 'media-img-dim',
-              text: img.width && img.height ? `${img.width} × ${img.height}px` : 'Full Resolution'
-            }),
-            el('button', {
-              className: 'primary-btn',
-              text: 'Save Full Size',
-              onClick: async () => {
-                const format = $('image-format-select').value;
-                try {
-                  toast(`Saving image as ${format.toUpperCase()}...`);
-                  const rec = await velo.downloadImageFormat({
-                    url: img.url,
-                    referer,
-                    format,
-                    suggestedName: img.alt || `velo_image_${Date.now()}`
-                  });
-                  toast(`Saved ${rec.filename}`);
-                } catch (err) {
-                  toast(`Image save failed: ${err.message}`);
-                }
-              }
-            })
-          ])
-        ]));
-      }
+        ]),
+        el('div', { className: 'stream-meta-pills' }, pills),
+        ...extraNodes,
+        el('div', { className: 'list-card-sub', text: vid.url })
+      ]));
     }
   }
 
-  async function triggerBatchDownload(videos, images) {
-    const total = (videos?.length || 0) + (images?.length || 0);
-    if (!total) {
-      toast('No detected media files to download.');
+  async function triggerBatchDownload(videos) {
+    const list = Array.isArray(videos) ? videos : [];
+    if (!list.length) {
+      toast('No detected video or audio streams to download.');
       return;
     }
     const tab = getActiveTab();
-    const imageFormat = $('image-format-select') ? $('image-format-select').value : 'original';
     closeModal('modal-media');
     await refreshDownloads();
     openModal('modal-downloads');
-    toast(`Queued ${total} file(s) simultaneously to Downloads\\Velo...`);
+    toast(`Queued ${list.length} stream(s) simultaneously to Downloads\\Velo...`);
     try {
       const res = await velo.downloadAllMedia({
-        videos: videos || [],
-        images: images || [],
-        imageFormat,
+        videos: list,
+        images: [],
         referer: tab ? tab.url : '',
         webContentsId: getActiveWebContentsId()
       });
@@ -1007,29 +1078,184 @@
     }
   }
 
-  function openMediaPlayer(fileInfo) {
-    const videoEl = $('velo-video-el');
-    const audioEl = $('velo-audio-el');
-    videoEl.pause();
-    audioEl.pause();
+  function openMediaPlayer(fileOrList, startIndex = 0, startTimeSec = 0) {
+    if (!proPlayer) return;
+    closeInAppPip();
+    const items = Array.isArray(fileOrList) ? fileOrList : (fileOrList ? [fileOrList] : []);
+    proPlayer.openItems(items, startIndex, startTimeSec);
+  }
 
-    $('player-title').textContent = fileInfo.filename || fileInfo.displayName || 'Velo Media Player';
-    $('player-subtitle').textContent = fileInfo.mimeType || 'Local Media';
+  // --- Floating In-Browser Mini-Player Dock & Auto-PiP Capture ---
+  async function capturePlayingVideoFromWebview(tab, pauseAfterCapture = true) {
+    if (!tab || tab.url === NEWTAB_URL) return null;
+    const wv = tabWebviews.get(tab.id);
+    if (!wv) return null;
 
-    if (fileInfo.mediaType === 'audio') {
-      videoEl.classList.add('hidden');
-      audioEl.classList.remove('hidden');
-      audioEl.src = fileInfo.fileUrl;
-      audioEl.playbackRate = Number($('player-speed-select').value) || 1;
-      audioEl.play().catch(() => {});
-    } else {
-      audioEl.classList.add('hidden');
-      videoEl.classList.remove('hidden');
-      videoEl.src = fileInfo.fileUrl;
-      videoEl.playbackRate = Number($('player-speed-select').value) || 1;
-      videoEl.play().catch(() => {});
+    const script = `
+      (() => {
+        const vids = Array.from(document.querySelectorAll('video'));
+        const playing = vids.find((v) => !v.paused && !v.ended && v.readyState >= 2);
+        if (!playing) return null;
+        const src = playing.currentSrc || playing.src || '';
+        const curTime = Number(playing.currentTime) || 0;
+        const rate = Number(playing.playbackRate) || 1;
+        const vol = Number(playing.volume);
+        const title = playing.title || document.title || 'Web Video';
+        if (${pauseAfterCapture ? 'true' : 'false'}) {
+          try { playing.pause(); } catch {}
+        }
+        return {
+          url: /^https?:\\/\\//i.test(src) ? src : '',
+          isBlob: src.startsWith('blob:'),
+          currentTime: curTime,
+          playbackRate: rate,
+          volume: Number.isFinite(vol) ? vol : 1,
+          title
+        };
+      })();
+    `;
+
+    try {
+      const info = await wv.executeJavaScript(script, false);
+      if (!info) return null;
+      let playableUrl = info.url;
+      if (!playableUrl) {
+        // Fallback to best intercepted MP4/WebM stream on this tab
+        let wcId = null;
+        try { wcId = wv.getWebContentsId(); } catch {}
+        if (wcId) {
+          const streams = await velo.listInterceptedStreams(wcId);
+          const direct = (streams || []).find((s) => s && !s.isAudio && s.format !== 'm3u8' && /^https?:\/\//i.test(s.url));
+          if (direct) playableUrl = direct.url;
+        }
+      }
+      if (!playableUrl) return null;
+      return {
+        url: playableUrl,
+        title: info.title || tab.title || 'Floating Video',
+        mimeType: 'video/mp4',
+        mediaType: 'video',
+        currentTime: info.currentTime || 0,
+        playbackRate: info.playbackRate || 1,
+        volume: info.volume ?? 1
+      };
+    } catch {
+      return null;
     }
-    openModal('modal-player');
+  }
+
+  function openInAppPip(payload) {
+    if (!payload || !payload.url) return;
+    const dock = $('in-app-pip-dock');
+    const vid = $('in-app-pip-video');
+    inAppPipState.active = true;
+    inAppPipState.payload = { ...payload };
+    $('in-app-pip-title').textContent = payload.title || 'Floating Video';
+    dock.classList.remove('hidden');
+
+    vid.src = payload.url;
+    vid.playbackRate = Number(payload.playbackRate) || 1;
+    vid.volume = Math.max(0, Math.min(1, Number(payload.volume ?? 1)));
+    if (payload.currentTime > 0) {
+      vid.addEventListener('loadedmetadata', () => {
+        try { vid.currentTime = payload.currentTime; } catch {}
+      }, { once: true });
+    }
+    vid.play().catch(() => {});
+  }
+
+  function closeInAppPip() {
+    const dock = $('in-app-pip-dock');
+    const vid = $('in-app-pip-video');
+    inAppPipState.active = false;
+    inAppPipState.payload = null;
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+    dock.classList.add('hidden');
+  }
+
+  function wireInAppPipControls() {
+    const dock = $('in-app-pip-dock');
+    const handle = $('in-app-pip-drag-handle');
+    const vid = $('in-app-pip-video');
+
+    const fmt = (sec) => {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    vid.addEventListener('timeupdate', () => {
+      $('in-app-pip-time').textContent = fmt(vid.currentTime);
+    });
+    vid.addEventListener('play', () => { $('btn-inapp-pip-play').textContent = 'Pause'; });
+    vid.addEventListener('pause', () => { $('btn-inapp-pip-play').textContent = 'Play'; });
+
+    $('btn-inapp-pip-play').addEventListener('click', () => {
+      if (vid.paused) vid.play().catch(() => {});
+      else vid.pause();
+    });
+    $('btn-inapp-pip-rew').addEventListener('click', () => {
+      vid.currentTime = Math.max(0, (vid.currentTime || 0) - 10);
+    });
+    $('btn-inapp-pip-fwd').addEventListener('click', () => {
+      vid.currentTime = (vid.currentTime || 0) + 10;
+    });
+    $('btn-inapp-pip-close').addEventListener('click', closeInAppPip);
+
+    $('btn-inapp-pip-expand').addEventListener('click', () => {
+      const cur = inAppPipState.payload;
+      if (!cur) return;
+      const resumeAt = vid.currentTime || 0;
+      closeInAppPip();
+      openMediaPlayer(cur, 0, resumeAt);
+    });
+
+    $('btn-inapp-pip-popout').addEventListener('click', async () => {
+      const cur = inAppPipState.payload;
+      if (!cur) return;
+      const payload = {
+        ...cur,
+        currentTime: vid.currentTime || 0,
+        playbackRate: vid.playbackRate || 1,
+        volume: vid.volume
+      };
+      closeInAppPip();
+      await velo.openFloatingPip(payload);
+    });
+
+    // Pointer dragging for In-Browser Mini-Player Dock
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+    handle.addEventListener('mousedown', (e) => {
+      if (e.target.tagName === 'BUTTON') return;
+      dragging = true;
+      const rect = dock.getBoundingClientRect();
+      const parentRect = dock.parentElement.getBoundingClientRect();
+      origLeft = rect.left - parentRect.left;
+      origTop = rect.top - parentRect.top;
+      startX = e.clientX;
+      startY = e.clientY;
+      dock.style.right = 'auto';
+      dock.style.bottom = 'auto';
+      dock.style.left = `${origLeft}px`;
+      dock.style.top = `${origTop}px`;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const parentRect = dock.parentElement.getBoundingClientRect();
+      const maxX = Math.max(0, parentRect.width - dock.offsetWidth - 8);
+      const maxY = Math.max(0, parentRect.height - dock.offsetHeight - 8);
+      const nextX = Math.max(8, Math.min(maxX, origLeft + (e.clientX - startX)));
+      const nextY = Math.max(8, Math.min(maxY, origTop + (e.clientY - startY)));
+      dock.style.left = `${nextX}px`;
+      dock.style.top = `${nextY}px`;
+    });
+    window.addEventListener('mouseup', () => { dragging = false; });
   }
 
   function applyImageTransform() {
@@ -1359,9 +1585,16 @@
       });
     });
 
+    $('btn-open-pro-player').addEventListener('click', () => {
+      openMediaPlayer([]);
+    });
     $('btn-open-local-video').addEventListener('click', async () => {
-      const files = await velo.pickLocalFiles({ kind: 'video', multiple: false });
-      if (files[0]) openMediaPlayer(files[0]);
+      const files = await velo.pickLocalFiles({ kind: 'video', multiple: true });
+      if (files && files.length) openMediaPlayer(files, 0);
+    });
+    $('btn-open-local-audio').addEventListener('click', async () => {
+      const files = await velo.pickLocalFiles({ kind: 'audio', multiple: true });
+      if (files && files.length) openMediaPlayer(files, 0);
     });
     $('btn-open-local-image').addEventListener('click', async () => {
       const files = await velo.pickLocalFiles({ kind: 'image', multiple: false });
@@ -1383,50 +1616,33 @@
       });
     });
 
-    // Media Grabber Modal & Direct Stream Download FAB
+    // Video & Audio Stream Downloader Modal (Always displays Name, Quality, Size & Type)
     const openMediaModal = async () => {
       await scanActiveWebviewMedia();
       renderDetectedMediaModal();
       openModal('modal-media');
+      probeDetectedStreams(false).catch(() => {});
     };
     $('btn-media-grabber').addEventListener('click', openMediaModal);
-    $('fab-save-media').addEventListener('click', async () => {
-      const mergedVideos = getMergedVideoStreams();
-      // If exactly one video stream is detected on the current page, save it directly in one click
-      if (mergedVideos.length === 1) {
-        try {
-          await triggerStreamDownload(mergedVideos[0]);
-        } catch (err) {
-          toast(`Download failed: ${err.message}`);
-          await openMediaModal();
-        }
-      } else {
-        await openMediaModal();
-      }
-    });
+    $('fab-save-media').addEventListener('click', openMediaModal);
     $('btn-rescan-media').addEventListener('click', async () => {
       await scanActiveWebviewMedia();
       renderDetectedMediaModal();
-      toast('Page rescanned for video streams & full-size images');
+      probeDetectedStreams(true).catch(() => {});
+      toast('Page rescanned for video & audio streams');
     });
     $('btn-download-all-media').addEventListener('click', () => {
-      triggerBatchDownload(getMergedVideoStreams(), state.detectedMedia.images || []);
-    });
-    $('btn-download-all-videos').addEventListener('click', () => {
-      triggerBatchDownload(getMergedVideoStreams(), []);
-    });
-    $('btn-download-all-images').addEventListener('click', () => {
-      triggerBatchDownload([], state.detectedMedia.images || []);
+      triggerBatchDownload(getMergedVideoStreams());
     });
     $('btn-download-manual').addEventListener('click', async () => {
       const url = $('manual-media-url').value.trim();
       if (!url) return;
       try {
-        const isStream = /\.(m3u8|mp4|webm|mkv|mov)(\?|$)/i.test(url);
+        const isStream = /\.(m3u8|mp4|webm|mkv|mov|mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url);
         if (isStream) {
           await triggerStreamDownload({
             url,
-            format: /\.m3u8(\?|$)/i.test(url) ? 'm3u8' : 'mp4',
+            format: /\.m3u8(\?|$)/i.test(url) ? 'm3u8' : (/\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url) ? 'audio' : 'mp4'),
             referer: getActiveTab()?.url || ''
           });
         } else {
@@ -1457,30 +1673,14 @@
       renderDownloads();
     });
 
-    // Player Controls
+    // Pro Player File Picker (Multi-select video/audio queue)
     $('btn-player-pick').addEventListener('click', async () => {
-      const files = await velo.pickLocalFiles({ kind: 'media', multiple: false });
-      if (files[0]) openFileInVelo(files[0]);
+      const files = await velo.pickLocalFiles({ kind: 'media', multiple: true });
+      if (files && files.length) openMediaPlayer(files, 0);
     });
-    $('player-speed-select').addEventListener('change', (e) => {
-      const rate = Number(e.target.value) || 1;
-      $('velo-video-el').playbackRate = rate;
-      $('velo-audio-el').playbackRate = rate;
-    });
-    $('btn-player-loop').addEventListener('click', () => {
-      const next = !$('velo-video-el').loop;
-      $('velo-video-el').loop = next;
-      $('velo-audio-el').loop = next;
-      $('btn-player-loop').textContent = `Loop: ${next ? 'On' : 'Off'}`;
-    });
-    $('btn-player-pip').addEventListener('click', async () => {
-      try {
-        if (document.pictureInPictureElement) await document.exitPictureInPicture();
-        else await $('velo-video-el').requestPictureInPicture();
-      } catch (err) {
-        toast(`PiP unavailable: ${err.message}`);
-      }
-    });
+
+    // Floating In-Browser Mini-Player Dock Controls
+    wireInAppPipControls();
 
     // Image Viewer Controls
     $('btn-img-zoom-in').addEventListener('click', () => {
@@ -1786,6 +1986,7 @@
       updateMediaBadges();
       if (!$('modal-media').classList.contains('hidden')) {
         renderDetectedMediaModal();
+        probeDetectedStreams(false).catch(() => {});
       }
     });
 
@@ -1814,6 +2015,37 @@
       closeModal('modal-passwords');
       closeModal('modal-secret-vault');
     });
+
+    // Auto-PiP when the main Velo Browser window is minimized while a video is playing
+    velo.onWindowMinimized(async () => {
+      if (proPlayer && proPlayer.isActivelyPlayingVideo()) {
+        await proPlayer.popOutToFloatingPip().catch(() => {});
+        return;
+      }
+      const miniVid = $('in-app-pip-video');
+      if (inAppPipState.active && inAppPipState.payload && !miniVid.paused) {
+        const payload = {
+          ...inAppPipState.payload,
+          currentTime: miniVid.currentTime || 0,
+          playbackRate: miniVid.playbackRate || 1,
+          volume: miniVid.volume
+        };
+        closeInAppPip();
+        await velo.openFloatingPip(payload).catch(() => {});
+        return;
+      }
+      const captured = await capturePlayingVideoFromWebview(getActiveTab(), true);
+      if (captured && captured.url) {
+        await velo.openFloatingPip(captured).catch(() => {});
+      }
+    });
+
+    // Resume playback inside Pro Player when user clicks "Back to Velo" in Floating PiP window
+    velo.onPipReturned((payload) => {
+      if (payload && payload.url) {
+        openMediaPlayer(payload, 0, payload.currentTime || 0);
+      }
+    });
   }
 
   // --- Bootstrap ---
@@ -1827,6 +2059,17 @@
     state.totalBlockedCount = saved.totalBlockedCount || 0;
     state.bookmarks = Array.isArray(saved.bookmarks) ? saved.bookmarks : [];
     state.history = Array.isArray(saved.history) ? saved.history : [];
+
+    proPlayer = window.createVeloProPlayer({
+      velo,
+      $,
+      el,
+      clearChildren,
+      toast,
+      openModal,
+      closeModal,
+      getDownloads: () => state.downloads
+    });
 
     applyTheme();
     renderBookmarks();

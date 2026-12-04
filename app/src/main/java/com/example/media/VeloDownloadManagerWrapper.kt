@@ -143,8 +143,19 @@ class VeloDownloadManagerWrapper(private val context: Context) {
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         @Suppress("DEPRECATION")
                         allowScanningByMediaScanner()
+                        try {
+                            @Suppress("DEPRECATION")
+                            val pubDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                            File(pubDir, "Velo").mkdirs()
+                            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Velo/$safeFileName")
+                        } catch (_: Exception) {
+                            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeFileName)
+                        }
+                    } else {
+                        // On Android 10+, public DIRECTORY_DOWNLOADS root is always writable by DownloadManager
+                        // without risking ERROR_FILE_ERROR on non-existent nested subdirectories.
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeFileName)
                     }
-                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Velo/$safeFileName")
                 } else {
                     setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, safeFileName)
                 }

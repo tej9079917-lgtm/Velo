@@ -132,12 +132,25 @@ data class FindInPageState(
 
 // --- NEW MEDIA, PDF, SPEED TEST & SECRET MEDIA VAULT MODELS ---
 
+data class StreamQualityVariant(
+    val qualityLabel: String,
+    val resolution: String = "",
+    val bandwidthBps: Long = 0L,
+    val url: String
+)
+
 data class DetectedVideoMedia(
     val url: String,
     val title: String,
     val formatLabel: String,
     val qualityLabel: String,
+    val fileName: String = "",
+    val mimeType: String = "",
+    val byteSize: Long = -1L,
+    val isAudio: Boolean = false,
     val isPlaying: Boolean = false,
+    val hlsVariants: List<StreamQualityVariant> = emptyList(),
+    val metadataProbed: Boolean = false,
     val detectedAtMillis: Long = System.currentTimeMillis()
 )
 
@@ -227,13 +240,28 @@ data class ActiveDownloadProgress(
         get() = if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else null
 }
 
+data class MediaQueueItem(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val source: String,
+    val isLocalFile: Boolean,
+    val isAudioOnly: Boolean = false,
+    val mimeType: String = "",
+    val qualityVariants: List<Pair<String, String>> = emptyList(),
+    val deleteTempFileOnClose: Boolean = false
+)
+
 data class VideoPlayerRequest(
     val title: String,
     val primarySource: String,
     val isLocalFile: Boolean,
     val isAudioOnly: Boolean = false,
     val qualityVariants: List<Pair<String, String>> = emptyList(),
-    val deleteTempFileOnClose: Boolean = false
+    val deleteTempFileOnClose: Boolean = false,
+    val queue: List<MediaQueueItem> = emptyList(),
+    val initialQueueIndex: Int = 0,
+    val initialPositionMs: Int = 0,
+    val startAsFloatingMini: Boolean = false
 )
 
 data class PdfDocumentItem(

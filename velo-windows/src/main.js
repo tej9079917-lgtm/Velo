@@ -10,7 +10,8 @@ const {
   session,
   nativeImage,
   webContents,
-  Notification
+  Notification,
+  screen
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -61,6 +62,8 @@ const SUPPORTED_MEDIA_EXTS = new Set([
 const DEFAULT_VAULT_TRIGGER = '#0000';
 
 let mainWindow = null;
+let pipWindow = null;
+let pendingPipPayload = null;
 let pendingLaunchTargets = [];
 let adBlockEnabled = true;
 let notificationsEnabled = true;
@@ -411,14 +414,75 @@ function createMainWindow() {
     }
   });
 
-  // Auto-lock sensitive vaults when window is minimized
+  // Auto-lock sensitive vaults & trigger auto-PiP when main window is minimized
   mainWindow.on('minimize', () => {
     lockAllSensitiveVaults();
+    sendToRenderer('velo:window-minimized', {});
   });
 
   mainWindow.on('closed', () => {
     lockAllSensitiveVaults();
+    if (pipWindow && !pipWindow.isDestroyed()) {
+      try { pipWindow.close(); } catch {}
+    }
+    pipWindow = null;
     mainWindow = null;
+  });
+}
+
+// --- Dedicated Floating Always-On-Top Picture-in-Picture Window ---
+function openFloatingPipWindow(payload) {
+  pendingPipPayload = payload || null;
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.show();
+    pipWindow.setAlwaysOnTop(true, 'floating');
+    pipWindow.webContents.send('velo-pip:load', payload);
+    return;
+  }
+
+  const display = screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const width = 440;
+  const height = 272;
+  const x = Math.max(area.x + 16, area.x + area.width - width - 22);
+  const y = Math.max(area.y + 16, area.y + area.height - height - 22);
+
+  pipWindow = new BrowserWindow({
+    width,
+    height,
+    minWidth: 300,
+    minHeight: 190,
+    x,
+    y,
+    frame: false,
+    resizable: true,
+    minimizable: false,
+    maximizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#000000',
+    title: 'Velo Floating Player',
+    webPreferences: {
+      preload: path.join(__dirname, 'pip-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+
+  pipWindow.setAlwaysOnTop(true, 'floating');
+  pipWindow.loadFile(path.join(__dirname, 'renderer', 'pip.html'));
+
+  pipWindow.webContents.once('did-finish-load', () => {
+    if (pipWindow && !pipWindow.isDestroyed() && pendingPipPayload) {
+      pipWindow.webContents.send('velo-pip:load', pendingPipPayload);
+    }
+  });
+
+  pipWindow.on('closed', () => {
+    pipWindow = null;
+    pendingPipPayload = null;
+    sendToRenderer('velo:pip-closed', {});
   });
 }
 
@@ -639,6 +703,97 @@ ipcMain.handle('streams:list', (_event, webContentsId) => {
 ipcMain.handle('streams:clear', (_event, webContentsId) => {
   mediaInterceptor.clearStreams(webContentsId);
   return { ok: true };
+});
+
+ipcMain.handle('streams:probe', async (_event, { url, referer = '', origin = '', webContentsId = null } = {}) => {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return null;
+  }
+  const targetWc = webContentsId ? webContents.fromId(Number(webContentsId)) : null;
+  const ses = (targetWc && !targetWc.isDestroyed() && targetWc.session)
+    ? targetWc.session
+    : session.fromPartition('persist:velo-main');
+  return mediaInterceptorLib.probeStreamMetadata({ ses, url, referer, origin });
+});
+
+// --- Floating Always-on-Top PiP & Pro Media Player Helpers ---
+ipcMain.handle('pip:open', (_event, payload) => {
+  if (!payload || !payload.url) return { ok: false };
+  openFloatingPipWindow(payload);
+  return { ok: true };
+});
+
+ipcMain.handle('pip:close', () => {
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.close();
+  }
+  pipWindow = null;
+  return { ok: true };
+});
+
+ipcMain.handle('pip:return-to-main', (_event, statePayload) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  sendToRenderer('velo:pip-returned', statePayload || {});
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.close();
+  }
+  pipWindow = null;
+  return { ok: true };
+});
+
+ipcMain.handle('media:save-snapshot', (_event, { dataUrl, title } = {}) => {
+  const match = String(dataUrl || '').match(/^data:image\/png;base64,(.+)$/);
+  if (!match) throw new Error('Invalid PNG snapshot data.');
+  const buf = Buffer.from(match[1], 'base64');
+  const base = sanitizeFilename(title || 'velo_frame').replace(/\.[^.]+$/, '');
+  const savePath = uniqueDestPath(getDownloadsDir(), `${base}_snapshot_${Date.now()}.png`);
+  fs.writeFileSync(savePath, buf);
+  const rec = upsertDownloadRecord({
+    id: crypto.randomUUID(),
+    filename: path.basename(savePath),
+    filePath: savePath,
+    fileUrl: pathToFileURL(savePath).href,
+    url: 'velo://snapshot',
+    mimeType: 'image/png',
+    mediaType: 'image',
+    receivedBytes: buf.length,
+    totalBytes: buf.length,
+    state: 'completed',
+    createdAt: Date.now()
+  });
+  showDownloadCompleteNotification(rec);
+  return rec;
+});
+
+ipcMain.handle('media:pick-subtitle', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Select Subtitle File (.SRT or .VTT)',
+    properties: ['openFile'],
+    filters: [{ name: 'Subtitles (SRT, VTT)', extensions: ['srt', 'vtt'] }]
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  const fp = res.filePaths[0];
+  return {
+    filename: path.basename(fp),
+    filePath: fp,
+    text: fs.readFileSync(fp, 'utf8')
+  };
+});
+
+ipcMain.handle('media:read-text-file', (_event, filePath) => {
+  if (!filePath || !fs.existsSync(filePath)) throw new Error('Subtitle file not found.');
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext !== '.srt' && ext !== '.vtt') {
+    throw new Error('Only .srt and .vtt subtitle files are supported.');
+  }
+  return {
+    filename: path.basename(filePath),
+    text: fs.readFileSync(filePath, 'utf8')
+  };
 });
 
 async function executeStreamOrFileDownload({ url, filename, referer, origin, mimeType, webContentsId, silentNotification = false }) {

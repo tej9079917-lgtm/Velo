@@ -849,3 +849,326 @@ html, body {
   100% { transform: translateX(300%); }
 }
 
+
+/* Stream Metadata Cards (Name, Quality, File Size, File Type) */
+.accent-chip {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--accent);
+  font-weight: 700;
+}
+.stream-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.stream-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.stream-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.meta-pill {
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.meta-pill-quality {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent);
+}
+.meta-pill-size {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--emerald);
+}
+.meta-pill-type {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.4);
+  color: #c084fc;
+}
+
+/* In-Browser Floating Mini-Player Dock (Tab-Switch Auto-PiP) */
+.in-app-pip {
+  position: absolute;
+  right: 22px;
+  bottom: 74px;
+  width: 340px;
+  z-index: 45;
+  background: #0b1120;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.in-app-pip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: rgba(15, 23, 42, 0.95);
+  cursor: move;
+  user-select: none;
+}
+.in-app-pip-title {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.in-app-pip-btns {
+  display: flex;
+  gap: 4px;
+}
+.in-app-pip-video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  object-fit: contain;
+}
+.in-app-pip-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  background: #0f172a;
+}
+.pip-mini-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pip-mini-btn:hover { border-color: var(--accent); background: var(--accent-strong); color: #fff; }
+.pip-mini-btn.danger:hover { background: var(--danger); border-color: var(--danger); }
+.pip-time-text {
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Persistent Background Music Now Playing Bar */
+.mini-music-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  background: var(--surface-alt);
+  border-top: 1px solid var(--accent);
+}
+.mini-music-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.mini-music-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-music-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* MX Player / VLC Pro Media Player Modal */
+.pro-player-modal {
+  max-width: 1080px;
+  max-height: 92vh;
+}
+.pro-stage {
+  position: relative;
+  width: 100%;
+  min-height: 360px;
+  max-height: 58vh;
+  background: #000;
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+}
+.pro-stage.drag-over {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.pro-video-el {
+  width: 100%;
+  height: 100%;
+  max-height: 58vh;
+  object-fit: contain;
+  background: #000;
+  transition: transform 0.15s ease;
+}
+.music-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  background: radial-gradient(circle at center, rgba(56, 189, 248, 0.18), #050811 72%);
+}
+.music-stage-title {
+  font-size: 18px;
+  font-weight: 700;
+  text-align: center;
+  max-width: 85%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.music-stage-meta {
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 12px;
+  color: var(--emerald);
+}
+.subtitle-overlay {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 86%;
+  padding: 5px 14px;
+  border-radius: 8px;
+  text-align: center;
+  white-space: pre-line;
+  pointer-events: none;
+  z-index: 6;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.player-hud {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: rgba(2, 6, 23, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+  padding: 9px 18px;
+  border-radius: 12px;
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 14px;
+  font-weight: 700;
+  pointer-events: none;
+  z-index: 10;
+}
+.player-unlock-btn {
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 12;
+  border: 1px solid var(--accent);
+  background: rgba(2, 6, 23, 0.88);
+  color: #fff;
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.player-ab-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-size: 12px;
+  color: var(--emerald);
+}
+.player-controls-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.player-seek-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.player-seek-slider {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.player-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.player-vol-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.player-vol-slider {
+  width: 88px;
+  accent-color: var(--emerald);
+  cursor: pointer;
+}
+.pro-drawer {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.eq-bands-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 10px;
+  margin-top: 10px;
+}
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.eq-band input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.eq-band small {
+  font-family: "Cascadia Code", "Consolas", monospace;
+  color: var(--accent);
+}

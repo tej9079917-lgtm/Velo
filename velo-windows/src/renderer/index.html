@@ -50,8 +50,8 @@
           <span>Shield</span>
           <span id="shield-count" class="badge">0</span>
         </button>
-        <button id="btn-media-grabber" class="pill-btn accent-btn" title="Download Videos & Full-Size Images from Page">
-          <span>Media</span>
+        <button id="btn-media-grabber" class="pill-btn accent-btn" title="Download Detected Video &amp; Audio Streams">
+          <span>Video DL</span>
           <span id="media-count" class="badge">0</span>
         </button>
         <button id="btn-downloads" class="pill-btn" title="Downloads (Ctrl+J)">
@@ -74,9 +74,11 @@
       <button class="app-chip" data-app-url="https://www.netflix.com/" data-app-title="Netflix">Netflix</button>
       <button class="app-chip" data-app-url="https://www.primevideo.com/" data-app-title="Prime Video">Prime Video</button>
       <div class="apps-spacer"></div>
-      <button id="btn-open-local-video" class="app-chip subtle-chip">Play Local Video/Audio</button>
-      <button id="btn-open-local-image" class="app-chip subtle-chip">View Local Image</button>
-      <button id="btn-open-local-pdf" class="app-chip subtle-chip">Open Local PDF</button>
+      <button id="btn-open-pro-player" class="app-chip accent-chip">Pro Media Player</button>
+      <button id="btn-open-local-video" class="app-chip subtle-chip">Local Videos</button>
+      <button id="btn-open-local-audio" class="app-chip subtle-chip">Local Music</button>
+      <button id="btn-open-local-image" class="app-chip subtle-chip">View Image</button>
+      <button id="btn-open-local-pdf" class="app-chip subtle-chip">Open PDF</button>
     </div>
 
     <!-- Main Browser Workspace -->
@@ -121,10 +123,29 @@
           </div>
         </div>
 
-        <!-- Floating Save Media FAB -->
-        <button id="fab-save-media" class="fab hidden" title="Save detected videos or full-size images">
-          <span id="fab-media-label">Save Media</span>
+        <!-- Floating Video/Audio Download FAB (Video & Audio Streams Only) -->
+        <button id="fab-save-media" class="fab hidden" title="Download detected video or audio streams">
+          <span id="fab-media-label">Download Video</span>
         </button>
+
+        <!-- In-Browser Floating Mini-Player Dock (Auto-opens on tab switch while watching video) -->
+        <div id="in-app-pip-dock" class="in-app-pip hidden">
+          <div class="in-app-pip-header" id="in-app-pip-drag-handle">
+            <span id="in-app-pip-title" class="in-app-pip-title">Floating Video</span>
+            <div class="in-app-pip-btns">
+              <button id="btn-inapp-pip-popout" class="pip-mini-btn" title="Pop out Always-on-Top PiP Window">Pop Out</button>
+              <button id="btn-inapp-pip-expand" class="pip-mini-btn" title="Expand to Pro Player">Expand</button>
+              <button id="btn-inapp-pip-close" class="pip-mini-btn danger" title="Close">&times;</button>
+            </div>
+          </div>
+          <video id="in-app-pip-video" class="in-app-pip-video" playsinline></video>
+          <div class="in-app-pip-controls">
+            <button id="btn-inapp-pip-rew" class="pip-mini-btn">-10s</button>
+            <button id="btn-inapp-pip-play" class="pip-mini-btn">Pause</button>
+            <button id="btn-inapp-pip-fwd" class="pip-mini-btn">+10s</button>
+            <span id="in-app-pip-time" class="pip-time-text">00:00</span>
+          </div>
+        </div>
       </section>
 
       <!-- Secondary Split-Screen Pane -->
@@ -138,48 +159,51 @@
       </section>
     </main>
 
+    <!-- Persistent Background Music Now Playing Bar -->
+    <div id="mini-music-bar" class="mini-music-bar hidden">
+      <div class="mini-music-info">
+        <span class="status-pill status-running">NOW PLAYING</span>
+        <strong id="mini-music-title" class="mini-music-title">Track Title</strong>
+        <span id="mini-music-time" class="pip-time-text">00:00 / 00:00</span>
+      </div>
+      <div class="mini-music-controls">
+        <button id="btn-mini-prev" class="small-btn">Prev</button>
+        <button id="btn-mini-play" class="primary-btn">Pause</button>
+        <button id="btn-mini-next" class="small-btn">Next</button>
+        <button id="btn-mini-expand" class="small-btn">Open Player</button>
+        <button id="btn-mini-close" class="small-btn danger-btn">&times;</button>
+      </div>
+    </div>
+
     <!-- Toast Container -->
     <div id="toast-host" aria-live="polite"></div>
 
     <!-- ================= MODALS ================= -->
 
-    <!-- 1. Page Media & Full-Size Image Downloader Modal -->
+    <!-- 1. Video & Audio Stream Downloader Modal (No Webpage Images) -->
     <div id="modal-media" class="modal-backdrop hidden">
       <div class="modal-window wide-modal">
         <div class="modal-header">
           <div>
-            <h2>Universal Video &amp; Full-Size Image Downloader</h2>
-            <p class="modal-sub">Automatically detected videos, audio streams, and full-resolution images on this page</p>
+            <h2>Video &amp; Audio Stream Downloader</h2>
+            <p class="modal-sub">View video name, quality, file size, and file type before downloading to Downloads\Velo (webpage images excluded)</p>
           </div>
           <div class="header-actions">
-            <button id="btn-download-all-media" class="primary-btn hidden" title="Queue all detected videos and full-size images simultaneously">Download All (0)</button>
+            <button id="btn-download-all-media" class="primary-btn hidden" title="Queue all detected video and audio streams simultaneously">Download All (0)</button>
             <button id="btn-rescan-media" class="small-btn">Rescan Page</button>
             <button class="icon-btn modal-close" data-close="modal-media">&times;</button>
           </div>
         </div>
         <div class="modal-body">
           <div class="inline-row">
-            <label for="image-format-select" class="field-label">Image Save Format:</label>
-            <select id="image-format-select" class="select-input">
-              <option value="original">Original (Full Size)</option>
-              <option value="png">PNG (Lossless)</option>
-              <option value="jpeg">JPEG (95% Quality)</option>
-              <option value="webp">WebP (High Efficiency)</option>
-              <option value="pdf">PDF Document</option>
-            </select>
-            <input id="manual-media-url" type="text" class="text-input flex-1" placeholder="Or paste any direct video/image/file URL to download..." />
-            <button id="btn-download-manual" class="primary-btn">Download URL</button>
+            <input id="manual-media-url" type="text" class="text-input flex-1" placeholder="Paste any direct video or audio stream URL (.mp4, .m3u8, .webm, .mp3)..." />
+            <button id="btn-download-manual" class="primary-btn">Download Stream URL</button>
           </div>
           <div class="section-header-row">
-            <h3 class="section-label" style="margin:0;">Videos &amp; Audio Streams</h3>
-            <button id="btn-download-all-videos" class="small-btn hidden">Download All Videos</button>
+            <h3 class="section-label" style="margin:0;">Detected Video &amp; Audio Streams</h3>
+            <span id="stream-probe-status" class="modal-sub" style="margin:0;"></span>
           </div>
           <div id="detected-videos-list" class="item-list"></div>
-          <div class="section-header-row">
-            <h3 class="section-label" style="margin:0;">Full-Size Images on Page</h3>
-            <button id="btn-download-all-images" class="small-btn hidden">Download All Images</button>
-          </div>
-          <div id="detected-images-grid" class="media-images-grid"></div>
         </div>
       </div>
     </div>
@@ -230,34 +254,183 @@
       </div>
     </div>
 
-    <!-- 3. Built-in Video & Audio Player Modal -->
+    <!-- 3. MX Player / VLC-Grade Pro Video & Music Player Modal -->
     <div id="modal-player" class="modal-backdrop hidden">
-      <div class="modal-window wide-modal">
+      <div class="modal-window pro-player-modal">
         <div class="modal-header">
-          <div>
-            <h2 id="player-title">Velo Media Player</h2>
-            <p class="modal-sub" id="player-subtitle">Play MP4, WebM, MKV, MOV, MP3, WAV, OGG &amp; M4A</p>
+          <div style="min-width:0; flex:1;">
+            <h2 id="player-title" class="list-card-title">Velo Pro Media Player</h2>
+            <p class="modal-sub" id="player-subtitle">Drop video, music, or .SRT/.VTT subtitle files here &bull; Space: Play &bull; &larr;/&rarr;: Seek &bull; &uarr;/&darr;: Volume 200%</p>
           </div>
           <div class="header-actions">
-            <button id="btn-player-pick" class="small-btn">Open File</button>
+            <button id="btn-player-pick" class="small-btn">+ Open Media</button>
+            <button id="btn-player-panel-sub" class="small-btn">Subtitles</button>
+            <button id="btn-player-panel-eq" class="small-btn">EQ &amp; Boost</button>
+            <button id="btn-player-panel-queue" class="small-btn">Queue (<span id="player-queue-count">0</span>)</button>
+            <button id="btn-player-panel-sleep" class="small-btn">Sleep</button>
+            <button id="btn-player-pip" class="primary-btn" title="Pop out Floating Always-on-Top PiP Player">Float PiP</button>
+            <button id="btn-player-bg-minimize" class="small-btn" title="Keep audio playing in bottom bar while browsing">Bg Audio</button>
             <button class="icon-btn modal-close" data-close="modal-player">&times;</button>
           </div>
         </div>
         <div class="modal-body player-body">
-          <video id="velo-video-el" class="media-stage" controls playsinline></video>
-          <audio id="velo-audio-el" class="audio-stage hidden" controls></audio>
-          <div class="player-toolbar">
-            <label for="player-speed-select" class="field-label">Speed:</label>
-            <select id="player-speed-select" class="select-input">
-              <option value="0.5">0.5x</option>
-              <option value="0.75">0.75x</option>
-              <option value="1" selected>1.0x</option>
-              <option value="1.25">1.25x</option>
-              <option value="1.5">1.5x</option>
-              <option value="2">2.0x</option>
-            </select>
-            <button id="btn-player-loop" class="small-btn">Loop: Off</button>
-            <button id="btn-player-pip" class="small-btn">Picture-in-Picture</button>
+          <!-- Interactive Stage (Dropzone + Video + Music Visualizer + Captions + HUD) -->
+          <div id="pro-player-stage" class="pro-stage">
+            <video id="velo-video-el" class="pro-video-el" playsinline crossorigin="anonymous"></video>
+            <div id="music-stage-overlay" class="music-stage hidden">
+              <canvas id="music-visualizer-canvas" width="640" height="150"></canvas>
+              <div id="music-stage-title" class="music-stage-title">No Audio Loaded</div>
+              <div id="music-stage-meta" class="music-stage-meta">Hi-Fi Audio &bull; 5-Band EQ &bull; 200% Boost</div>
+            </div>
+            <div id="player-subtitle-overlay" class="subtitle-overlay hidden"></div>
+            <div id="player-hud-toast" class="player-hud hidden"></div>
+            <button id="btn-player-unlock" class="player-unlock-btn hidden">Unlock Screen Controls</button>
+          </div>
+
+          <!-- Active A-B Loop Banner -->
+          <div id="player-ab-banner" class="player-ab-banner hidden">
+            <span id="player-ab-label">A-B Loop Active</span>
+            <button id="btn-player-ab-clear" class="small-btn">Clear A-B</button>
+          </div>
+
+          <!-- Custom Scrubber -->
+          <div id="player-controls-wrap" class="player-controls-wrap">
+            <div class="player-seek-row">
+              <span id="player-time-current" class="pip-time-text">00:00</span>
+              <input id="player-seek-slider" type="range" min="0" max="1000" value="0" step="1" class="player-seek-slider" />
+              <span id="player-time-total" class="pip-time-text">00:00</span>
+            </div>
+
+            <!-- Main Transport & Quick Feature Row -->
+            <div class="player-toolbar">
+              <button id="btn-player-lock" class="small-btn" title="Lock screen controls (L)">Lock</button>
+              <button id="btn-player-prev" class="small-btn" title="Previous track">Prev</button>
+              <button id="btn-player-rew" class="small-btn" title="Rewind 10s (-10s)">-10s</button>
+              <button id="btn-player-playpause" class="primary-btn" title="Play / Pause (Space)">Play</button>
+              <button id="btn-player-fwd" class="small-btn" title="Forward 10s (+10s)">+10s</button>
+              <button id="btn-player-next" class="small-btn" title="Next track">Next</button>
+
+              <div class="player-vol-group">
+                <button id="btn-player-mute" class="small-btn" title="Mute (M)">Vol</button>
+                <input id="player-volume-slider" type="range" min="0" max="200" value="100" step="2" class="player-vol-slider" title="Volume &amp; Boost (0% to 200%)" />
+                <span id="player-volume-label" class="pip-time-text">100%</span>
+              </div>
+
+              <select id="player-speed-select" class="select-input" title="Playback Speed ([ / ])">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+                <option value="2.5">2.5x</option>
+                <option value="3">3.0x</option>
+              </select>
+
+              <button id="btn-player-aspect" class="small-btn" title="Cycle Aspect Ratio / Crop (A)">Aspect: Fit</button>
+              <button id="btn-player-ab" class="small-btn" title="Set A-B Repeat Loop">A-B Loop</button>
+              <button id="btn-player-snapshot" class="small-btn" title="Capture Frame Snapshot PNG (S)">Snapshot</button>
+              <button id="btn-player-fullscreen" class="small-btn" title="Toggle Fullscreen (F)">Fullscreen</button>
+            </div>
+          </div>
+
+          <!-- Drawer 1: 5-Band Audio Equalizer, Bass Boost, 200% Gain & Video Filters -->
+          <div id="panel-player-eq" class="pro-drawer hidden">
+            <div class="inline-row space-between">
+              <div class="inline-row">
+                <strong>5-Band Audio Equalizer &amp; Boost</strong>
+                <label class="inline-row"><input id="eq-enable-toggle" type="checkbox" /> Enable EQ</label>
+                <select id="eq-preset-select" class="select-input">
+                  <option value="flat">Flat</option>
+                  <option value="bass">Bass Boost</option>
+                  <option value="cinema">Cinema</option>
+                  <option value="vocal">Vocal Clarity</option>
+                  <option value="rock">Rock</option>
+                  <option value="pop">Pop</option>
+                  <option value="classical">Classical</option>
+                  <option value="night">Night Mode</option>
+                </select>
+              </div>
+              <button id="btn-eq-reset" class="small-btn">Reset All</button>
+            </div>
+            <div class="eq-bands-grid">
+              <label class="eq-band"><span>60 Hz</span><input class="eq-slider" data-band="0" type="range" min="-12" max="12" value="0" step="1" /><small id="eq-val-0">0 dB</small></label>
+              <label class="eq-band"><span>230 Hz</span><input class="eq-slider" data-band="1" type="range" min="-12" max="12" value="0" step="1" /><small id="eq-val-1">0 dB</small></label>
+              <label class="eq-band"><span>910 Hz</span><input class="eq-slider" data-band="2" type="range" min="-12" max="12" value="0" step="1" /><small id="eq-val-2">0 dB</small></label>
+              <label class="eq-band"><span>3.6 kHz</span><input class="eq-slider" data-band="3" type="range" min="-12" max="12" value="0" step="1" /><small id="eq-val-3">0 dB</small></label>
+              <label class="eq-band"><span>14 kHz</span><input class="eq-slider" data-band="4" type="range" min="-12" max="12" value="0" step="1" /><small id="eq-val-4">0 dB</small></label>
+            </div>
+            <div class="inline-row space-between" style="margin-top:8px;">
+              <label class="inline-row">Bass Boost: <input id="eq-bass-slider" type="range" min="0" max="15" value="0" step="1" /><span id="eq-bass-val">0 dB</span></label>
+              <label class="inline-row">Brightness: <input id="video-brightness-slider" type="range" min="40" max="180" value="100" step="5" /><span id="video-brightness-val">100%</span></label>
+              <label class="inline-row">Contrast: <input id="video-contrast-slider" type="range" min="50" max="180" value="100" step="5" /><span id="video-contrast-val">100%</span></label>
+            </div>
+          </div>
+
+          <!-- Drawer 2: Subtitles (.SRT / .VTT) -->
+          <div id="panel-player-subtitles" class="pro-drawer hidden">
+            <div class="inline-row space-between">
+              <div class="inline-row">
+                <button id="btn-sub-load" class="primary-btn">Load .SRT / .VTT</button>
+                <label class="inline-row"><input id="sub-enable-toggle" type="checkbox" checked /> Show Captions</label>
+                <span id="sub-file-status" class="modal-sub" style="margin:0;">No subtitle loaded</span>
+              </div>
+              <button id="btn-sub-clear" class="small-btn danger-btn">Clear</button>
+            </div>
+            <div class="inline-row" style="margin-top:8px;">
+              <label class="inline-row">Size: <input id="sub-size-slider" type="range" min="14" max="36" value="20" step="1" /><span id="sub-size-val">20px</span></label>
+              <label class="inline-row">Style:
+                <select id="sub-style-select" class="select-input">
+                  <option value="classic">Classic White</option>
+                  <option value="gold">Cinema Gold</option>
+                  <option value="contrast">High Contrast</option>
+                  <option value="clean">Clean Outline</option>
+                </select>
+              </label>
+              <div class="inline-row">
+                <span class="field-label">Sync:</span>
+                <button id="btn-sub-sync-minus" class="small-btn">-0.25s</button>
+                <span id="sub-sync-val" class="pip-time-text">0.00s</span>
+                <button id="btn-sub-sync-reset" class="small-btn">Reset</button>
+                <button id="btn-sub-sync-plus" class="small-btn">+0.25s</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Drawer 3: Playlist Queue -->
+          <div id="panel-player-queue" class="pro-drawer hidden">
+            <div class="inline-row space-between">
+              <div class="inline-row">
+                <strong>Playlist Queue</strong>
+                <button id="btn-queue-shuffle" class="small-btn">Shuffle: Off</button>
+                <button id="btn-queue-repeat" class="small-btn">Repeat: Off</button>
+              </div>
+              <div class="inline-row">
+                <button id="btn-queue-add-videos" class="small-btn">+ Videos</button>
+                <button id="btn-queue-add-audio" class="small-btn">+ Music</button>
+                <button id="btn-queue-add-downloads" class="small-btn">+ Velo Downloads</button>
+                <button id="btn-queue-clear" class="small-btn danger-btn">Clear</button>
+              </div>
+            </div>
+            <div id="player-queue-list" class="item-list" style="max-height:170px; overflow-y:auto;"></div>
+          </div>
+
+          <!-- Drawer 4: Sleep Timer -->
+          <div id="panel-player-sleep" class="pro-drawer hidden">
+            <div class="inline-row space-between">
+              <strong>Sleep Timer</strong>
+              <span id="sleep-timer-status" class="pip-time-text">Off</span>
+            </div>
+            <div class="inline-row" style="margin-top:8px;">
+              <button class="small-btn sleep-opt-btn" data-sleep-min="0">Off</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="10">10 min</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="15">15 min</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="30">30 min</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="45">45 min</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="60">60 min</button>
+              <button class="small-btn sleep-opt-btn" data-sleep-min="-1">End of Track</button>
+            </div>
           </div>
         </div>
       </div>
@@ -481,6 +654,7 @@
     </div>
   </div>
 
+  <script src="./pro-player.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

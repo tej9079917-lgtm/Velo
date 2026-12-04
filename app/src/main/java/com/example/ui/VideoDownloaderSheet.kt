@@ -102,7 +102,6 @@ fun VideoDownloaderSheet(
     hasStorageAccess: Boolean = true,
     hasNotificationPermission: Boolean = true,
     detectedVideos: List<DetectedVideoMedia>,
-    detectedImages: List<DetectedImageMedia>,
     downloadedVideos: List<DownloadedMediaItem>,
     activeDownloads: List<ActiveDownloadProgress>,
     onRequestStoragePermission: () -> Unit,
@@ -111,8 +110,7 @@ fun VideoDownloaderSheet(
     onRescanPage: () -> Unit,
     onDownloadVideo: (url: String, title: String, quality: String) -> Unit,
     onSystemDownload: (url: String, title: String) -> Unit,
-    onDownloadImageInFormat: (url: String, title: String, format: ImageDownloadFormat) -> Unit,
-    onDownloadAllMedia: (videos: List<DetectedVideoMedia>, images: List<DetectedImageMedia>) -> Unit,
+    onDownloadAllMedia: (videos: List<DetectedVideoMedia>) -> Unit,
     onCancelDownload: (transferId: String) -> Unit,
     onRetryDownload: (ActiveDownloadProgress) -> Unit,
     onDismissFailedDownload: (transferId: String) -> Unit,
@@ -125,8 +123,7 @@ fun VideoDownloaderSheet(
 ) {
     BackHandler(onBack = onDismiss)
     var directUrlInput by remember { mutableStateOf("") }
-    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
-    var selectedImageFormat by remember { mutableStateOf(ImageDownloadFormat.ORIGINAL) }
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
     var selectedFileFilter by remember { mutableStateOf(DownloadFileFilter.ALL) }
     var selectedSortOrder by remember { mutableStateOf(DownloadSortOrder.DATE_NEWEST) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -136,10 +133,7 @@ fun VideoDownloaderSheet(
             it.status != DownloadTransferStatus.FAILED && it.status != DownloadTransferStatus.SUCCESSFUL
         }
     }
-    val hasActiveInAppTransfer = remember(ongoingDownloads) {
-        ongoingDownloads.any { !it.isSystemManaged }
-    }
-    val totalDetectedMedia = detectedVideos.size + detectedImages.size
+    val totalDetectedStreams = detectedVideos.size
 
     val filterCounts = remember(downloadedVideos) {
         mapOf(
@@ -182,7 +176,7 @@ fun VideoDownloaderSheet(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Universal Media & Downloads",
+                    text = "Video & Audio Downloader",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground,
@@ -190,7 +184,7 @@ fun VideoDownloaderSheet(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Video & Full-Size Image Downloader • Live Progress",
+                    text = "Stream Quality, File Size & Type • Live Progress",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -201,7 +195,7 @@ fun VideoDownloaderSheet(
                 onClick = onRescanPage,
                 modifier = Modifier.size(48.dp).testTag("rescan_videos_button")
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Scan page for videos and images")
+                Icon(Icons.Default.Refresh, contentDescription = "Scan page for video and audio streams")
             }
             IconButton(
                 onClick = onDismiss,
@@ -344,7 +338,7 @@ fun VideoDownloaderSheet(
             }
         }
 
-        // Section Filter Tabs (Downloads / Page Videos / Page Images)
+        // Section Filter Tabs (Downloads / Video & Audio Streams — no webpage images)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -366,19 +360,15 @@ fun VideoDownloaderSheet(
             FilterChip(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
-                label = { Text("Page Videos (${detectedVideos.size})") },
+                label = { Text("Video & Audio (${detectedVideos.size})") },
                 modifier = Modifier.testTag("downloader_tab_videos")
-            )
-            FilterChip(
-                selected = selectedTab == 2,
-                onClick = { selectedTab = 2 },
-                label = { Text("Page Images (${detectedImages.size})") },
-                modifier = Modifier.testTag("downloader_tab_images")
             )
         }
 
-        // Batch "Download All" Action Bar whenever videos or full-size images are detected on the page
-        if (totalDetectedMedia > 0) {
+        // Batch "Download All" Action Bar whenever video or audio streams are detected on the page
+        if (totalDetectedStreams > 0) {
+            val videoCount = detectedVideos.count { !it.isAudio }
+            val audioCount = detectedVideos.count { it.isAudio }
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
                 shape = RoundedCornerShape(14.dp),
@@ -406,13 +396,13 @@ fun VideoDownloaderSheet(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Page Media Ready ($totalDetectedMedia files)",
+                            text = "Streams Ready ($totalDetectedStreams)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${detectedVideos.size} video(s) • ${detectedImages.size} full-size image(s)",
+                            text = "$videoCount video(s) • $audioCount audio stream(s)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -422,7 +412,7 @@ fun VideoDownloaderSheet(
                     Button(
                         onClick = {
                             selectedTab = 0
-                            onDownloadAllMedia(detectedVideos, detectedImages)
+                            onDownloadAllMedia(detectedVideos)
                         },
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("download_all_media_button")
@@ -430,7 +420,7 @@ fun VideoDownloaderSheet(
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "${stringResource(R.string.download_all_action)} ($totalDetectedMedia)",
+                            text = "${stringResource(R.string.download_all_action)} ($totalDetectedStreams)",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -696,8 +686,8 @@ fun VideoDownloaderSheet(
                     }
                 }
 
-                // TAB 1: PAGE VIDEOS
-                1 -> {
+                // TAB 1: DETECTED VIDEO & AUDIO STREAMS (WITH FULL METADATA)
+                else -> {
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
@@ -705,7 +695,7 @@ fun VideoDownloaderSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Detected Videos (${detectedVideos.size})",
+                                text = "Detected Video & Audio (${detectedVideos.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
@@ -713,14 +703,14 @@ fun VideoDownloaderSheet(
                                 OutlinedButton(
                                     onClick = {
                                         selectedTab = 0
-                                        onDownloadAllMedia(detectedVideos, emptyList())
+                                        onDownloadAllMedia(detectedVideos)
                                     },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                     modifier = Modifier.testTag("download_all_videos_button")
                                 ) {
                                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Download All Videos", style = MaterialTheme.typography.labelSmall)
+                                    Text("Download All", style = MaterialTheme.typography.labelSmall)
                                 }
                             } else if (detectedVideos.isNotEmpty()) {
                                 Surface(
@@ -748,12 +738,12 @@ fun VideoDownloaderSheet(
                             ) {
                                 Column(modifier = Modifier.padding(16.dp)) {
                                     Text(
-                                        text = "No videos detected on this tab yet",
+                                        text = "No video or audio streams detected yet",
                                         style = MaterialTheme.typography.titleSmall
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Start playing an embedded HTML5/M3U8/MP4 video on a webpage and tap Refresh (top right) to capture its stream. Note: DRM-protected platforms like YouTube restrict third-party video downloads.",
+                                        text = "Start playing a video or audio track on a webpage and tap Refresh (top right) to view its name, quality, file size, and type. Note: DRM-protected platforms like YouTube restrict third-party video downloads.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -764,109 +754,15 @@ fun VideoDownloaderSheet(
                         items(detectedVideos, key = { it.url }) { media ->
                             DetectedVideoCard(
                                 media = media,
-                                isBusy = media.formatLabel == "HLS" && hasActiveInAppTransfer,
-                                onDownload = {
+                                onDownload = { targetUrl, targetQuality ->
                                     selectedTab = 0
-                                    onDownloadVideo(media.url, media.title, media.qualityLabel)
+                                    onDownloadVideo(targetUrl, media.fileName.ifBlank { media.title }, targetQuality)
                                 },
-                                onSystemDownload = {
+                                onSystemDownload = { targetUrl ->
                                     selectedTab = 0
-                                    onSystemDownload(media.url, media.title)
+                                    onSystemDownload(targetUrl, media.fileName.ifBlank { media.title })
                                 },
                                 onPlay = { onPlayStream(media) }
-                            )
-                        }
-                    }
-                }
-
-                // TAB 2: FULL-SIZE MULTI-FORMAT PAGE IMAGE DOWNLOADER
-                else -> {
-                    item {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Full-Size Image Output Format",
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                    if (detectedImages.size > 1) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                selectedTab = 0
-                                                onDownloadAllMedia(emptyList(), detectedImages)
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                            modifier = Modifier.testTag("download_all_images_button")
-                                        ) {
-                                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("All (${detectedImages.size})", style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = "Downloads the highest-resolution source image and converts it losslessly into your chosen format:",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    ImageDownloadFormat.entries.forEach { fmt ->
-                                        FilterChip(
-                                            selected = selectedImageFormat == fmt,
-                                            onClick = { selectedImageFormat = fmt },
-                                            label = { Text(fmt.label) },
-                                            modifier = Modifier.testTag("img_format_chip_${fmt.name.lowercase()}")
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (detectedImages.isEmpty()) {
-                        item {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(
-                                        text = "No webpage images scanned yet",
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "Open any webpage with photos and tap Refresh above, or long-press any image on the page to download in full size.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        items(detectedImages, key = { it.url }) { img ->
-                            DetectedImageCard(
-                                image = img,
-                                selectedFormat = selectedImageFormat,
-                                isBusy = hasActiveInAppTransfer,
-                                onDownload = {
-                                    selectedTab = 0
-                                    onDownloadImageInFormat(img.url, img.title, selectedImageFormat)
-                                }
                             )
                         }
                     }
@@ -1198,82 +1094,30 @@ private fun formatTransferBytes(bytes: Long): String {
 }
 
 @Composable
-private fun DetectedImageCard(
-    image: DetectedImageMedia,
-    selectedFormat: ImageDownloadFormat,
-    isBusy: Boolean,
-    onDownload: () -> Unit
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Image, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = image.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (image.url.startsWith("data:")) "Inline Image Data" else image.url,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    color = ShieldEmerald.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = "${image.formatLabel} • ${image.resolutionLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = ShieldEmerald,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-            Button(
-                onClick = onDownload,
-                enabled = !isBusy,
-                modifier = Modifier.fillMaxWidth().testTag("download_detected_image_button")
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Download Full Size (${selectedFormat.label})")
-            }
-        }
-    }
-}
-
-@Composable
 private fun DetectedVideoCard(
     media: DetectedVideoMedia,
-    isBusy: Boolean,
-    onDownload: () -> Unit,
-    onSystemDownload: () -> Unit,
+    onDownload: (url: String, qualityLabel: String) -> Unit,
+    onSystemDownload: (url: String) -> Unit,
     onPlay: () -> Unit
 ) {
+    var selectedVariantIdx by remember(media.url, media.hlsVariants.size) { mutableIntStateOf(0) }
+    val activeVariant = media.hlsVariants.getOrNull(selectedVariantIdx)
+    val effectiveUrl = activeVariant?.url ?: media.url
+    val effectiveQuality = activeVariant?.qualityLabel ?: media.qualityLabel.ifBlank { if (media.isAudio) "Audio" else "HD" }
+    val sizeBadge = when {
+        media.byteSize > 0L -> formatTransferBytes(media.byteSize)
+        media.formatLabel.equals("HLS", ignoreCase = true) -> "Adaptive Stream"
+        media.metadataProbed -> "Size N/A"
+        else -> "Checking size..."
+    }
+    val typeBadge = buildString {
+        append(media.formatLabel.ifBlank { if (media.isAudio) "AUDIO" else "MP4" })
+        if (media.mimeType.isNotBlank()) {
+            append(" • ")
+            append(media.mimeType)
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(16.dp),
@@ -1288,55 +1132,119 @@ private fun DetectedVideoCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(42.dp)
                         .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.Movie, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Icon(
+                        imageVector = if (media.isAudio) Icons.Default.MusicNote else Icons.Default.Movie,
+                        contentDescription = if (media.isAudio) "Audio stream" else "Video stream",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
                 }
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = media.title,
+                        text = media.title.ifBlank { "Detected Stream" },
                         style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = media.url,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (media.fileName.isNotBlank()) {
+                        Text(
+                            text = "File: ${media.fileName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Surface(
                     color = WarningAmber.copy(alpha = 0.18f),
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text(
-                        text = "${media.formatLabel} • ${media.qualityLabel}",
+                        text = effectiveQuality,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = JetBrainsMonoFontFamily,
                         color = WarningAmber,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
 
+            // Rich Stream Metadata Pills: File Type / MIME, File Size, Quality
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "Type: $typeBadge",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                Surface(
+                    color = ShieldEmerald.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "Size: $sizeBadge",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = ShieldEmerald,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Selectable HLS Quality Variants when master playlist exposes multiple resolutions
+            if (media.hlsVariants.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    media.hlsVariants.forEachIndexed { idx, variant ->
+                        FilterChip(
+                            selected = selectedVariantIdx == idx,
+                            onClick = { selectedVariantIdx = idx },
+                            label = {
+                                Text(
+                                    text = variant.qualityLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onDownload,
-                    enabled = !isBusy,
+                    onClick = { onDownload(effectiveUrl, effectiveQuality) },
                     modifier = Modifier.weight(1f).testTag("download_detected_video_button")
                 ) {
                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Download")
+                    Text(if (media.isAudio) "Download Audio" else "Download Video")
                 }
-                if (media.formatLabel != "HLS") {
+                if (!media.formatLabel.equals("HLS", ignoreCase = true)) {
                     OutlinedButton(
-                        onClick = onSystemDownload,
+                        onClick = { onSystemDownload(effectiveUrl) },
                         modifier = Modifier.testTag("system_dm_detected_video_button")
                     ) {
                         Text("DM")

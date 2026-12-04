@@ -129,16 +129,19 @@ import com.example.ui.theme.WarningAmber
 import com.example.viewmodel.BrowserViewModel
 import com.example.viewmodel.VaultGateState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
 
 @Composable
 fun BrowserMainScreen(
     viewModel: BrowserViewModel,
     userEmail: String?,
     isInPipMode: Boolean,
+    pipCommandFlow: SharedFlow<PipRemoteCommand>,
     initialExternalUrl: String?,
     initialExternalFile: ExternalOpenRequest?,
     onConsumeExternalUrl: () -> Unit,
     onConsumeExternalFile: () -> Unit,
+    onUpdatePipPlaybackState: (isPlaying: Boolean, aspectWidth: Int, aspectHeight: Int) -> Unit,
     onEnterPipMode: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -175,7 +178,6 @@ fun BrowserMainScreen(
     val findState by viewModel.findState.collectAsStateWithLifecycle()
 
     val detectedVideos by viewModel.detectedVideosForActiveTab.collectAsStateWithLifecycle()
-    val detectedImages by viewModel.detectedImagesForActiveTab.collectAsStateWithLifecycle()
     val downloadedMedia by viewModel.downloadedMedia.collectAsStateWithLifecycle()
     val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val ongoingDownloads = remember(activeDownloads) {
@@ -195,6 +197,7 @@ fun BrowserMainScreen(
     }
     val downloaderInitialTab by viewModel.downloaderInitialTab.collectAsStateWithLifecycle()
     val videoPlayerRequest by viewModel.videoPlayerRequest.collectAsStateWithLifecycle()
+    val floatingPipRequest by viewModel.floatingPipRequest.collectAsStateWithLifecycle()
     val imageViewerRequest by viewModel.imageViewerRequest.collectAsStateWithLifecycle()
     val savedPdfs by viewModel.savedPdfs.collectAsStateWithLifecycle()
     val activePdfDocument by viewModel.activePdfDocument.collectAsStateWithLifecycle()
@@ -709,7 +712,6 @@ fun BrowserMainScreen(
                                         hasNotificationPermission = viewModel.hasNotificationPermission()
                                         if (activeTab.url.startsWith("http")) {
                                             webViewManager.scanPageForVideos(activeTab.id)
-                                            webViewManager.scanPageForImages(activeTab.id)
                                         }
                                         viewModel.openDownloadsManager(initialTab = 0)
                                     },
@@ -1344,7 +1346,7 @@ fun BrowserMainScreen(
                     }
                 }
 
-                // Floating "Download Media / Video" Pill Button available on ANY active webpage (no download link required!)
+                // Floating "Download Video / Audio" Pill Button (Video & Audio Streams ONLY — no webpage images)
                 if (!isInPipMode) {
                     val hasWebPage = activeTab.url.startsWith("http://", ignoreCase = true) ||
                         activeTab.url.startsWith("https://", ignoreCase = true)
@@ -1366,12 +1368,10 @@ fun BrowserMainScreen(
                                     hasNotificationPermission = viewModel.hasNotificationPermission()
                                     if (activeTab.url.startsWith("http")) {
                                         webViewManager.scanPageForVideos(activeTab.id)
-                                        webViewManager.scanPageForImages(activeTab.id)
                                     }
                                     val targetTab = when {
                                         ongoingDownloads.isNotEmpty() -> 0
                                         detectedVideos.isNotEmpty() -> 1
-                                        detectedImages.isNotEmpty() -> 2
                                         else -> 0
                                     }
                                     viewModel.openDownloadsManager(initialTab = targetTab)
@@ -1417,16 +1417,23 @@ fun BrowserMainScreen(
                                 } else {
                                     Icon(
                                         imageVector = Icons.Default.Download,
-                                        contentDescription = "Download videos and images from page",
+                                        contentDescription = "Download detected video and audio streams",
                                         modifier = Modifier.size(18.dp)
                                     )
-                                    val totalMedia = detectedVideos.size + detectedImages.size
+                                    val topStream = detectedVideos.firstOrNull()
+                                    val streamLabel = when {
+                                        detectedVideos.size > 1 -> "Download Video (${detectedVideos.size})"
+                                        topStream != null -> {
+                                            val meta = listOfNotNull(
+                                                topStream.qualityLabel.takeIf { it.isNotBlank() && it != "Auto" },
+                                                topStream.formatLabel.takeIf { it.isNotBlank() }
+                                            ).joinToString(" ")
+                                            if (meta.isNotBlank()) "Download $meta" else "Download Video (1)"
+                                        }
+                                        else -> "Video Downloads"
+                                    }
                                     Text(
-                                        text = when {
-                                            detectedVideos.isNotEmpty() -> "Download Video (${detectedVideos.size})"
-                                            totalMedia > 0 -> "Save Media ($totalMedia)"
-                                            else -> "Save Media"
-                                        },
+                                        text = streamLabel,
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1613,20 +1620,40 @@ fun BrowserMainScreen(
         }
 
         // --- FULL-SCREEN POWER-USER OVERLAYS ---
-        if (!isInPipMode) {
+        if (!isInPipMode || activeOverlay == ActiveOverlay.VIDEO_PLAYER) {
             when (activeOverlay) {
                 ActiveOverlay.NONE -> Unit
 
                 ActiveOverlay.TAB_SWITCHER -> TabSwitcherOverlay(
                     tabs = tabs,
                     activeTabId = activeTab.id,
-                    onSelectTab = { viewModel.selectTab(it) },
+                    onSelectTab = { targetTabId ->
+                        val prevTab = activeTab
+                        if (prevTab.id != targetTabId && prevTab.url.startsWith("http")) {
+                            webViewManager.capturePlayingWebVideoForPip(prevTab.id) { videoUrl, videoTitle, posMs ->
+                                if (!videoUrl.isNullOrBlank()) {
+                                    viewModel.openFloatingPipForWebVideo(videoUrl, videoTitle, posMs)
+                                }
+                            }
+                        }
+                        viewModel.selectTab(targetTabId)
+                    },
                     onCloseTab = { tabId ->
                         viewModel.closeTab(tabId) { id, wasPrivate ->
                             webViewManager.destroyTab(id, wasPrivate)
                         }
                     },
-                    onNewTab = { isPrivate -> viewModel.createNewTab(isPrivate = isPrivate) },
+                    onNewTab = { isPrivate ->
+                        val prevTab = activeTab
+                        if (prevTab.url.startsWith("http")) {
+                            webViewManager.capturePlayingWebVideoForPip(prevTab.id) { videoUrl, videoTitle, posMs ->
+                                if (!videoUrl.isNullOrBlank()) {
+                                    viewModel.openFloatingPipForWebVideo(videoUrl, videoTitle, posMs)
+                                }
+                            }
+                        }
+                        viewModel.createNewTab(isPrivate = isPrivate)
+                    },
                     onWipeAllPrivateTabs = {
                         viewModel.wipeAllPrivateTabs { ids -> webViewManager.wipePrivateSessionData(ids) }
                     },
@@ -1658,7 +1685,18 @@ fun BrowserMainScreen(
                     onOpenScratchpad = { viewModel.setOverlay(ActiveOverlay.SCRATCHPAD) },
                     onOpenNetworkInspector = { viewModel.setOverlay(ActiveOverlay.NETWORK_INSPECTOR) },
                     onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
-                    onEnterPipMode = onEnterPipMode,
+                    onEnterPipMode = {
+                        if (activeTab.url.startsWith("http")) {
+                            webViewManager.capturePlayingWebVideoForPip(activeTab.id) { videoUrl, videoTitle, posMs ->
+                                if (!videoUrl.isNullOrBlank()) {
+                                    viewModel.openFloatingPipForWebVideo(videoUrl, videoTitle, posMs)
+                                }
+                                onEnterPipMode()
+                            }
+                        } else {
+                            onEnterPipMode()
+                        }
+                    },
                     onOpenFindInPage = { viewModel.openFindInPage() },
                     onOpenOfflineReading = { viewModel.setOverlay(ActiveOverlay.OFFLINE_READING) },
                     onOpenVault = { viewModel.setOverlay(ActiveOverlay.PASSWORD_VAULT) },
@@ -1668,19 +1706,24 @@ fun BrowserMainScreen(
                         hasNotificationPermission = viewModel.hasNotificationPermission()
                         if (activeTab.url.startsWith("http")) {
                             webViewManager.scanPageForVideos(activeTab.id)
-                            webViewManager.scanPageForImages(activeTab.id)
                         }
                         viewModel.openDownloadsManager(initialTab = 0)
                     },
                     onOpenVideoPlayer = {
                         val firstDetected = detectedVideos.firstOrNull()
                         if (firstDetected != null) {
+                            val variants = if (firstDetected.hlsVariants.isNotEmpty()) {
+                                firstDetected.hlsVariants.map { it.qualityLabel to it.url }
+                            } else {
+                                detectedVideos.map { "${it.formatLabel} • ${it.qualityLabel}" to it.url }
+                            }
                             viewModel.openVideoPlayer(
                                 VideoPlayerRequest(
                                     title = firstDetected.title,
                                     primarySource = firstDetected.url,
                                     isLocalFile = false,
-                                    qualityVariants = detectedVideos.map { "${it.formatLabel} • ${it.qualityLabel}" to it.url }
+                                    isAudioOnly = firstDetected.isAudio,
+                                    qualityVariants = variants
                                 )
                             )
                         } else {
@@ -1925,7 +1968,6 @@ fun BrowserMainScreen(
                     hasStorageAccess = hasPublicStorageAccess,
                     hasNotificationPermission = hasNotificationPermission,
                     detectedVideos = detectedVideos,
-                    detectedImages = detectedImages,
                     downloadedVideos = downloadedMedia,
                     activeDownloads = activeDownloads,
                     onRequestStoragePermission = { requestLegacyStorageIfNeeded() },
@@ -1933,8 +1975,7 @@ fun BrowserMainScreen(
                     onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
                     onRescanPage = {
                         webViewManager.scanPageForVideos(activeTab.id)
-                        webViewManager.scanPageForImages(activeTab.id)
-                        viewModel.showTransientBanner("Scanned webpage for videos & full-size images.")
+                        viewModel.showTransientBanner("Scanned webpage for video & audio streams.")
                     },
                     onDownloadVideo = { url, title, quality ->
                         runWithStoragePermission {
@@ -1946,14 +1987,9 @@ fun BrowserMainScreen(
                             viewModel.enqueueSystemDownload(url, title)
                         }
                     },
-                    onDownloadImageInFormat = { url, title, fmt ->
+                    onDownloadAllMedia = { videos ->
                         runWithStoragePermission {
-                            viewModel.downloadImageInFormat(url, title, fmt)
-                        }
-                    },
-                    onDownloadAllMedia = { videos, images ->
-                        runWithStoragePermission {
-                            viewModel.downloadAllDetectedMedia(videos, images)
+                            viewModel.downloadAllDetectedMedia(videos)
                         }
                     },
                     onCancelDownload = { transferId -> viewModel.cancelDownload(transferId) },
@@ -1964,12 +2000,18 @@ fun BrowserMainScreen(
                     },
                     onDismissFailedDownload = { transferId -> viewModel.dismissFailedDownload(transferId) },
                     onPlayStream = { media ->
+                        val variants = if (media.hlsVariants.isNotEmpty()) {
+                            media.hlsVariants.map { it.qualityLabel to it.url }
+                        } else {
+                            detectedVideos.map { "${it.formatLabel} • ${it.qualityLabel}" to it.url }
+                        }
                         viewModel.openVideoPlayer(
                             request = VideoPlayerRequest(
                                 title = media.title,
                                 primarySource = media.url,
                                 isLocalFile = false,
-                                qualityVariants = detectedVideos.map { "${it.formatLabel} • ${it.qualityLabel}" to it.url }
+                                isAudioOnly = media.isAudio,
+                                qualityVariants = variants
                             ),
                             returnTo = ActiveOverlay.VIDEO_DOWNLOADER
                         )
@@ -1989,6 +2031,11 @@ fun BrowserMainScreen(
 
                 ActiveOverlay.VIDEO_PLAYER -> VideoPlayerSheet(
                     request = videoPlayerRequest,
+                    downloadedMedia = downloadedMedia,
+                    isInSystemPipMode = isInPipMode,
+                    backgroundAudioActive = backgroundAudioActive,
+                    pipCommandFlow = pipCommandFlow,
+                    onPlaybackStateChanged = onUpdatePipPlaybackState,
                     onSelectLocalUri = { uri, isAudio ->
                         viewModel.openVideoPlayer(
                             VideoPlayerRequest(
@@ -2002,13 +2049,23 @@ fun BrowserMainScreen(
                     onOpenStreamUrl = { url ->
                         viewModel.openVideoPlayer(
                             VideoPlayerRequest(
-                                title = "Network Video Stream",
+                                title = "Network Media Stream",
                                 primarySource = url,
                                 isLocalFile = false
                             )
                         )
                     },
+                    onMinimizeToFloatingPip = { req, posMs ->
+                        viewModel.minimizePlayerToFloatingPip(req, posMs)
+                    },
                     onEnterPipMode = onEnterPipMode,
+                    onSaveFrameSnapshot = { bmp, title ->
+                        viewModel.saveVideoFrameSnapshot(bmp, title)
+                    },
+                    onToggleBackgroundAudio = { active, title, subtitle ->
+                        viewModel.setMediaBackgroundAudioRunning(active, title, subtitle)
+                    },
+                    onShowNotice = { msg -> viewModel.showTransientBanner(msg) },
                     onDismiss = { viewModel.closeVideoPlayer() }
                 )
 
@@ -2121,6 +2178,22 @@ fun BrowserMainScreen(
                     }
                 }
             }
+        }
+
+        // Draggable Floating Video Mini-Player (in-app PiP & OS PiP handoff)
+        val activeFloatingPip = floatingPipRequest
+        if (activeFloatingPip != null && activeOverlay != ActiveOverlay.VIDEO_PLAYER) {
+            FloatingPipPlayerOverlay(
+                request = activeFloatingPip,
+                isInSystemPipMode = isInPipMode,
+                pipCommandFlow = pipCommandFlow,
+                onPlaybackStateChanged = onUpdatePipPlaybackState,
+                onExpandToFullPlayer = { posMs ->
+                    viewModel.expandFloatingPipToFullPlayer(posMs)
+                },
+                onEnterSystemPip = onEnterPipMode,
+                onClose = { viewModel.dismissFloatingPip() }
+            )
         }
 
         // Long-press webpage image download dialog with Full-Size Format Picker
