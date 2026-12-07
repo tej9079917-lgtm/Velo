@@ -22,12 +22,17 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import com.example.browser.ImageDownloadFormat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -79,18 +84,23 @@ data class DownloadedVideoResult(
  */
 class VideoDownloadEngine(private val context: Context) {
 
-    private val downloadsDir = File(context.filesDir, "velo_downloads").apply { mkdirs() }
-    private val sharedStorageManager = VeloDownloadManagerWrapper(context)
+    private val downloadsDir: File by lazy { File(context.filesDir, "velo_downloads").apply { mkdirs() } }
+    private val sharedStorageManager: VeloDownloadManagerWrapper by lazy { VeloDownloadManagerWrapper(context) }
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(true)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private val activeCallRef = AtomicReference<Call?>(null)
     private val activeCallsByTransfer = ConcurrentHashMap<String, Call>()
+    private val probeCache = ConcurrentHashMap<String, StreamProbeResult>(64)
 
     fun cancelActiveDownload(transferId: String? = null) {
         if (!transferId.isNullOrBlank()) {
@@ -116,6 +126,7 @@ class VideoDownloadEngine(private val context: Context) {
             !cleanUrl.startsWith("https://", ignoreCase = true)
         ) return@withContext null
         if (isRestrictedVideoHost(cleanUrl)) return@withContext null
+        probeCache[cleanUrl]?.let { return@withContext it }
 
         val isHlsHint = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8")
         try {
@@ -124,7 +135,7 @@ class VideoDownloadEngine(private val context: Context) {
                 val variants = parseHlsMasterVariants(text, cleanUrl)
                 val bestQuality = variants.firstOrNull()?.qualityLabel ?: "HLS Stream"
                 val inferredName = deriveTitleFromUrl(cleanUrl) + ".mp4"
-                return@withContext StreamProbeResult(
+                val result = StreamProbeResult(
                     fileName = inferredName,
                     formatLabel = "HLS",
                     mimeType = "application/vnd.apple.mpegurl",
@@ -133,6 +144,8 @@ class VideoDownloadEngine(private val context: Context) {
                     isAudio = false,
                     hlsVariants = variants
                 )
+                cacheProbeResult(cleanUrl, result)
+                return@withContext result
             }
 
             // Try HEAD first
@@ -228,7 +241,7 @@ class VideoDownloadEngine(private val context: Context) {
                 else -> if (fmtLabel in setOf("MP4", "WEBM", "MKV", "MOV", "M4V")) "HD" else fmtLabel
             }
 
-            StreamProbeResult(
+            val probed = StreamProbeResult(
                 fileName = resolvedName,
                 formatLabel = fmtLabel,
                 mimeType = mime,
@@ -236,9 +249,18 @@ class VideoDownloadEngine(private val context: Context) {
                 byteSize = contentLength,
                 isAudio = isAudio
             )
+            cacheProbeResult(cleanUrl, probed)
+            probed
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun cacheProbeResult(url: String, result: StreamProbeResult) {
+        if (probeCache.size >= 128) {
+            probeCache.clear()
+        }
+        probeCache[url] = result
     }
 
     /**
@@ -594,7 +616,8 @@ class VideoDownloadEngine(private val context: Context) {
                                 Bitmap.CompressFormat.WEBP
                             }
                         }
-                        else -> Bitmap.CompressFormat.PNG
+                        ImageDownloadFormat.ORIGINAL,
+                        ImageDownloadFormat.PDF -> Bitmap.CompressFormat.PNG
                     }
                     FileOutputStream(safeFile).use { out ->
                         bitmap.compress(compressFormat, 100, out)
@@ -689,10 +712,10 @@ class VideoDownloadEngine(private val context: Context) {
 
                 var downloaded = 0L
                 var lastEmit = 0L
-                val buffer = ByteArray(16 * 1024)
+                val buffer = ByteArray(64 * 1024)
 
                 body.byteStream().use { input ->
-                    FileOutputStream(safeFile).use { output ->
+                    BufferedOutputStream(FileOutputStream(safeFile), 64 * 1024).use { output ->
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val read = input.read(buffer)
@@ -845,7 +868,7 @@ class VideoDownloadEngine(private val context: Context) {
         val safeFile = createConfinedFile("${id}.$ext")
         var totalDownloaded = 0L
         return try {
-            FileOutputStream(safeFile).use { output ->
+            BufferedOutputStream(FileOutputStream(safeFile), 64 * 1024).use { output ->
                 // Write fMP4 init segment first when present
                 if (mapInitUrl != null) {
                     val initBytes = fetchBytes(mapInitUrl, referer ?: mediaPlaylistUrl, userAgent)
@@ -855,33 +878,52 @@ class VideoDownloadEngine(private val context: Context) {
                     }
                 }
 
-                segmentUrls.forEachIndexed { index, segUrl ->
+                // Download HLS segments in bounded parallel batches of 4 while writing strictly in order
+                val batchSize = 4
+                var completedSegments = 0
+                var startIdx = 0
+                while (startIdx < segmentUrls.size) {
                     currentCoroutineContext().ensureActive()
-                    val req = buildAuthenticatedRequest(segUrl, referer ?: mediaPlaylistUrl, userAgent)
-                    val call = httpClient.newCall(req)
-                    activeCallRef.set(call)
-                    if (!transferId.isNullOrBlank()) activeCallsByTransfer[transferId] = call
-                    call.execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val rawBytes = resp.body?.bytes()
-                            if (rawBytes != null && rawBytes.isNotEmpty()) {
-                                val data = if (aesKeyBytes != null) {
-                                    decryptAes128Segment(rawBytes, aesKeyBytes, keyIvHex, mediaSequence + index)
-                                } else {
-                                    rawBytes
+                    val endIdx = minOf(startIdx + batchSize, segmentUrls.size)
+                    val batchResults = coroutineScope {
+                        (startIdx until endIdx).map { segIndex ->
+                            async(Dispatchers.IO) {
+                                val segUrl = segmentUrls[segIndex]
+                                val req = buildAuthenticatedRequest(segUrl, referer ?: mediaPlaylistUrl, userAgent)
+                                val call = httpClient.newCall(req)
+                                activeCallRef.set(call)
+                                if (!transferId.isNullOrBlank()) activeCallsByTransfer[transferId] = call
+                                val rawBytes = call.execute().use { resp ->
+                                    if (resp.isSuccessful) resp.body?.bytes() else null
                                 }
-                                output.write(data)
-                                totalDownloaded += data.size
-                                if (totalDownloaded > MAX_DOWNLOAD_BYTES) {
-                                    throw IllegalStateException("HLS download reached 500 MB limit.")
+                                if (rawBytes != null && rawBytes.isNotEmpty()) {
+                                    if (aesKeyBytes != null) {
+                                        decryptAes128Segment(rawBytes, aesKeyBytes, keyIvHex, mediaSequence + segIndex)
+                                    } else {
+                                        rawBytes
+                                    }
+                                } else {
+                                    null
                                 }
                             }
-                        }
+                        }.awaitAll()
                     }
-                    val estimatedTotal = if (index > 0) {
-                        (totalDownloaded.toDouble() / (index + 1) * segmentUrls.size).toLong()
+
+                    for (data in batchResults) {
+                        if (data != null && data.isNotEmpty()) {
+                            output.write(data)
+                            totalDownloaded += data.size
+                            if (totalDownloaded > MAX_DOWNLOAD_BYTES) {
+                                throw IllegalStateException("HLS download reached 500 MB limit.")
+                            }
+                        }
+                        completedSegments++
+                    }
+                    val estimatedTotal = if (completedSegments > 0) {
+                        (totalDownloaded.toDouble() / completedSegments * segmentUrls.size).toLong()
                     } else -1L
                     onProgress(totalDownloaded, estimatedTotal)
+                    startIdx = endIdx
                 }
                 output.flush()
             }
@@ -1022,8 +1064,8 @@ class VideoDownloadEngine(private val context: Context) {
             val id = "img_${UUID.randomUUID().toString().take(8)}"
             val safeFile = createConfinedFile("$id.$ext")
             FileInputStream(sourceFile).use { input ->
-                FileOutputStream(safeFile).use { output ->
-                    input.copyTo(output, bufferSize = 16 * 1024)
+                BufferedOutputStream(FileOutputStream(safeFile), 64 * 1024).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
                     output.flush()
                 }
             }

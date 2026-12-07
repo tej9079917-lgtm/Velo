@@ -17,6 +17,7 @@ import android.provider.OpenableColumns
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.LruCache
 import android.webkit.WebView
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withScale
@@ -44,8 +45,34 @@ import kotlin.math.min
  */
 class PdfEngine(private val context: Context) {
 
-    private val pdfDir = File(context.filesDir, "velo_pdfs").apply { mkdirs() }
-    private val exportedImagesDir = File(context.filesDir, "velo_pdf_images").apply { mkdirs() }
+    private val pdfDir: File by lazy { File(context.filesDir, "velo_pdfs").apply { mkdirs() } }
+    private val exportedImagesDir: File by lazy { File(context.filesDir, "velo_pdf_images").apply { mkdirs() } }
+
+    private val pageBitmapCache: LruCache<String, Bitmap> = run {
+        val maxKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 12L)
+            .toInt()
+            .coerceIn(4 * 1024, 16 * 1024)
+        object : LruCache<String, Bitmap>(maxKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
+
+    private val invertPaint: Paint by lazy {
+        Paint().apply {
+            colorFilter = ColorMatrixColorFilter(
+                ColorMatrix(
+                    floatArrayOf(
+                        -1f, 0f, 0f, 0f, 255f,
+                        0f, -1f, 0f, 0f, 255f,
+                        0f, 0f, -1f, 0f, 255f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+    }
 
     suspend fun listSavedPdfs(): List<PdfDocumentItem> = withContext(Dispatchers.IO) {
         val files = pdfDir.listFiles { f -> f.isFile && f.name.endsWith(".pdf", ignoreCase = true) }
@@ -78,12 +105,16 @@ class PdfEngine(private val context: Context) {
     ): Bitmap? = withContext(Dispatchers.IO) {
         val file = File(filePath)
         if (!file.exists() || !isAllowedReadablePdf(file)) return@withContext null
+        val safeScale = scale.coerceIn(0.6f, 2.8f)
+        val cacheKey = "$filePath|$pageIndex|${(safeScale * 100).toInt()}|$invertColors"
+        synchronized(pageBitmapCache) {
+            pageBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+        }
         try {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
                     if (pageIndex !in 0 until renderer.pageCount) return@withContext null
                     renderer.openPage(pageIndex).use { page ->
-                        val safeScale = scale.coerceIn(0.6f, 2.8f)
                         val targetW = (page.width * safeScale).toInt().coerceIn(360, 2200)
                         val targetH = (page.height * safeScale).toInt().coerceIn(480, 3200)
                         val bitmap = createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
@@ -91,27 +122,19 @@ class PdfEngine(private val context: Context) {
                         canvas.drawColor(Color.WHITE)
                         page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                        if (invertColors) {
+                        val finalBmp = if (invertColors) {
                             val inverted = createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                             val invCanvas = Canvas(inverted)
-                            val paint = Paint().apply {
-                                colorFilter = ColorMatrixColorFilter(
-                                    ColorMatrix(
-                                        floatArrayOf(
-                                            -1f, 0f, 0f, 0f, 255f,
-                                            0f, -1f, 0f, 0f, 255f,
-                                            0f, 0f, -1f, 0f, 255f,
-                                            0f, 0f, 0f, 1f, 0f
-                                        )
-                                    )
-                                )
-                            }
-                            invCanvas.drawBitmap(bitmap, 0f, 0f, paint)
+                            invCanvas.drawBitmap(bitmap, 0f, 0f, invertPaint)
                             bitmap.recycle()
                             inverted
                         } else {
                             bitmap
                         }
+                        synchronized(pageBitmapCache) {
+                            pageBitmapCache.put(cacheKey, finalBmp)
+                        }
+                        finalBmp
                     }
                 }
             }
@@ -163,7 +186,7 @@ class PdfEngine(private val context: Context) {
                 val outFile = createConfinedPdfFile(cleanTitle)
                 FileInputStream(sourceFile).use { input ->
                     FileOutputStream(outFile).use { output ->
-                        input.copyTo(output, bufferSize = 16 * 1024)
+                        input.copyTo(output, bufferSize = 64 * 1024)
                         output.flush()
                     }
                 }
@@ -539,7 +562,7 @@ class PdfEngine(private val context: Context) {
             try {
                 FileInputStream(source).use { input ->
                     context.contentResolver.openOutputStream(destinationUri)?.use { output ->
-                        input.copyTo(output, bufferSize = 16 * 1024)
+                        input.copyTo(output, bufferSize = 64 * 1024)
                         output.flush()
                     } ?: return@withContext Result.failure(IllegalStateException("Could not open destination URI."))
                 }
@@ -550,6 +573,9 @@ class PdfEngine(private val context: Context) {
         }
 
     fun deletePdf(filePath: String): Boolean {
+        synchronized(pageBitmapCache) {
+            pageBitmapCache.evictAll()
+        }
         return try {
             val file = File(filePath)
             val baseCanonical = pdfDir.canonicalPath + File.separator

@@ -1639,7 +1639,7 @@ private fun MusicVisualizerStage(
             val barWidth = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(4f)
             for (i in 0 until barCount) {
                 val amp = if (isPlaying) {
-                    0.22f + 0.72f * abs(sin(phase + i * 0.55f)).toFloat()
+                    0.22f + 0.72f * abs(sin(phase + i * 0.55f))
                 } else {
                     0.16f
                 }

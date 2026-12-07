@@ -25,10 +25,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -218,7 +218,7 @@ fun ImageViewerSheet(
                     onClick = { rotationDegrees = (rotationDegrees + 90f) % 360f },
                     modifier = Modifier.size(48.dp).testTag("image_viewer_rotate_button")
                 ) {
-                    Icon(Icons.Default.RotateRight, contentDescription = "Rotate image", tint = Color.White)
+                    Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate image", tint = Color.White)
                 }
                 IconButton(
                     onClick = {

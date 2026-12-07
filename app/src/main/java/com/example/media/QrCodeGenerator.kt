@@ -1,14 +1,15 @@
 package com.example.media
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
+import android.util.LruCache
 import androidx.core.graphics.createBitmap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure-Kotlin offline ISO/IEC 18004 QR Code (Model 2, Byte Mode, ECC-L, Versions 1..10) generator.
- * Renders crisp high-contrast Bitmaps for instant URL sharing and PNG export with zero external dependencies.
+ * Optimized with direct IntArray pixel buffer rasterization, cached Reed-Solomon generator polynomials,
+ * and an in-memory Bitmap LruCache for instant repeated URL rendering.
  */
 object QrCodeGenerator {
 
@@ -21,7 +22,7 @@ object QrCodeGenerator {
         val alignments: IntArray
     )
 
-    private val VERSION_SPECS = listOf(
+    private val VERSION_SPECS = arrayOf(
         VersionSpec(1, 21, 26, 7, 1, intArrayOf()),
         VersionSpec(2, 25, 44, 10, 1, intArrayOf(6, 18)),
         VersionSpec(3, 29, 70, 15, 1, intArrayOf(6, 22)),
@@ -36,6 +37,8 @@ object QrCodeGenerator {
 
     private val GF_EXP = IntArray(512)
     private val GF_LOG = IntArray(256)
+    private val rsGeneratorCache = ConcurrentHashMap<Int, IntArray>(12)
+    private val bitmapCache = object : LruCache<String, Bitmap>(24) {}
 
     init {
         var x = 1
@@ -54,17 +57,19 @@ object QrCodeGenerator {
     }
 
     private fun rsGenerator(degree: Int): IntArray {
-        var poly = intArrayOf(1)
-        for (i in 0 until degree) {
-            val next = IntArray(poly.size + 1)
-            val root = GF_EXP[i]
-            for (j in poly.indices) {
-                next[j] = next[j] xor poly[j]
-                next[j + 1] = next[j + 1] xor gfMul(poly[j], root)
+        return rsGeneratorCache.getOrPut(degree) {
+            var poly = intArrayOf(1)
+            for (i in 0 until degree) {
+                val next = IntArray(poly.size + 1)
+                val root = GF_EXP[i]
+                for (j in poly.indices) {
+                    next[j] = next[j] xor poly[j]
+                    next[j + 1] = next[j + 1] xor gfMul(poly[j], root)
+                }
+                poly = next
             }
-            poly = next
+            poly
         }
-        return poly
     }
 
     private fun rsRemainder(data: IntArray, ecLen: Int): IntArray {
@@ -72,7 +77,7 @@ object QrCodeGenerator {
         val rem = IntArray(ecLen)
         for (b in data) {
             val factor = b xor rem[0]
-            for (j in 0 until ecLen - 1) rem[j] = rem[j + 1]
+            System.arraycopy(rem, 1, rem, 0, ecLen - 1)
             rem[ecLen - 1] = 0
             if (factor != 0) {
                 for (j in 0 until ecLen) {
@@ -90,27 +95,40 @@ object QrCodeGenerator {
         foregroundColor: Int = Color.BLACK,
         backgroundColor: Int = Color.WHITE
     ): Bitmap? {
+        val cacheKey = "$content|$pixelSize|$quietZoneModules|$foregroundColor|$backgroundColor"
+        synchronized(bitmapCache) {
+            bitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return it }
+        }
+
         val matrix = encodeMatrix(content) ?: return null
         val n = matrix.size
         val totalModules = n + quietZoneModules * 2
         val modulePx = (pixelSize / totalModules).coerceAtLeast(4)
         val outSize = totalModules * modulePx
-        val bmp = createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        canvas.drawColor(backgroundColor)
-        val paint = Paint().apply {
-            color = foregroundColor
-            style = Paint.Style.FILL
-            isAntiAlias = false
-        }
+
+        val pixels = IntArray(outSize * outSize)
+        pixels.fill(backgroundColor)
         for (r in 0 until n) {
+            val row = matrix[r]
+            val yStart = (r + quietZoneModules) * modulePx
             for (c in 0 until n) {
-                if (matrix[r][c]) {
-                    val left = ((c + quietZoneModules) * modulePx).toFloat()
-                    val top = ((r + quietZoneModules) * modulePx).toFloat()
-                    canvas.drawRect(left, top, left + modulePx, top + modulePx, paint)
+                if (row[c]) {
+                    val xStart = (c + quietZoneModules) * modulePx
+                    for (dy in 0 until modulePx) {
+                        val rowOffset = (yStart + dy) * outSize + xStart
+                        for (dx in 0 until modulePx) {
+                            pixels[rowOffset + dx] = foregroundColor
+                        }
+                    }
                 }
             }
+        }
+
+        val bmp = createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(pixels, 0, outSize, 0, 0, outSize, outSize)
+
+        synchronized(bitmapCache) {
+            bitmapCache.put(cacheKey, bmp)
         }
         return bmp
     }
@@ -127,55 +145,69 @@ object QrCodeGenerator {
         } ?: return null
 
         val dataCap = spec.totalCodewords - spec.ecPerBlock * spec.numBlocks
-        val bits = ArrayList<Int>(dataCap * 8)
+        val totalDataBits = dataCap * 8
+        val bits = IntArray(totalDataBits)
+        var bitCount = 0
+
         fun pushBits(value: Int, count: Int) {
-            for (i in count - 1 downTo 0) bits.add((value ushr i) and 1)
+            for (i in count - 1 downTo 0) {
+                if (bitCount < totalDataBits) {
+                    bits[bitCount++] = (value ushr i) and 1
+                }
+            }
         }
         // Byte mode indicator (0100)
         pushBits(0x4, 4)
         pushBits(rawBytes.size, if (spec.version < 10) 8 else 16)
         for (b in rawBytes) pushBits(b.toInt() and 0xFF, 8)
         // Terminator up to 4 zero bits
-        val term = (dataCap * 8 - bits.size).coerceAtMost(4)
-        repeat(term) { bits.add(0) }
-        while (bits.size % 8 != 0) bits.add(0)
+        val term = (totalDataBits - bitCount).coerceAtMost(4)
+        bitCount += term
+        while (bitCount % 8 != 0) bitCount++
         val padBytes = intArrayOf(0xEC, 0x11)
         var padIdx = 0
-        while (bits.size < dataCap * 8) {
-            pushBits(padBytes[padIdx % 2], 8)
+        while (bitCount < totalDataBits) {
+            pushBits(padBytes[padIdx and 1], 8)
             padIdx++
         }
 
         val dataBytes = IntArray(dataCap) { i ->
-            var v = 0
-            for (b in 0 until 8) v = (v shl 1) or bits[i * 8 + b]
-            v
+            val base = i shl 3
+            (bits[base] shl 7) or
+                (bits[base + 1] shl 6) or
+                (bits[base + 2] shl 5) or
+                (bits[base + 3] shl 4) or
+                (bits[base + 4] shl 3) or
+                (bits[base + 5] shl 2) or
+                (bits[base + 6] shl 1) or
+                bits[base + 7]
         }
 
         // Split blocks & interleave
         val shortLen = dataCap / spec.numBlocks
         val longCount = dataCap % spec.numBlocks
         val shortCount = spec.numBlocks - longCount
-        val dataBlocks = ArrayList<IntArray>(spec.numBlocks)
-        val ecBlocks = ArrayList<IntArray>(spec.numBlocks)
+        val dataBlocks = Array(spec.numBlocks) { IntArray(0) }
+        val ecBlocks = Array(spec.numBlocks) { IntArray(0) }
         var offset = 0
         for (b in 0 until spec.numBlocks) {
             val len = shortLen + if (b >= shortCount) 1 else 0
             val slice = dataBytes.copyOfRange(offset, offset + len)
             offset += len
-            dataBlocks.add(slice)
-            ecBlocks.add(rsRemainder(slice, spec.ecPerBlock))
+            dataBlocks[b] = slice
+            ecBlocks[b] = rsRemainder(slice, spec.ecPerBlock)
         }
 
-        val finalCodewords = ArrayList<Int>(spec.totalCodewords)
+        val finalCodewords = IntArray(spec.totalCodewords)
+        var cwIdx = 0
         val maxDataLen = shortLen + if (longCount > 0) 1 else 0
         for (i in 0 until maxDataLen) {
             for (blk in dataBlocks) {
-                if (i < blk.size) finalCodewords.add(blk[i])
+                if (i < blk.size) finalCodewords[cwIdx++] = blk[i]
             }
         }
         for (i in 0 until spec.ecPerBlock) {
-            for (ec in ecBlocks) finalCodewords.add(ec[i])
+            for (ec in ecBlocks) finalCodewords[cwIdx++] = ec[i]
         }
 
         val size = spec.size
@@ -209,8 +241,9 @@ object QrCodeGenerator {
 
         // Timing patterns
         for (i in 8 until size - 8) {
-            setFunc(6, i, i % 2 == 0)
-            setFunc(i, 6, i % 2 == 0)
+            val dark = (i and 1) == 0
+            setFunc(6, i, dark)
+            setFunc(i, 6, dark)
         }
 
         // Alignment patterns
@@ -254,11 +287,8 @@ object QrCodeGenerator {
             }
         }
 
-        // Zigzag data placement
-        val bitStream = ArrayList<Boolean>(finalCodewords.size * 8)
-        for (cw in finalCodewords) {
-            for (b in 7 downTo 0) bitStream.add(((cw ushr b) and 1) != 0)
-        }
+        // Zigzag data placement directly from packed codewords
+        val totalStreamBits = finalCodewords.size * 8
         var bitIdx = 0
         var col = size - 1
         var upward = true
@@ -269,9 +299,16 @@ object QrCodeGenerator {
                 for (dc in 0..1) {
                     val c = col - dc
                     if (!isFunc[r][c]) {
-                        val dark = if (bitIdx < bitStream.size) bitStream[bitIdx++] else false
+                        val dark = if (bitIdx < totalStreamBits) {
+                            val cw = finalCodewords[bitIdx ushr 3]
+                            val shift = 7 - (bitIdx and 7)
+                            bitIdx++
+                            ((cw ushr shift) and 1) != 0
+                        } else {
+                            false
+                        }
                         // Mask 0: (r + c) % 2 == 0
-                        modules[r][c] = dark xor ((r + c) % 2 == 0)
+                        modules[r][c] = dark xor (((r + c) and 1) == 0)
                     }
                 }
             }
@@ -281,14 +318,11 @@ object QrCodeGenerator {
 
         // Format info for ECC-L (01) + Mask 0 (000) => 5-bit data 0b01000 => 15-bit BCH + XOR 0x5412 = 0x77C4
         val fmt = 0x77C4
-        val fmtCoords1 = arrayOf(
-            8 to 0, 8 to 1, 8 to 2, 8 to 3, 8 to 4, 8 to 5, 8 to 7, 8 to 8,
-            7 to 8, 5 to 8, 4 to 8, 3 to 8, 2 to 8, 1 to 8, 0 to 8
-        )
+        val fmtRows = intArrayOf(8, 8, 8, 8, 8, 8, 8, 8, 7, 5, 4, 3, 2, 1, 0)
+        val fmtCols = intArrayOf(0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8)
         for (i in 0 until 15) {
             val bit = ((fmt ushr (14 - i)) and 1) != 0
-            val (r1, c1) = fmtCoords1[i]
-            modules[r1][c1] = bit
+            modules[fmtRows[i]][fmtCols[i]] = bit
             if (i < 8) {
                 modules[size - 1 - i][8] = bit
             } else {

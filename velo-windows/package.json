@@ -9,7 +9,10 @@
     "start": "electron .",
     "build:win": "electron-builder --win --x64",
     "build:installer": "electron-builder --win nsis --x64",
-    "build:portable": "electron-builder --win portable --x64"
+    "build:portable": "electron-builder --win portable --x64",
+    "rust:check": "cargo clippy --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --workspace",
+    "rust:build": "cargo tauri build"
   },
   "dependencies": {},
   "devDependencies": {

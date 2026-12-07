@@ -19,10 +19,14 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.Keep
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withScale
 import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 data class TabWebCallbacks(
@@ -67,10 +71,43 @@ class WebViewTabManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val currentHosts = ConcurrentHashMap<String, String>()
+    private val lastActiveAt = ConcurrentHashMap<String, Long>()
     private val httpBypassUrls = ConcurrentHashMap.newKeySet<String>()
     private val mutedTabIds = ConcurrentHashMap.newKeySet<String>()
     private val tabZoomLevels = ConcurrentHashMap<String, Int>()
     private val tabUserAgents = ConcurrentHashMap<String, UserAgentMode>()
+
+    private val pendingLogs = ConcurrentLinkedQueue<NetworkRequestLog>()
+    private val pendingBlockedEvents = ConcurrentLinkedQueue<Pair<String, String>>()
+    private val pendingVideoEvents = ConcurrentLinkedQueue<Pair<String, DetectedVideoMedia>>()
+    private val flushScheduled = AtomicBoolean(false)
+
+    private val flushTelemetryRunnable: Runnable = Runnable {
+        flushScheduled.set(false)
+        var processed = 0
+        while (processed < 64) {
+            val log = pendingLogs.poll() ?: break
+            callbacks.onNetworkRequestLogged(log)
+            processed++
+        }
+        while (true) {
+            val blocked = pendingBlockedEvents.poll() ?: break
+            callbacks.onTrackerBlocked(blocked.first, blocked.second)
+        }
+        while (true) {
+            val video = pendingVideoEvents.poll() ?: break
+            callbacks.onVideoDetected(video.first, video.second)
+        }
+        if (pendingLogs.isNotEmpty() && flushScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed(flushTelemetryRunnable, TELEMETRY_BATCH_MS)
+        }
+    }
+
+    private fun scheduleTelemetryFlush() {
+        if (flushScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed(flushTelemetryRunnable, TELEMETRY_BATCH_MS)
+        }
+    }
 
     @Volatile
     var adBlockEnabled: Boolean = true
@@ -88,9 +125,73 @@ class WebViewTabManager(
     var focusBlocklist: Set<String> = emptySet()
 
     @SuppressLint("SetJavaScriptEnabled")
-    fun getOrCreateWebView(tab: BrowserTab): WebView {
-        return webViews.getOrPut(tab.id) {
-            createConfiguredWebView(tab)
+    fun getOrCreateWebView(tab: BrowserTab, autoLoadIfHibernated: Boolean = true): WebView {
+        lastActiveAt[tab.id] = System.currentTimeMillis()
+        val existing = webViews[tab.id]
+        if (existing != null) return existing
+        val created = createConfiguredWebView(tab)
+        val previous = webViews.putIfAbsent(tab.id, created)
+        if (previous != null) {
+            created.destroy()
+            return previous
+        }
+        if (autoLoadIfHibernated &&
+            (tab.url.startsWith("http://", ignoreCase = true) || tab.url.startsWith("https://", ignoreCase = true))
+        ) {
+            currentHosts[tab.id] = tab.url.toUri().host.orEmpty()
+            created.loadUrl(tab.url)
+        }
+        return created
+    }
+
+    /**
+     * Pauses background WebViews to reduce CPU/battery usage and hibernates oldest inactive
+     * non-pinned WebViews beyond MAX_LIVE_WEBVIEWS while keeping their tab metadata intact.
+     */
+    fun syncTabLifecycle(
+        visibleTabIds: Set<String>,
+        protectedTabIds: Set<String>
+    ) {
+        val now = System.currentTimeMillis()
+        visibleTabIds.forEach { id -> lastActiveAt[id] = now }
+
+        webViews.forEach { (tabId, wv) ->
+            if (tabId in visibleTabIds) {
+                wv.onResume()
+            } else if (tabId !in protectedTabIds) {
+                wv.onPause()
+            }
+        }
+
+        if (webViews.size > MAX_LIVE_WEBVIEWS) {
+            val candidates = webViews.keys
+                .filter { it !in visibleTabIds && it !in protectedTabIds }
+                .sortedBy { lastActiveAt[it] ?: 0L }
+            val excess = webViews.size - MAX_LIVE_WEBVIEWS
+            candidates.take(excess).forEach { evictId ->
+                hibernateTab(evictId)
+            }
+        }
+    }
+
+    private fun hibernateTab(tabId: String) {
+        webViews.remove(tabId)?.let { wv ->
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.onPause()
+            wv.destroy()
+        }
+        lastActiveAt.remove(tabId)
+    }
+
+    fun pauseForAppBackground(keepAudioAlive: Boolean) {
+        if (keepAudioAlive) return
+        webViews.values.forEach { it.onPause() }
+    }
+
+    fun resumeVisibleTabs(visibleTabIds: Set<String>) {
+        visibleTabIds.forEach { id ->
+            webViews[id]?.onResume()
         }
     }
 
@@ -294,8 +395,8 @@ class WebViewTabManager(
                     val reqHost = request.url?.host.orEmpty()
                     val resType = classifyResourceType(reqUrl)
 
-                    mainHandler.post {
-                        callbacks.onNetworkRequestLogged(
+                    if (pendingLogs.size < 180) {
+                        pendingLogs.offer(
                             NetworkRequestLog(
                                 tabId = tab.id,
                                 host = reqHost.ifBlank { "unknown" },
@@ -305,14 +406,15 @@ class WebViewTabManager(
                                 reason = decision.reason
                             )
                         )
-                        if (decision.blocked) {
-                            callbacks.onTrackerBlocked(tab.id, reqHost)
-                        } else {
-                            detectVideoFromRequestUrl(reqUrl, tab.title)?.let { media ->
-                                callbacks.onVideoDetected(tab.id, media)
-                            }
+                    }
+                    if (decision.blocked) {
+                        pendingBlockedEvents.offer(tab.id to reqHost)
+                    } else {
+                        detectVideoFromRequestUrl(reqUrl, tab.title)?.let { media ->
+                            pendingVideoEvents.offer(tab.id to media)
                         }
                     }
+                    scheduleTelemetryFlush()
 
                     return if (decision.blocked) {
                         AdBlockerEngine.createEmptyBlockedResponse()
@@ -348,7 +450,6 @@ class WebViewTabManager(
                             view.settings.textZoom = desiredZoom
                         }
                         scanPageForVideos(tab.id)
-                        scanPageForImages(tab.id)
                     }
                     callbacks.onPageFinished(
                         tab.id,
@@ -378,7 +479,7 @@ class WebViewTabManager(
             callbacks.onFocusDistractionBlocked(tab.id, host)
             return false
         }
-        val wv = getOrCreateWebView(tab)
+        val wv = getOrCreateWebView(tab, autoLoadIfHibernated = false)
         if (bypassHttpsCheck) {
             httpBypassUrls.add(url)
         }
@@ -397,7 +498,7 @@ class WebViewTabManager(
     }
 
     fun loadOfflineHtml(tab: BrowserTab, baseUrl: String, html: String) {
-        val wv = getOrCreateWebView(tab)
+        val wv = getOrCreateWebView(tab, autoLoadIfHibernated = false)
         currentHosts[tab.id] = baseUrl.toUri().host.orEmpty()
         wv.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
     }
@@ -478,7 +579,7 @@ class WebViewTabManager(
                 val width = wv.width.coerceAtLeast(360)
                 if (!fullPage) {
                     val height = wv.height.coerceAtLeast(360)
-                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    val bmp = createBitmap(width, height)
                     val canvas = android.graphics.Canvas(bmp)
                     canvas.drawColor(android.graphics.Color.WHITE)
                     canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
@@ -491,16 +592,15 @@ class WebViewTabManager(
                     val scale = if (width > 1200) 1200f / width.toFloat() else 1f
                     val outW = (width * scale).toInt().coerceAtLeast(320)
                     val outH = (cappedHeight * scale).toInt().coerceAtLeast(320)
-                    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    val bmp = createBitmap(outW, outH)
                     val canvas = android.graphics.Canvas(bmp)
                     canvas.drawColor(android.graphics.Color.WHITE)
                     val origScrollX = wv.scrollX
                     val origScrollY = wv.scrollY
-                    canvas.save()
-                    canvas.scale(scale, scale)
-                    wv.scrollTo(0, 0)
-                    wv.draw(canvas)
-                    canvas.restore()
+                    canvas.withScale(x = scale, y = scale) {
+                        wv.scrollTo(0, 0)
+                        wv.draw(this)
+                    }
                     wv.scrollTo(origScrollX, origScrollY)
                     onCaptured(bmp)
                 }
@@ -1132,6 +1232,7 @@ class WebViewTabManager(
             wv.destroy()
         }
         currentHosts.remove(tabId)
+        lastActiveAt.remove(tabId)
         mutedTabIds.remove(tabId)
         tabZoomLevels.remove(tabId)
         tabUserAgents.remove(tabId)
@@ -1145,9 +1246,14 @@ class WebViewTabManager(
     }
 
     fun destroyAll() {
+        mainHandler.removeCallbacks(flushTelemetryRunnable)
+        pendingLogs.clear()
+        pendingBlockedEvents.clear()
+        pendingVideoEvents.clear()
         val keys = webViews.keys.toList()
         keys.forEach { destroyTab(it, wasPrivate = false) }
         currentHosts.clear()
+        lastActiveAt.clear()
         httpBypassUrls.clear()
     }
 
@@ -1170,6 +1276,8 @@ class WebViewTabManager(
     companion object {
         private const val BLOB_BRIDGE_NAME = "VeloBlobBridge"
         private const val MAX_BRIDGE_CHARS = 40 * 1024 * 1024
+        private const val MAX_LIVE_WEBVIEWS = 6
+        private const val TELEMETRY_BATCH_MS = 60L
         private val DIRECT_DOWNLOAD_EXTENSIONS = mapOf(
             ".pdf" to "application/pdf",
             ".zip" to "application/zip",

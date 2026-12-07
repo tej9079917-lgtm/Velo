@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -65,7 +66,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OfflinePin
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -422,6 +422,41 @@ fun BrowserMainScreen(
         webViewManager.applyDarkPagesToAll(settings.darkWebPagesEnabled)
     }
 
+    // Pause background WebViews & hibernate inactive non-pinned tabs (>6) to lower RAM & battery drain
+    LaunchedEffect(primaryTab.id, secondaryTab?.id, tabs.size, backgroundAudioActive) {
+        val visibleIds = buildSet {
+            add(primaryTab.id)
+            secondaryTab?.id?.let { add(it) }
+        }
+        val protectedIds = buildSet {
+            tabs.forEach { t ->
+                if (t.isPinned || t.autoRefreshSec > 0) add(t.id)
+            }
+            if (backgroundAudioActive) {
+                add(activeTab.id)
+            }
+        }
+        webViewManager.syncTabLifecycle(visibleTabIds = visibleIds, protectedTabIds = protectedIds)
+    }
+
+    DisposableEffect(lifecycleOwner, webViewManager, backgroundAudioActive) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> webViewManager.pauseForAppBackground(keepAudioAlive = backgroundAudioActive)
+                Lifecycle.Event.ON_RESUME -> {
+                    val visibleIds = buildSet {
+                        add(viewModel.primaryTab.value.id)
+                        viewModel.secondaryTab.value?.id?.let { add(it) }
+                    }
+                    webViewManager.resumeVisibleTabs(visibleIds)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(webViewManager) {
         onDispose { webViewManager.destroyAll() }
     }
@@ -761,7 +796,7 @@ fun BrowserMainScreen(
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Duplicate Tab") },
-                                        leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                         onClick = {
                                             showNavBarContextMenu = false
                                             viewModel.duplicateTab(activeTab.id) { dupTab, url ->
@@ -1095,7 +1130,7 @@ fun BrowserMainScreen(
                                         )
                                         if (appService.mode == WebAppIntegrationMode.HYBRID_NATIVE) {
                                             Icon(
-                                                imageVector = Icons.Default.OpenInNew,
+                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                                 contentDescription = "Hybrid HD app",
                                                 tint = dotColor.copy(alpha = 0.85f),
                                                 modifier = Modifier.size(12.dp)
