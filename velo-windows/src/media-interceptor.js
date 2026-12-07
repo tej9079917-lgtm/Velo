@@ -5,25 +5,29 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL, pathToFileURL } = require('url');
 
-const STREAM_EXT_RE = /\.(m3u8|mp4|m4v|webm|mkv|mov|mp3|m4a|aac|ogg)(\?|$)/i;
-const STREAM_URL_HINT_RE = /(playlist\.m3u8|master\.m3u8|index\.m3u8|chunklist.*\.m3u8|manifest\.m3u8|mime=video|videoplayback)/i;
-const IGNORE_SEGMENT_RE = /\.(ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|css|js|woff2?|json)(\?|$)/i;
+const STREAM_EXT_RE = /\.(m3u8|mpd|mp4|m4v|m4p|mov|qt|mkv|webm|avi|wmv|asf|mpg|mpeg|m2v|mts|m2ts|vob|mxf|flv|f4v|swf|3gp|3g2|ogv|rm|amv|yuv|mp3|m4a|aac|ogg|wav|flac|opus)(\?|$)/i;
+const STREAM_URL_HINT_RE = /(playlist\.m3u8|master\.m3u8|index\.m3u8|chunklist.*\.m3u8|manifest\.m3u8|manifest\.mpd|mime=video|videoplayback)/i;
+const IGNORE_SEGMENT_RE = /\.(m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|css|js|woff2?|json)(\?|$)/i;
 
 const STREAM_MIME_PREFIXES = [
   'application/vnd.apple.mpegurl',
   'application/x-mpegurl',
   'audio/mpegurl',
   'application/mpegurl',
-  'video/mp4',
-  'video/webm',
-  'video/quicktime',
-  'video/x-matroska',
-  'video/x-flv',
+  'application/dash+xml',
+  'application/mxf',
+  'application/vnd.rn-realmedia',
+  'application/x-shockwave-flash',
+  'application/vnd.ms-asf',
+  'video/',
   'audio/mpeg',
   'audio/mp4',
   'audio/aac',
   'audio/webm',
-  'audio/ogg'
+  'audio/ogg',
+  'audio/wav',
+  'audio/flac',
+  'audio/opus'
 ];
 
 function isM3u8UrlOrMime(url, mime) {
@@ -39,11 +43,30 @@ function isM3u8UrlOrMime(url, mime) {
 function classifyStreamFormat(url, mime) {
   if (isM3u8UrlOrMime(url, mime)) return 'm3u8';
   const m = String(mime || '').toLowerCase();
-  const u = String(url || '').toLowerCase();
-  if (m.includes('webm') || /\.webm(\?|$)/i.test(u)) return 'webm';
-  if (m.includes('matroska') || /\.mkv(\?|$)/i.test(u)) return 'mkv';
-  if (m.includes('quicktime') || /\.mov(\?|$)/i.test(u)) return 'mov';
-  if (m.startsWith('audio/') || /\.(mp3|m4a|aac|ogg)(\?|$)/i.test(u)) return 'audio';
+  const u = String(url || '').toLowerCase().split('?')[0].split('#')[0];
+  const extMatch = u.match(/\.([a-z0-9]{2,5})$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '';
+  const videoExts = new Set([
+    'mp4', 'm4v', 'm4p', 'mov', 'qt', 'mkv', 'webm', 'avi',
+    'wmv', 'asf', 'mpg', 'mpeg', 'm2v', 'mts', 'm2ts', 'ts', 'vob',
+    'mxf', 'flv', 'f4v', 'swf', '3gp', '3g2', 'ogv', 'rm', 'amv', 'yuv', 'mpd'
+  ]);
+  if (ext && videoExts.has(ext)) return ext;
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('matroska')) return 'mkv';
+  if (m.includes('quicktime')) return 'mov';
+  if (m.includes('x-msvideo') || m.includes('video/avi')) return 'avi';
+  if (m.includes('wmv')) return 'wmv';
+  if (m.includes('asf')) return 'asf';
+  if (m.includes('mp2t')) return 'ts';
+  if (m.includes('video/mpeg')) return 'mpeg';
+  if (m.includes('mxf')) return 'mxf';
+  if (m.includes('flv')) return 'flv';
+  if (m.includes('3gpp2')) return '3g2';
+  if (m.includes('3gpp')) return '3gp';
+  if (m.includes('video/ogg')) return 'ogv';
+  if (m.includes('realmedia')) return 'rm';
+  if (m.startsWith('audio/') || /\.(mp3|m4a|aac|ogg|wav|flac|opus)$/i.test(u)) return 'audio';
   return 'mp4';
 }
 

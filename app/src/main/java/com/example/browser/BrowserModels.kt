@@ -227,7 +227,8 @@ data class DownloadedMediaItem(
             val pathLower = localPath.lowercase()
             return when {
                 lowerMime == "application/pdf" || fmt == "PDF" || pathLower.endsWith(".pdf") -> DownloadFileFilter.PDF
-                lowerMime.startsWith("video/") || fmt in setOf("MP4", "WEBM", "MKV", "MOV", "M4V", "3GP", "TS", "HLS", "HLS/TS", "HLS/MP4", "VIDEO") -> DownloadFileFilter.VIDEO
+                com.example.media.VideoFormatRegistry.isVideoSource(localPath, mimeType) ||
+                    com.example.media.VideoFormatRegistry.isVideoFormatBadge(fmt) -> DownloadFileFilter.VIDEO
                 lowerMime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "SVG", "IMAGE") -> DownloadFileFilter.IMAGE
                 else -> DownloadFileFilter.OTHER
             }

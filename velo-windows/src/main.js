@@ -153,20 +153,35 @@ function uniqueDestPath(dir, filename) {
   return candidate;
 }
 
+const ALL_VIDEO_EXTENSIONS = [
+  'mp4', 'm4v', 'm4p', 'mov', 'qt', 'mkv', 'webm', 'avi',
+  'wmv', 'asf', 'mpg', 'mpeg', 'm2v', 'mts', 'm2ts', 'ts', 'vob',
+  'mxf', 'flv', 'f4v', 'swf', '3gp', '3g2', 'ogv', 'rm', 'amv', 'yuv',
+  'm3u8', 'mpd'
+];
+const ALL_VIDEO_EXT_RE = new RegExp(`\\.(${ALL_VIDEO_EXTENSIONS.join('|')})$`, 'i');
+
 function classifyMediaType(filePathOrMime) {
   const lower = String(filePathOrMime || '').toLowerCase();
   if (lower.includes('pdf') || lower.endsWith('.pdf')) return 'pdf';
   if (
     lower.startsWith('video/') ||
-    /\.(mp4|webm|mkv|mov|avi|m4v|ts)$/.test(lower)
+    lower === 'application/mxf' ||
+    lower === 'application/vnd.rn-realmedia' ||
+    lower === 'application/x-shockwave-flash' ||
+    lower === 'application/vnd.ms-asf' ||
+    lower === 'application/vnd.apple.mpegurl' ||
+    lower === 'application/x-mpegurl' ||
+    lower === 'application/dash+xml' ||
+    ALL_VIDEO_EXT_RE.test(lower)
   ) return 'video';
   if (
     lower.startsWith('audio/') ||
-    /\.(mp3|wav|ogg|m4a|flac|aac)$/.test(lower)
+    /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/.test(lower)
   ) return 'audio';
   if (
     lower.startsWith('image/') ||
-    /\.(jpg|jpeg|png|webp|gif|bmp|svg)$/.test(lower)
+    /\.(jpg|jpeg|png|webp|gif|bmp|svg|avif)$/.test(lower)
   ) return 'image';
   return 'file';
 }
@@ -176,14 +191,41 @@ function mimeFromExt(filePath) {
   const map = {
     '.pdf': 'application/pdf',
     '.mp4': 'video/mp4',
-    '.ts': 'video/mp2t',
-    '.webm': 'video/webm',
-    '.mkv': 'video/x-matroska',
+    '.m4v': 'video/x-m4v',
+    '.m4p': 'video/mp4',
     '.mov': 'video/quicktime',
+    '.qt': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.webm': 'video/webm',
+    '.avi': 'video/x-msvideo',
+    '.wmv': 'video/x-ms-wmv',
+    '.asf': 'video/x-ms-asf',
+    '.mpg': 'video/mpeg',
+    '.mpeg': 'video/mpeg',
+    '.m2v': 'video/mpeg',
+    '.mts': 'video/mp2t',
+    '.m2ts': 'video/mp2t',
+    '.ts': 'video/mp2t',
+    '.vob': 'video/mpeg',
+    '.mxf': 'application/mxf',
+    '.flv': 'video/x-flv',
+    '.f4v': 'video/x-f4v',
+    '.swf': 'application/x-shockwave-flash',
+    '.3gp': 'video/3gpp',
+    '.3g2': 'video/3gpp2',
+    '.ogv': 'video/ogg',
+    '.rm': 'application/vnd.rn-realmedia',
+    '.amv': 'video/x-amv',
+    '.yuv': 'video/x-raw-yuv',
+    '.m3u8': 'application/vnd.apple.mpegurl',
+    '.mpd': 'application/dash+xml',
     '.mp3': 'audio/mpeg',
     '.wav': 'audio/wav',
     '.ogg': 'audio/ogg',
     '.m4a': 'audio/mp4',
+    '.flac': 'audio/flac',
+    '.aac': 'audio/aac',
+    '.opus': 'audio/opus',
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
     '.png': 'image/png',
@@ -1256,10 +1298,16 @@ ipcMain.handle('pdf:print-webview', async (_event, { webContentsId, title }) => 
 ipcMain.handle('files:pick', async (_event, { kind, multiple }) => {
   const filtersByKind = {
     pdf: [{ name: 'PDF Documents', extensions: ['pdf'] }],
-    video: [{ name: 'Videos', extensions: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v'] }],
-    audio: [{ name: 'Audio Files', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac'] }],
-    image: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'] }],
-    media: [{ name: 'Videos, Images, PDFs & Audio', extensions: ['mp4', 'webm', 'mkv', 'mov', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'ogg', 'm4a'] }]
+    video: [
+      { name: 'All Supported Videos (MP4, MOV, MKV, WebM, AVI, WMV, MPEG/TS, MXF, FLV, 3GP, OGV, RM, AMV, YUV)', extensions: [...ALL_VIDEO_EXTENSIONS, 'ogg'] },
+      { name: 'All Files', extensions: ['*'] }
+    ],
+    audio: [{ name: 'Audio Files', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'opus'] }],
+    image: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'] }],
+    media: [
+      { name: 'Videos, Images, PDFs & Audio', extensions: [...ALL_VIDEO_EXTENSIONS, 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'] },
+      { name: 'All Files', extensions: ['*'] }
+    ]
   };
   const properties = ['openFile'];
   if (multiple) properties.push('multiSelections');
@@ -1278,6 +1326,61 @@ ipcMain.handle('files:pick', async (_event, { kind, multiple }) => {
     mediaType: classifyMediaType(fp),
     byteSize: fs.statSync(fp).size
   }));
+});
+
+ipcMain.handle('media:read-raw-yuv', async (_event, fileUrlOrPath) => {
+  const raw = String(fileUrlOrPath || '').trim();
+  const resolved = raw.startsWith('file://') ? new URL(raw) : raw;
+  const stat = fs.statSync(resolved);
+  const maxBytes = 128 * 1024 * 1024;
+  const readLen = Math.min(stat.size, maxBytes);
+  const fd = fs.openSync(resolved, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(readLen);
+    fs.readSync(fd, buf, 0, readLen, 0);
+    return {
+      byteLength: stat.size,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+ipcMain.handle('media:transcode-compat', async (_event, fileUrlOrPath) => {
+  const { execFile } = require('child_process');
+  const raw = String(fileUrlOrPath || '').trim();
+  if (!raw) return { ok: false, reason: 'Empty source path.' };
+  let localPath = raw;
+  if (raw.startsWith('file://')) {
+    const { fileURLToPath } = require('url');
+    localPath = fileURLToPath(raw);
+  }
+  if (!fs.existsSync(localPath)) return { ok: false, reason: 'File not found on disk.' };
+
+  const outDir = path.join(os.tmpdir(), 'velo-compat-cache');
+  fs.mkdirSync(outDir, { recursive: true });
+  const hash = crypto.createHash('sha1').update(`${localPath}:${fs.statSync(localPath).mtimeMs}`).digest('hex').slice(0, 16);
+  const outFile = path.join(outDir, `velo_${hash}.mp4`);
+  if (fs.existsSync(outFile) && fs.statSync(outFile).size > 1024) {
+    return { ok: true, fileUrl: pathToFileURL(outFile).href, filePath: outFile };
+  }
+
+  return new Promise((resolve) => {
+    const args = [
+      '-y', '-i', localPath,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-movflags', '+faststart',
+      outFile
+    ];
+    execFile('ffmpeg', args, { timeout: 120000, windowsHide: true }, (err) => {
+      if (err || !fs.existsSync(outFile)) {
+        resolve({ ok: false, reason: 'FFmpeg not found on Windows PATH or transcode failed.' });
+      } else {
+        resolve({ ok: true, fileUrl: pathToFileURL(outFile).href, filePath: outFile });
+      }
+    });
+  });
 });
 
 ipcMain.handle('pdf:images-to-pdf', async (_event, { filePaths, outputName }) => {
@@ -2168,7 +2271,7 @@ ipcMain.handle('vault:hide-dialog', async () => {
     filters: [
       {
         name: 'All Vault Media (Video, Image, PDF, Audio)',
-        extensions: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'ogg', 'm4a']
+        extensions: [...ALL_VIDEO_EXTENSIONS, 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac']
       },
       { name: 'All Files', extensions: ['*'] }
     ]

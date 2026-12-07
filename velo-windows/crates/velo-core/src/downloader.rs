@@ -373,18 +373,49 @@ pub fn infer_format_and_mime(url: &str, content_type: &str) -> (String, String, 
     if path.ends_with(".m3u8") || ct.contains("mpegurl") {
         return ("HLS".into(), "application/vnd.apple.mpegurl".into(), "mp4".into());
     }
-    if path.ends_with(".mp4") || ct == "video/mp4" {
-        return ("MP4".into(), "video/mp4".into(), "mp4".into());
+    if path.ends_with(".mpd") || ct == "application/dash+xml" {
+        return ("DASH".into(), "application/dash+xml".into(), "mpd".into());
     }
-    if path.ends_with(".webm") || ct == "video/webm" {
-        return ("WEBM".into(), "video/webm".into(), "webm".into());
+
+    let video_ext_table: [(&str, &str, &str, &str); 28] = [
+        (".mp4", "MP4", "video/mp4", "mp4"),
+        (".m4v", "M4V", "video/x-m4v", "m4v"),
+        (".m4p", "M4P", "video/mp4", "m4p"),
+        (".mov", "MOV", "video/quicktime", "mov"),
+        (".qt", "QT", "video/quicktime", "qt"),
+        (".mkv", "MKV", "video/x-matroska", "mkv"),
+        (".webm", "WEBM", "video/webm", "webm"),
+        (".avi", "AVI", "video/x-msvideo", "avi"),
+        (".wmv", "WMV", "video/x-ms-wmv", "wmv"),
+        (".asf", "ASF", "video/x-ms-asf", "asf"),
+        (".mpg", "MPG", "video/mpeg", "mpg"),
+        (".mpeg", "MPEG", "video/mpeg", "mpeg"),
+        (".m2v", "M2V", "video/mpeg", "m2v"),
+        (".mts", "MTS", "video/mp2t", "mts"),
+        (".m2ts", "M2TS", "video/mp2t", "m2ts"),
+        (".ts", "TS", "video/mp2t", "ts"),
+        (".vob", "VOB", "video/mpeg", "vob"),
+        (".mxf", "MXF", "application/mxf", "mxf"),
+        (".flv", "FLV", "video/x-flv", "flv"),
+        (".f4v", "F4V", "video/x-f4v", "f4v"),
+        (".swf", "SWF", "application/x-shockwave-flash", "swf"),
+        (".3gp", "3GP", "video/3gpp", "3gp"),
+        (".3g2", "3G2", "video/3gpp2", "3g2"),
+        (".ogv", "OGV", "video/ogg", "ogv"),
+        (".rm", "RM", "application/vnd.rn-realmedia", "rm"),
+        (".amv", "AMV", "video/x-amv", "amv"),
+        (".yuv", "YUV", "video/x-raw-yuv", "yuv"),
+        (".ogg", "OGG", "audio/ogg", "ogg"),
+    ];
+    for (suffix, label, mime, ext) in video_ext_table {
+        if path.ends_with(suffix) {
+            if suffix == ".ogg" && ct.starts_with("video/") {
+                return ("OGV".into(), "video/ogg".into(), "ogv".into());
+            }
+            return (label.into(), mime.into(), ext.into());
+        }
     }
-    if path.ends_with(".mkv") || ct == "video/x-matroska" {
-        return ("MKV".into(), "video/x-matroska".into(), "mkv".into());
-    }
-    if path.ends_with(".mov") || ct == "video/quicktime" {
-        return ("MOV".into(), "video/quicktime".into(), "mov".into());
-    }
+
     if path.ends_with(".mp3") || ct == "audio/mpeg" {
         return ("MP3".into(), "audio/mpeg".into(), "mp3".into());
     }
@@ -397,11 +428,35 @@ pub fn infer_format_and_mime(url: &str, content_type: &str) -> (String, String, 
     if path.ends_with(".wav") || ct == "audio/wav" {
         return ("WAV".into(), "audio/wav".into(), "wav".into());
     }
-    if path.ends_with(".ogg") || ct == "audio/ogg" {
+    if path.ends_with(".aac") || ct == "audio/aac" {
+        return ("AAC".into(), "audio/aac".into(), "aac".into());
+    }
+    if path.ends_with(".opus") || ct == "audio/opus" {
+        return ("OPUS".into(), "audio/opus".into(), "opus".into());
+    }
+    if ct == "audio/ogg" {
         return ("OGG".into(), "audio/ogg".into(), "ogg".into());
     }
     if path.ends_with(".pdf") || ct == "application/pdf" {
         return ("PDF".into(), "application/pdf".into(), "pdf".into());
+    }
+    match ct.as_str() {
+        "video/mp4" => return ("MP4".into(), ct, "mp4".into()),
+        "video/webm" => return ("WEBM".into(), ct, "webm".into()),
+        "video/x-matroska" => return ("MKV".into(), ct, "mkv".into()),
+        "video/quicktime" => return ("MOV".into(), ct, "mov".into()),
+        "video/x-msvideo" => return ("AVI".into(), ct, "avi".into()),
+        "video/x-ms-wmv" => return ("WMV".into(), ct, "wmv".into()),
+        "video/x-ms-asf" => return ("ASF".into(), ct, "asf".into()),
+        "video/mp2t" => return ("TS".into(), ct, "ts".into()),
+        "video/mpeg" => return ("MPEG".into(), ct, "mpeg".into()),
+        "application/mxf" => return ("MXF".into(), ct, "mxf".into()),
+        "video/x-flv" => return ("FLV".into(), ct, "flv".into()),
+        "video/3gpp" => return ("3GP".into(), ct, "3gp".into()),
+        "video/3gpp2" => return ("3G2".into(), ct, "3g2".into()),
+        "video/ogg" => return ("OGV".into(), ct, "ogv".into()),
+        "application/vnd.rn-realmedia" => return ("RM".into(), ct, "rm".into()),
+        _ => {}
     }
     if ct.starts_with("video/") {
         return ("VIDEO".into(), ct, "mp4".into());
@@ -569,5 +624,15 @@ mod tests {
     #[test]
     fn sanitizes_windows_forbidden_filename_chars() {
         assert_eq!(sanitize_file_name("video: 1080p*<test>?.mp4"), "video_ 1080p__test__.mp4");
+    }
+
+    #[test]
+    fn infers_all_extended_video_containers() {
+        assert_eq!(infer_format_and_mime("https://ex.com/clip.m2ts", "").0, "M2TS");
+        assert_eq!(infer_format_and_mime("https://ex.com/broadcast.mxf", "").1, "application/mxf");
+        assert_eq!(infer_format_and_mime("https://ex.com/raw_720p.yuv", "").0, "YUV");
+        assert_eq!(infer_format_and_mime("https://ex.com/movie.wmv", "").1, "video/x-ms-wmv");
+        assert_eq!(infer_format_and_mime("https://ex.com/legacy.rm", "").0, "RM");
+        assert_eq!(infer_format_and_mime("https://ex.com/clip.amv", "").0, "AMV");
     }
 }

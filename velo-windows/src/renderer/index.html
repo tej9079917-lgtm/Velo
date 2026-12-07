@@ -337,6 +337,7 @@
           </div>
           <div class="header-actions">
             <button id="btn-player-pick" class="small-btn">+ Open Media</button>
+            <button id="btn-player-panel-formats" class="small-btn" title="Supported Video Containers & Live Codecs">Formats</button>
             <button id="btn-player-panel-sub" class="small-btn">Subtitles</button>
             <button id="btn-player-panel-eq" class="small-btn">EQ &amp; Boost</button>
             <button id="btn-player-panel-queue" class="small-btn">Queue (<span id="player-queue-count">0</span>)</button>
@@ -347,9 +348,10 @@
           </div>
         </div>
         <div class="modal-body player-body">
-          <!-- Interactive Stage (Dropzone + Video + Music Visualizer + Captions + HUD) -->
+          <!-- Interactive Stage (Dropzone + Video + Raw YUV Canvas + Music Visualizer + Captions + HUD) -->
           <div id="pro-player-stage" class="pro-stage">
             <video id="velo-video-el" class="pro-video-el" playsinline crossorigin="anonymous"></video>
+            <canvas id="raw-yuv-canvas" class="pro-video-el hidden"></canvas>
             <div id="music-stage-overlay" class="music-stage hidden">
               <canvas id="music-visualizer-canvas" width="640" height="150"></canvas>
               <div id="music-stage-title" class="music-stage-title">No Audio Loaded</div>
@@ -504,6 +506,34 @@
               <button class="small-btn sleep-opt-btn" data-sleep-min="60">60 min</button>
               <button class="small-btn sleep-opt-btn" data-sleep-min="-1">End of Track</button>
             </div>
+          </div>
+
+          <!-- Drawer 5: Supported Video Containers, Live Codecs & Raw YUV Settings -->
+          <div id="panel-player-formats" class="pro-drawer hidden">
+            <div class="inline-row space-between">
+              <strong>Supported Video Containers &amp; Codecs (All 14 Families / 29 Extensions)</strong>
+              <span id="player-active-format-badge" class="pip-time-text">Ready</span>
+            </div>
+            <div id="raw-yuv-controls" class="inline-row hidden" style="margin-top:8px; padding:6px 8px; border-radius:8px; background:rgba(56,189,248,0.12);">
+              <strong>Raw YUV420p:</strong>
+              <select id="yuv-res-select" class="select-input">
+                <option value="176x144">176&times;144 (QCIF)</option>
+                <option value="320x240">320&times;240 (QVGA)</option>
+                <option value="352x288">352&times;288 (CIF)</option>
+                <option value="640x480" selected>640&times;480 (VGA)</option>
+                <option value="1280x720">1280&times;720 (720p)</option>
+                <option value="1920x1080">1920&times;1080 (1080p)</option>
+              </select>
+              <select id="yuv-fps-select" class="select-input">
+                <option value="15">15 fps</option>
+                <option value="24">24 fps</option>
+                <option value="25">25 fps</option>
+                <option value="30" selected>30 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+            </div>
+            <div id="player-codecs-grid" style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px;"></div>
+            <div id="player-containers-list" style="margin-top:8px; max-height:150px; overflow-y:auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:6px;"></div>
           </div>
         </div>
       </div>

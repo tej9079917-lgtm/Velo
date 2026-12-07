@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('velo', {
   saveVideoSnapshot: (payload) => ipcRenderer.invoke('media:save-snapshot', payload),
   pickSubtitleFile: () => ipcRenderer.invoke('media:pick-subtitle'),
   readTextFile: (filePath) => ipcRenderer.invoke('media:read-text-file', filePath),
+  readRawYuvFile: (filePath) => ipcRenderer.invoke('media:read-raw-yuv', filePath),
+  transcodeCompatVideo: (filePath) => ipcRenderer.invoke('media:transcode-compat', filePath),
 
   // PDF, Screenshot, QR, Notes & Site Data Tools
   printWebviewToPdf: (payload) => ipcRenderer.invoke('pdf:print-webview', payload),

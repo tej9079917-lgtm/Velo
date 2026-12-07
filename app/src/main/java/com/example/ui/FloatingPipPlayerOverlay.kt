@@ -1,9 +1,5 @@
 package com.example.ui
 
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.view.Surface
 import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,8 +53,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.net.toUri
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.browser.VideoPlayerRequest
+import com.example.media.VeloExoPlayerFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlin.math.roundToInt
@@ -70,9 +70,9 @@ enum class PipRemoteCommand {
 }
 
 /**
- * Draggable in-app Floating Picture-in-Picture mini-player shown when minimizing the Pro Player
- * or switching tabs while watching a video. Seamlessly expands back to full Pro Player or hands
- * off into Android system PiP mode.
+ * Draggable in-app Floating Picture-in-Picture mini-player powered by Jetpack Media3 ExoPlayer.
+ * Supports all extended video containers (MP4, MOV, MKV, WebM, AVI, MPEG-TS/VOB, FLV, 3GP, OGV,
+ * HLS, DASH) and seamlessly expands back to full Pro Player or hands off into Android system PiP.
  */
 @Composable
 fun FloatingPipPlayerOverlay(
@@ -95,8 +95,8 @@ fun FloatingPipPlayerOverlay(
     var videoW by remember(request.primarySource) { mutableIntStateOf(16) }
     var videoH by remember(request.primarySource) { mutableIntStateOf(9) }
 
-    val mpRef = remember { mutableStateOf<MediaPlayer?>(null) }
-    val surfaceRef = remember { mutableStateOf<Surface?>(null) }
+    val exoPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+    val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
 
     LaunchedEffect(isPlaying, videoW, videoH) {
         onPlaybackStateChanged(isPlaying, videoW, videoH)
@@ -109,31 +109,26 @@ fun FloatingPipPlayerOverlay(
     // Listen to Android system PiP RemoteAction controls
     LaunchedEffect(pipCommandFlow) {
         pipCommandFlow.collect { cmd ->
-            val mp = mpRef.value ?: return@collect
-            try {
-                when (cmd) {
-                    PipRemoteCommand.TOGGLE_PLAY_PAUSE -> {
-                        if (mp.isPlaying) {
-                            mp.pause()
-                            isPlaying = false
-                        } else {
-                            mp.start()
-                            isPlaying = true
-                        }
-                    }
-                    PipRemoteCommand.REWIND_10 -> {
-                        val next = (mp.currentPosition - 10_000).coerceAtLeast(0)
-                        mp.seekTo(next)
-                        positionMs = next
-                    }
-                    PipRemoteCommand.FORWARD_10 -> {
-                        val max = mp.duration.coerceAtLeast(0)
-                        val next = (mp.currentPosition + 10_000).coerceAtMost(max)
-                        mp.seekTo(next)
-                        positionMs = next
+            val player = exoPlayerRef.value ?: return@collect
+            when (cmd) {
+                PipRemoteCommand.TOGGLE_PLAY_PAUSE -> {
+                    if (player.isPlaying) {
+                        player.pause()
+                    } else {
+                        player.play()
                     }
                 }
-            } catch (_: Exception) {
+                PipRemoteCommand.REWIND_10 -> {
+                    val next = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                    player.seekTo(next)
+                    positionMs = next.toInt()
+                }
+                PipRemoteCommand.FORWARD_10 -> {
+                    val max = player.duration.coerceAtLeast(0L)
+                    val next = (player.currentPosition + 10_000L).coerceAtMost(max)
+                    player.seekTo(next)
+                    positionMs = next.toInt()
+                }
             }
         }
     }
@@ -143,79 +138,67 @@ fun FloatingPipPlayerOverlay(
         if (src.isEmpty()) {
             onDispose { }
         } else {
-            val mp = MediaPlayer()
-            mpRef.value = mp
+            val player = VeloExoPlayerFactory.create(context, isAudioOnly = false)
+            exoPlayerRef.value = player
             isPrepared = false
             isPlaying = false
-            try {
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                if (src.startsWith("content://") || src.startsWith("file://")) {
-                    mp.setDataSource(context, src.toUri())
-                } else {
-                    mp.setDataSource(src)
-                }
-                surfaceRef.value?.let { surf ->
-                    if (surf.isValid) mp.setSurface(surf)
-                }
-                mp.setOnPreparedListener { player ->
-                    isPrepared = true
-                    durationMs = player.duration.coerceAtLeast(0)
-                    if (player.videoWidth > 0 && player.videoHeight > 0) {
-                        videoW = player.videoWidth
-                        videoH = player.videoHeight
-                    }
-                    if (request.initialPositionMs > 0) {
-                        try {
-                            player.seekTo(request.initialPositionMs)
-                        } catch (_: Exception) {
-                        }
-                    }
-                    player.start()
-                    isPlaying = true
-                }
-                mp.setOnVideoSizeChangedListener { _, w, h ->
-                    if (w > 0 && h > 0) {
-                        videoW = w
-                        videoH = h
+
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        isPrepared = true
+                        val dur = player.duration
+                        if (dur > 0L) durationMs = dur.toInt()
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        isPlaying = false
                     }
                 }
-                mp.setOnCompletionListener { isPlaying = false }
-                mp.setOnErrorListener { _, _, _ ->
+
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                }
+
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        videoW = videoSize.width
+                        videoH = videoSize.height
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
                     isPlaying = false
-                    true
                 }
-                mp.prepareAsync()
-            } catch (_: Exception) {
             }
+            player.addListener(listener)
+            textureViewRef.value?.let { player.setVideoTextureView(it) }
+            player.setMediaItem(VeloExoPlayerFactory.buildMediaItem(src))
+            if (request.initialPositionMs > 0) {
+                player.seekTo(request.initialPositionMs.toLong())
+            }
+            player.playWhenReady = true
+            player.prepare()
+
             onDispose {
-                try {
-                    if (mp.isPlaying) mp.stop()
-                    mp.reset()
-                    mp.release()
-                } catch (_: Exception) {
-                }
-                if (mpRef.value === mp) mpRef.value = null
+                player.removeListener(listener)
+                player.clearVideoTextureView(textureViewRef.value)
+                player.release()
+                if (exoPlayerRef.value === player) exoPlayerRef.value = null
             }
         }
     }
 
     LaunchedEffect(isPrepared, isPlaying) {
         while (isPrepared && isPlaying) {
-            try {
-                mpRef.value?.let { positionMs = it.currentPosition.coerceAtLeast(0) }
-            } catch (_: Exception) {
+            exoPlayerRef.value?.let { player ->
+                positionMs = player.currentPosition.coerceAtLeast(0L).toInt()
+                val dur = player.duration
+                if (dur > 0L) durationMs = dur.toInt()
             }
             delay(500L)
         }
     }
 
     if (isInSystemPipMode) {
-        // When Android OS PiP mode is active, fill the entire small system PiP window cleanly!
         Box(
             modifier = modifier
                 .fillMaxSize()
@@ -224,26 +207,14 @@ fun FloatingPipPlayerOverlay(
         ) {
             AndroidView(
                 factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                val surf = Surface(st)
-                                surfaceRef.value = surf
-                                try {
-                                    mpRef.value?.setSurface(surf)
-                                } catch (_: Exception) {
-                                }
-                            }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                try { mpRef.value?.setSurface(null) } catch (_: Exception) {}
-                                surfaceRef.value?.release()
-                                surfaceRef.value = null
-                                return true
-                            }
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                        }
+                    TextureView(ctx).also { tv ->
+                        textureViewRef.value = tv
+                        exoPlayerRef.value?.setVideoTextureView(tv)
                     }
+                },
+                update = { tv ->
+                    textureViewRef.value = tv
+                    exoPlayerRef.value?.setVideoTextureView(tv)
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -283,7 +254,6 @@ fun FloatingPipPlayerOverlay(
                 .testTag("floating_pip_mini_player")
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                // Video viewport
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -294,26 +264,14 @@ fun FloatingPipPlayerOverlay(
                 ) {
                     AndroidView(
                         factory = { ctx ->
-                            TextureView(ctx).apply {
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                        val surf = Surface(st)
-                                        surfaceRef.value = surf
-                                        try {
-                                            mpRef.value?.setSurface(surf)
-                                        } catch (_: Exception) {
-                                        }
-                                    }
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        try { mpRef.value?.setSurface(null) } catch (_: Exception) {}
-                                        surfaceRef.value?.release()
-                                        surfaceRef.value = null
-                                        return true
-                                    }
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                                }
+                            TextureView(ctx).also { tv ->
+                                textureViewRef.value = tv
+                                exoPlayerRef.value?.setVideoTextureView(tv)
                             }
+                        },
+                        update = { tv ->
+                            textureViewRef.value = tv
+                            exoPlayerRef.value?.setVideoTextureView(tv)
                         },
                         modifier = Modifier.fillMaxSize()
                     )
@@ -322,7 +280,6 @@ fun FloatingPipPlayerOverlay(
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
 
-                    // Top floating title & expand/close actions
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -360,7 +317,6 @@ fun FloatingPipPlayerOverlay(
                     }
                 }
 
-                // Thin progress strip
                 if (durationMs > 0) {
                     LinearProgressIndicator(
                         progress = { (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) },
@@ -368,7 +324,6 @@ fun FloatingPipPlayerOverlay(
                     )
                 }
 
-                // Compact transport row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -380,7 +335,7 @@ fun FloatingPipPlayerOverlay(
                         onClick = {
                             val next = (positionMs - 10_000).coerceAtLeast(0)
                             positionMs = next
-                            try { mpRef.value?.seekTo(next) } catch (_: Exception) {}
+                            exoPlayerRef.value?.seekTo(next.toLong())
                         },
                         modifier = Modifier.size(36.dp)
                     ) {
@@ -388,16 +343,8 @@ fun FloatingPipPlayerOverlay(
                     }
                     IconButton(
                         onClick = {
-                            val mp = mpRef.value ?: return@IconButton
-                            try {
-                                if (isPlaying) {
-                                    mp.pause()
-                                    isPlaying = false
-                                } else {
-                                    mp.start()
-                                    isPlaying = true
-                                }
-                            } catch (_: Exception) {}
+                            val player = exoPlayerRef.value ?: return@IconButton
+                            if (isPlaying) player.pause() else player.play()
                         },
                         modifier = Modifier.size(36.dp).testTag("floating_pip_play_pause_button")
                     ) {
@@ -412,7 +359,7 @@ fun FloatingPipPlayerOverlay(
                         onClick = {
                             val next = (positionMs + 10_000).coerceAtMost(durationMs.coerceAtLeast(0))
                             positionMs = next
-                            try { mpRef.value?.seekTo(next) } catch (_: Exception) {}
+                            exoPlayerRef.value?.seekTo(next.toLong())
                         },
                         modifier = Modifier.size(36.dp)
                     ) {

@@ -354,10 +354,239 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     });
   }
 
+  // --- Complete 14 Video Container Families (29 Extensions) & Key Codecs Registry ---
+  const VIDEO_CONTAINERS = [
+    { name: 'MP4', exts: ['.mp4', '.m4v', '.m4p'], engine: 'Native + HW' },
+    { name: 'MOV / QuickTime', exts: ['.mov', '.qt'], engine: 'Native + FFmpeg' },
+    { name: 'MKV / Matroska', exts: ['.mkv'], engine: 'Native + HW' },
+    { name: 'WebM', exts: ['.webm'], engine: 'Native + HW' },
+    { name: 'AVI', exts: ['.avi'], engine: 'Compat / FFmpeg' },
+    { name: 'WMV / ASF', exts: ['.wmv', '.asf'], engine: 'Compat / FFmpeg' },
+    { name: 'MPEG / Transport Streams', exts: ['.mpg', '.mpeg', '.m2v', '.mts', '.m2ts', '.ts', '.vob'], engine: 'Compat / FFmpeg' },
+    { name: 'MXF', exts: ['.mxf'], engine: 'Compat / FFmpeg' },
+    { name: 'FLV / F4V / SWF', exts: ['.flv', '.f4v', '.swf'], engine: 'Compat / FFmpeg' },
+    { name: '3GP / 3G2', exts: ['.3gp', '.3g2'], engine: 'Native + FFmpeg' },
+    { name: 'OGG / OGV', exts: ['.ogg', '.ogv'], engine: 'Native' },
+    { name: 'RM / RealMedia', exts: ['.rm'], engine: 'Compat / FFmpeg' },
+    { name: 'AMV', exts: ['.amv'], engine: 'Compat / FFmpeg' },
+    { name: 'YUV / Raw Video', exts: ['.yuv'], engine: 'Built-in Raw Engine' }
+  ];
+
+  const VIDEO_CODECS = [
+    { name: 'H.264 / AVC', probe: 'video/mp4; codecs="avc1.42E01E"' },
+    { name: 'H.265 / HEVC', probe: 'video/mp4; codecs="hvc1.1.6.L93.B0"' },
+    { name: 'AV1', probe: 'video/mp4; codecs="av01.0.04M.08"' },
+    { name: 'VP8', probe: 'video/webm; codecs="vp8"' },
+    { name: 'VP9', probe: 'video/webm; codecs="vp09.00.10.08"' },
+    { name: 'MPEG-2', probe: 'video/mpeg; codecs="mp2v"' },
+    { name: 'MPEG-4 / DivX', probe: 'video/mp4; codecs="mp4v.20.8"' },
+    { name: 'CineForm', probe: 'video/quicktime; codecs="CFHD"' },
+    { name: 'Apple ProRes', probe: 'video/quicktime; codecs="apcn"' }
+  ];
+
+  const rawYuvCanvas = $('raw-yuv-canvas');
+  const yuvState = {
+    active: false,
+    bytes: null,
+    width: 640,
+    height: 480,
+    fps: 30,
+    frameCount: 0,
+    frameIndex: 0,
+    playing: false,
+    timer: null
+  };
+
+  function isRawYuvName(nameOrUrl) {
+    return /\.yuv(\?|$)/i.test(String(nameOrUrl || ''));
+  }
+
+  function stopRawYuvLoop() {
+    yuvState.playing = false;
+    if (yuvState.timer) {
+      clearTimeout(yuvState.timer);
+      yuvState.timer = null;
+    }
+  }
+
+  function inferYuvDimensions(name, byteLength) {
+    const dimMatch = String(name || '').match(/(\d{3,4})\s*[xX×]\s*(\d{3,4})/);
+    if (dimMatch) {
+      const w = parseInt(dimMatch[1], 10);
+      const h = parseInt(dimMatch[2], 10);
+      if (w >= 64 && h >= 64 && w % 2 === 0 && h % 2 === 0) return { width: w, height: h };
+    }
+    const lower = String(name || '').toLowerCase();
+    if (lower.includes('1080')) return { width: 1920, height: 1080 };
+    if (lower.includes('720')) return { width: 1280, height: 720 };
+    if (lower.includes('vga') || lower.includes('480')) return { width: 640, height: 480 };
+    if (lower.includes('qcif')) return { width: 176, height: 144 };
+    if (lower.includes('cif')) return { width: 352, height: 288 };
+    if (lower.includes('qvga') || lower.includes('240')) return { width: 320, height: 240 };
+    const presets = [[1920, 1080], [1280, 720], [640, 480], [352, 288], [320, 240], [176, 144]];
+    for (const [w, h] of presets) {
+      const fsz = (w * h * 3) / 2;
+      if (byteLength >= fsz && byteLength % fsz === 0) return { width: w, height: h };
+    }
+    return { width: 640, height: 480 };
+  }
+
+  function renderRawYuvFrame(frameIdx) {
+    if (!yuvState.active || !yuvState.bytes || !rawYuvCanvas) return;
+    const w = yuvState.width;
+    const h = yuvState.height;
+    const frameBytes = (w * h * 3) / 2;
+    const safeIdx = Math.max(0, Math.min(frameIdx, Math.max(0, yuvState.frameCount - 1)));
+    const offset = safeIdx * frameBytes;
+    if (offset + w * h > yuvState.bytes.length) return;
+
+    if (rawYuvCanvas.width !== w || rawYuvCanvas.height !== h) {
+      rawYuvCanvas.width = w;
+      rawYuvCanvas.height = h;
+    }
+    const ctx = rawYuvCanvas.getContext('2d');
+    const img = ctx.createImageData(w, h);
+    const out = img.data;
+    const data = yuvState.bytes;
+    const yPlane = w * h;
+    const uvPlane = (w >> 1) * (h >> 1);
+    const uOff = offset + yPlane;
+    const vOff = offset + yPlane + uvPlane;
+    const halfW = w >> 1;
+
+    let p = 0;
+    for (let row = 0; row < h; row++) {
+      const yRow = offset + row * w;
+      const uvRow = (row >> 1) * halfW;
+      for (let col = 0; col < w; col++) {
+        const y = data[yRow + col];
+        const uvIdx = uvRow + (col >> 1);
+        const u = (uOff + uvIdx < data.length ? data[uOff + uvIdx] : 128) - 128;
+        const v = (vOff + uvIdx < data.length ? data[vOff + uvIdx] : 128) - 128;
+        const c = Math.max(0, y - 16);
+        out[p++] = Math.max(0, Math.min(255, (298 * c + 409 * v + 128) >> 8));
+        out[p++] = Math.max(0, Math.min(255, (298 * c - 100 * u - 208 * v + 128) >> 8));
+        out[p++] = Math.max(0, Math.min(255, (298 * c + 516 * u + 128) >> 8));
+        out[p++] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    const curSec = safeIdx / yuvState.fps;
+    const totalSec = yuvState.frameCount / yuvState.fps;
+    $('player-time-current').textContent = fmtTime(curSec);
+    $('player-time-total').textContent = fmtTime(totalSec);
+    if (!pState.seeking && totalSec > 0) {
+      $('player-seek-slider').value = String(Math.round((curSec / totalSec) * 1000));
+    }
+  }
+
+  function scheduleRawYuvTick() {
+    if (!yuvState.active || !yuvState.playing) return;
+    renderRawYuvFrame(yuvState.frameIndex);
+    const speed = Number($('player-speed-select').value) || 1;
+    const delayMs = Math.max(12, Math.round((1000 / yuvState.fps) / speed));
+    yuvState.timer = setTimeout(() => {
+      if (!yuvState.active || !yuvState.playing) return;
+      if (yuvState.frameIndex + 1 < yuvState.frameCount) {
+        yuvState.frameIndex += 1;
+        scheduleRawYuvTick();
+      } else if (pState.repeatMode === 'one' || pState.repeatMode === 'all') {
+        yuvState.frameIndex = 0;
+        scheduleRawYuvTick();
+      } else {
+        yuvState.playing = false;
+        $('btn-player-playpause').textContent = 'Play';
+      }
+    }, delayMs);
+  }
+
+  async function startRawYuvPlayback(item) {
+    stopRawYuvLoop();
+    videoEl.pause();
+    videoEl.removeAttribute('src');
+    videoEl.classList.add('hidden');
+    musicOverlay.classList.add('hidden');
+    if (rawYuvCanvas) rawYuvCanvas.classList.remove('hidden');
+    $('raw-yuv-controls')?.classList.remove('hidden');
+
+    let bytes = null;
+    try {
+      if (item.rawBytes) {
+        bytes = item.rawBytes;
+      } else if (String(item.url || '').startsWith('blob:')) {
+        const res = await fetch(item.url);
+        bytes = new Uint8Array(await res.arrayBuffer());
+      } else if (typeof velo.readRawYuvFile === 'function') {
+        const res = await velo.readRawYuvFile(item.filePath || item.url);
+        bytes = res && res.bytes ? new Uint8Array(res.bytes) : null;
+      }
+    } catch (err) {
+      toast(`Unable to load raw .yuv file: ${err.message}`);
+      return;
+    }
+    if (!bytes || !bytes.length) {
+      toast('Raw .yuv file appears empty.');
+      return;
+    }
+
+    const dims = inferYuvDimensions(item.title, bytes.length);
+    yuvState.active = true;
+    yuvState.bytes = bytes;
+    yuvState.width = dims.width;
+    yuvState.height = dims.height;
+    yuvState.frameIndex = 0;
+    const fsz = (dims.width * dims.height * 3) / 2;
+    yuvState.frameCount = Math.max(1, Math.floor(bytes.length / fsz));
+    const sel = $('yuv-res-select');
+    if (sel) sel.value = `${dims.width}x${dims.height}`;
+    $('player-subtitle').textContent = `YUV Raw (${dims.width}×${dims.height}) • ${yuvState.frameCount} frames • ${yuvState.fps} fps`;
+    $('player-active-format-badge').textContent = `YUV420p ${dims.width}×${dims.height}`;
+    $('btn-player-playpause').textContent = 'Pause';
+    yuvState.playing = true;
+    scheduleRawYuvTick();
+  }
+
+  function renderFormatsDrawer() {
+    const codecsGrid = $('player-codecs-grid');
+    const containersList = $('player-containers-list');
+    if (!codecsGrid || !containersList) return;
+    clearChildren(codecsGrid);
+    clearChildren(containersList);
+
+    for (const c of VIDEO_CODECS) {
+      const res = videoEl.canPlayType(c.probe);
+      const status = res === 'probably' ? 'Native HW/SW' : (res === 'maybe' ? 'Supported' : 'Compat / FFmpeg');
+      const color = res ? '#10b981' : '#94a3b8';
+      codecsGrid.appendChild(el('span', {
+        className: 'small-btn',
+        style: `cursor:default; border-color:${color}; color:${color}; font-size:11px;`,
+        text: `${c.name}: ${status}`
+      }));
+    }
+
+    for (const c of VIDEO_CONTAINERS) {
+      containersList.appendChild(el('div', {
+        className: 'list-card',
+        style: 'padding:6px 8px; flex-direction:column; align-items:flex-start; gap:2px;'
+      }, [
+        el('div', { className: 'list-card-title', style: 'font-size:12px;', text: `${c.name}  (${c.engine})` }),
+        el('div', { className: 'list-card-sub', style: 'font-family:monospace; color:#38bdf8;', text: c.exts.join(' ') })
+      ]));
+    }
+  }
+  renderFormatsDrawer();
+
   function playQueueIndex(idx, startTimeSec = 0) {
     if (idx < 0 || idx >= pState.queue.length) return;
+    stopRawYuvLoop();
+    yuvState.active = false;
+    if (rawYuvCanvas) rawYuvCanvas.classList.add('hidden');
+    $('raw-yuv-controls')?.classList.add('hidden');
+
     pState.currentIndex = idx;
     const item = pState.queue[idx];
+    item._compatTried = false;
     pState.isAudioMode = item.mediaType === 'audio';
     pState.abPointA = null;
     pState.abPointB = null;
@@ -365,8 +594,15 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
 
     $('player-title').textContent = item.title || 'Velo Pro Media Player';
     $('player-subtitle').textContent = `${item.mediaType === 'audio' ? 'Hi-Fi Audio' : 'Video'} • ${item.mimeType || 'Media'} • Track ${idx + 1}/${pState.queue.length}`;
+    $('player-active-format-badge').textContent = (item.title || '').split('.').pop()?.toUpperCase() || 'MEDIA';
     $('music-stage-title').textContent = item.title || 'Audio Track';
     $('mini-music-title').textContent = item.title || 'Audio Track';
+
+    if (!pState.isAudioMode && (isRawYuvName(item.title) || isRawYuvName(item.url))) {
+      renderQueue();
+      startRawYuvPlayback(item);
+      return;
+    }
 
     musicOverlay.classList.toggle('hidden', !pState.isAudioMode);
     videoEl.classList.toggle('hidden', pState.isAudioMode);
@@ -486,6 +722,18 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
 
   // --- Frame Snapshot PNG ---
   async function captureFrameSnapshot() {
+    if (yuvState.active && rawYuvCanvas && rawYuvCanvas.width > 0) {
+      try {
+        const dataUrl = rawYuvCanvas.toDataURL('image/png');
+        const cur = getCurrentItem();
+        const rec = await velo.saveVideoSnapshot({ dataUrl, title: cur ? cur.title : 'velo_yuv_frame' });
+        showHud('Snapshot Saved!');
+        toast(`Saved YUV frame snapshot: ${rec.filename}`);
+      } catch (err) {
+        toast(`Snapshot failed: ${err.message}`);
+      }
+      return;
+    }
     if (pState.isAudioMode || !videoEl.videoWidth || !videoEl.videoHeight) {
       toast('Play a video frame first to capture a snapshot.');
       return;
@@ -536,7 +784,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   }
 
   // --- Drawer Switcher ---
-  const DRAWER_IDS = ['panel-player-eq', 'panel-player-subtitles', 'panel-player-queue', 'panel-player-sleep'];
+  const DRAWER_IDS = ['panel-player-eq', 'panel-player-subtitles', 'panel-player-queue', 'panel-player-sleep', 'panel-player-formats'];
   function toggleDrawer(id) {
     for (const dId of DRAWER_IDS) {
       const node = $(dId);
@@ -603,6 +851,28 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     }
   });
 
+  // Automatic FFmpeg compatibility remux/transcode fallback for legacy/broadcast containers on Windows
+  videoEl.addEventListener('error', async () => {
+    const cur = getCurrentItem();
+    if (!cur || pState.isAudioMode || yuvState.active || cur._compatTried) return;
+    cur._compatTried = true;
+    const srcPath = cur.filePath || cur.url || '';
+    if (srcPath.startsWith('file://') && typeof velo.transcodeCompatVideo === 'function') {
+      showHud('Converting format via FFmpeg...');
+      toast(`Container needs compatibility decoding (${cur.title}). Checking FFmpeg...`);
+      try {
+        const res = await velo.transcodeCompatVideo(srcPath);
+        if (res && res.ok && res.fileUrl) {
+          videoEl.src = res.fileUrl;
+          videoEl.play().catch(() => {});
+          showHud('FFmpeg Compat Ready');
+          return;
+        }
+      } catch {}
+    }
+    toast(`Format "${cur.title}" needs FFmpeg on PATH or external system codec. Open Formats panel for details.`);
+  });
+
   // Stage mouse gestures: click to play/pause, dblclick fullscreen, wheel for volume (right) / brightness (left)
   stageEl.addEventListener('click', (e) => {
     if (pState.locked || e.target === unlockBtn) return;
@@ -657,12 +927,14 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
         $('sub-file-status').textContent = `${name} (${pState.subCues.length} cues)`;
         toast(`Loaded subtitles: ${name}`);
       } else {
-        const isAudio = /\.(mp3|wav|ogg|m4a|flac|aac)$/i.test(name) || String(f.type || '').startsWith('audio/');
+        const isVideoExt = /\.(mp4|m4v|m4p|mov|qt|mkv|webm|avi|wmv|asf|mpg|mpeg|m2v|mts|m2ts|ts|vob|mxf|flv|f4v|swf|3gp|3g2|ogv|rm|amv|yuv|m3u8|mpd)$/i.test(name);
+        const isAudio = !isVideoExt && (/\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(name) || String(f.type || '').startsWith('audio/'));
         const blobUrl = URL.createObjectURL(f);
         mediaAdded.push({
           title: name,
           url: blobUrl,
-          mimeType: f.type || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+          filePath: f.path || '',
+          mimeType: f.type || (isAudio ? 'audio/mpeg' : (isRawYuvName(name) ? 'video/x-raw-yuv' : 'video/mp4')),
           mediaType: isAudio ? 'audio' : 'video'
         });
       }
@@ -677,14 +949,38 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
 
   // Transport & Header Buttons
   $('btn-player-playpause').addEventListener('click', () => {
+    if (yuvState.active) {
+      if (yuvState.playing) {
+        stopRawYuvLoop();
+        $('btn-player-playpause').textContent = 'Play';
+      } else {
+        if (yuvState.frameIndex + 1 >= yuvState.frameCount) yuvState.frameIndex = 0;
+        yuvState.playing = true;
+        $('btn-player-playpause').textContent = 'Pause';
+        scheduleRawYuvTick();
+      }
+      return;
+    }
     if (videoEl.paused) videoEl.play().catch(() => {});
     else videoEl.pause();
   });
   $('btn-player-rew').addEventListener('click', () => {
+    if (yuvState.active) {
+      yuvState.frameIndex = Math.max(0, yuvState.frameIndex - yuvState.fps * 10);
+      renderRawYuvFrame(yuvState.frameIndex);
+      showHud('-10s');
+      return;
+    }
     videoEl.currentTime = Math.max(0, (videoEl.currentTime || 0) - 10);
     showHud('-10s');
   });
   $('btn-player-fwd').addEventListener('click', () => {
+    if (yuvState.active) {
+      yuvState.frameIndex = Math.min(Math.max(0, yuvState.frameCount - 1), yuvState.frameIndex + yuvState.fps * 10);
+      renderRawYuvFrame(yuvState.frameIndex);
+      showHud('+10s');
+      return;
+    }
     const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : Infinity;
     videoEl.currentTime = Math.min(dur, (videoEl.currentTime || 0) + 10);
     showHud('+10s');
@@ -696,6 +992,11 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
 
   $('player-seek-slider').addEventListener('input', () => {
     pState.seeking = true;
+    if (yuvState.active && yuvState.frameCount > 0) {
+      yuvState.frameIndex = Math.round((Number($('player-seek-slider').value) / 1000) * (yuvState.frameCount - 1));
+      renderRawYuvFrame(yuvState.frameIndex);
+      return;
+    }
     const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
     if (dur > 0) {
       videoEl.currentTime = (Number($('player-seek-slider').value) / 1000) * dur;
@@ -781,10 +1082,32 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   });
 
   // Drawer Toggles
+  $('btn-player-panel-formats')?.addEventListener('click', () => { renderFormatsDrawer(); toggleDrawer('panel-player-formats'); });
   $('btn-player-panel-eq').addEventListener('click', () => toggleDrawer('panel-player-eq'));
   $('btn-player-panel-sub').addEventListener('click', () => toggleDrawer('panel-player-subtitles'));
   $('btn-player-panel-queue').addEventListener('click', () => { renderQueue(); toggleDrawer('panel-player-queue'); });
   $('btn-player-panel-sleep').addEventListener('click', () => toggleDrawer('panel-player-sleep'));
+
+  // Raw YUV Resolution & FPS selectors
+  $('yuv-res-select')?.addEventListener('change', (e) => {
+    if (!yuvState.active || !yuvState.bytes) return;
+    const [w, h] = String(e.target.value || '640x480').split('x').map((n) => parseInt(n, 10));
+    if (w > 0 && h > 0) {
+      yuvState.width = w;
+      yuvState.height = h;
+      const fsz = (w * h * 3) / 2;
+      yuvState.frameCount = Math.max(1, Math.floor(yuvState.bytes.length / fsz));
+      yuvState.frameIndex = Math.min(yuvState.frameIndex, yuvState.frameCount - 1);
+      $('player-subtitle').textContent = `YUV Raw (${w}×${h}) • ${yuvState.frameCount} frames • ${yuvState.fps} fps`;
+      renderRawYuvFrame(yuvState.frameIndex);
+    }
+  });
+  $('yuv-fps-select')?.addEventListener('change', (e) => {
+    yuvState.fps = parseInt(e.target.value, 10) || 30;
+    if (yuvState.active) {
+      $('player-subtitle').textContent = `YUV Raw (${yuvState.width}×${yuvState.height}) • ${yuvState.frameCount} frames • ${yuvState.fps} fps`;
+    }
+  });
 
   // EQ Controls
   $('eq-enable-toggle').addEventListener('change', (e) => {
@@ -1038,6 +1361,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
         pState.queue = items.map((f) => ({
           title: f.title || f.filename || f.displayName || 'Velo Media',
           url: f.url || f.fileUrl,
+          filePath: f.filePath || '',
           mimeType: f.mimeType || (f.mediaType === 'audio' ? 'audio/mpeg' : 'video/mp4'),
           mediaType: f.mediaType === 'audio' || String(f.mimeType || '').startsWith('audio/') ? 'audio' : 'video'
         }));
@@ -1049,13 +1373,16 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
       }
     },
     isActivelyPlayingVideo() {
+      if (yuvState.active && yuvState.playing && !$('modal-player').classList.contains('hidden')) return true;
       return !pState.isAudioMode && !videoEl.paused && Boolean(videoEl.src) && !$('modal-player').classList.contains('hidden');
     },
     isBackgroundAudioActive() {
       return pState.backgroundAudioMode;
     },
     pauseAndClose() {
-      if (!pState.backgroundAudioMode) {
+      if (yuvState.active) {
+        stopRawYuvLoop();
+      } else if (!pState.backgroundAudioMode) {
         videoEl.pause();
       }
       syncMiniMusicBar();

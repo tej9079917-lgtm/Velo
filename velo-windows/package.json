@@ -59,54 +59,24 @@
       "artifactName": "VeloBrowser-Portable.exe"
     },
     "fileAssociations": [
-      {
-        "ext": "pdf",
-        "name": "PDF Document",
-        "mimeType": "application/pdf",
-        "role": "Viewer"
-      },
-      {
-        "ext": "mp4",
-        "name": "MP4 Video",
-        "mimeType": "video/mp4",
-        "role": "Viewer"
-      },
-      {
-        "ext": "webm",
-        "name": "WebM Video",
-        "mimeType": "video/webm",
-        "role": "Viewer"
-      },
-      {
-        "ext": "mkv",
-        "name": "MKV Video",
-        "mimeType": "video/x-matroska",
-        "role": "Viewer"
-      },
-      {
-        "ext": "jpg",
-        "name": "JPEG Image",
-        "mimeType": "image/jpeg",
-        "role": "Viewer"
-      },
-      {
-        "ext": "jpeg",
-        "name": "JPEG Image",
-        "mimeType": "image/jpeg",
-        "role": "Viewer"
-      },
-      {
-        "ext": "png",
-        "name": "PNG Image",
-        "mimeType": "image/png",
-        "role": "Viewer"
-      },
-      {
-        "ext": "webp",
-        "name": "WebP Image",
-        "mimeType": "image/webp",
-        "role": "Viewer"
-      }
+      { "ext": "pdf", "name": "PDF Document", "mimeType": "application/pdf", "role": "Viewer" },
+      { "ext": ["mp4", "m4v", "m4p"], "name": "MP4 Video", "mimeType": "video/mp4", "role": "Viewer" },
+      { "ext": ["mov", "qt"], "name": "QuickTime Video", "mimeType": "video/quicktime", "role": "Viewer" },
+      { "ext": "mkv", "name": "Matroska Video", "mimeType": "video/x-matroska", "role": "Viewer" },
+      { "ext": "webm", "name": "WebM Video", "mimeType": "video/webm", "role": "Viewer" },
+      { "ext": "avi", "name": "AVI Video", "mimeType": "video/x-msvideo", "role": "Viewer" },
+      { "ext": ["wmv", "asf"], "name": "Windows Media Video", "mimeType": "video/x-ms-wmv", "role": "Viewer" },
+      { "ext": ["mpg", "mpeg", "m2v", "mts", "m2ts", "ts", "vob"], "name": "MPEG / Transport Stream Video", "mimeType": "video/mp2t", "role": "Viewer" },
+      { "ext": "mxf", "name": "MXF Broadcast Video", "mimeType": "application/mxf", "role": "Viewer" },
+      { "ext": ["flv", "f4v", "swf"], "name": "Flash Video / Media", "mimeType": "video/x-flv", "role": "Viewer" },
+      { "ext": ["3gp", "3g2"], "name": "3GPP Mobile Video", "mimeType": "video/3gpp", "role": "Viewer" },
+      { "ext": ["ogv", "ogg"], "name": "Ogg Video / Media", "mimeType": "video/ogg", "role": "Viewer" },
+      { "ext": "rm", "name": "RealMedia Video", "mimeType": "application/vnd.rn-realmedia", "role": "Viewer" },
+      { "ext": "amv", "name": "AMV Video", "mimeType": "video/x-amv", "role": "Viewer" },
+      { "ext": "yuv", "name": "Raw YUV Video", "mimeType": "video/x-raw-yuv", "role": "Viewer" },
+      { "ext": ["jpg", "jpeg"], "name": "JPEG Image", "mimeType": "image/jpeg", "role": "Viewer" },
+      { "ext": "png", "name": "PNG Image", "mimeType": "image/png", "role": "Viewer" },
+      { "ext": "webp", "name": "WebP Image", "mimeType": "image/webp", "role": "Viewer" }
     ]
   }
 }

@@ -395,6 +395,7 @@ fun PlaylistQueueDialog(
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onAddLocalVideos: () -> Unit,
+    onAddAllFormatVideos: () -> Unit,
     onAddLocalAudio: () -> Unit,
     onAddDownloadedItem: (DownloadedMediaItem) -> Unit,
     onDismiss: () -> Unit
@@ -403,8 +404,10 @@ fun PlaylistQueueDialog(
         downloadedMedia.filter { item ->
             val m = item.mimeType.lowercase()
             val f = item.formatLabel.uppercase()
-            m.startsWith("video/") || m.startsWith("audio/") ||
-                f in setOf("MP4", "WEBM", "MKV", "MOV", "M4V", "HLS", "HLS/TS", "HLS/MP4", "MP3", "M4A", "WAV", "OGG", "FLAC", "AAC")
+            com.example.media.VideoFormatRegistry.isVideoSource(item.localPath, item.mimeType) ||
+                com.example.media.VideoFormatRegistry.isVideoFormatBadge(f) ||
+                m.startsWith("audio/") ||
+                f in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AAC", "OPUS")
         }
     }
 
@@ -450,7 +453,15 @@ fun PlaylistQueueDialog(
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Videos", maxLines = 1)
+                        Text("Gallery", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onAddAllFormatVideos,
+                        modifier = Modifier.weight(1f).testTag("queue_add_all_formats_button")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("All Files", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = onAddLocalAudio,
@@ -662,10 +673,10 @@ fun OpenStreamUrlDialog(
         onDismissRequest = onDismiss,
         title = { Text("Play Network Video / Audio Stream") },
         text = {
-            OutlinedTextField(
+                OutlinedTextField(
                 value = urlInput,
                 onValueChange = { urlInput = it },
-                placeholder = { Text("https://.../video.mp4, .m3u8, or .mp3") },
+                placeholder = { Text("https://.../video.mp4, .mkv, .webm, .m3u8, .mpd, .avi, .ts, .flv") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -685,3 +696,220 @@ fun OpenStreamUrlDialog(
         }
     )
 }
+
+@Composable
+fun FormatsAndCodecsDialog(
+    activeStreamInfo: com.example.media.ActiveMediaStreamInfo?,
+    onDismiss: () -> Unit
+) {
+    val codecProbes = remember { com.example.media.VideoFormatRegistry.deviceCodecProbe }
+    val containers = remember { com.example.media.VideoFormatRegistry.containers }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Supported Video Formats & Codecs") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (activeStreamInfo != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Active Stream (${activeStreamInfo.engineLabel})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = buildString {
+                                    append("Container: ${activeStreamInfo.containerName} (${activeStreamInfo.containerBadge})")
+                                    activeStreamInfo.videoCodec?.let { append("\nVideo Codec: $it") }
+                                    activeStreamInfo.audioCodec?.let { append("\nAudio Codec: $it") }
+                                    activeStreamInfo.resolution?.let { append(" • $it") }
+                                    activeStreamInfo.frameRateFps?.takeIf { it > 1f }?.let {
+                                        append(" @ ${"%.1f".format(it)} fps")
+                                    }
+                                    activeStreamInfo.bitrateKbps?.takeIf { it > 0 }?.let {
+                                        append(" • $it kbps")
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = JetBrainsMonoFontFamily
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Key Video Codecs (Live Device Capability)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                codecProbes.forEach { probe ->
+                    val badgeColor = when (probe.support) {
+                        com.example.media.CodecDeviceSupport.HARDWARE -> ShieldEmerald
+                        com.example.media.CodecDeviceSupport.SOFTWARE -> MaterialTheme.colorScheme.primary
+                        com.example.media.CodecDeviceSupport.CONTAINER_OR_EXTERNAL -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = probe.spec.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = probe.support.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = badgeColor
+                                )
+                            }
+                            Text(
+                                text = probe.spec.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "All 14 Video Container Families (29 Extensions)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                containers.forEach { spec ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = spec.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = spec.engineMode.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = if (spec.engineMode == com.example.media.VideoPlaybackEngineMode.COMPAT_FALLBACK) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        ShieldEmerald
+                                    }
+                                )
+                            }
+                            Text(
+                                text = spec.extensions.joinToString("  ") { ".$it" },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = spec.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
+fun RawYuvConfigDialog(
+    currentPreset: com.example.media.RawYuvPreset,
+    currentFps: Int,
+    onSelectPreset: (com.example.media.RawYuvPreset) -> Unit,
+    onSelectFps: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fpsOptions = listOf(15, 24, 25, 30, 60)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Raw YUV420p Stream Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Uncompressed .yuv files do not store headers. Pick the stream resolution and frame rate:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text("Resolution (I420 / YUV420p)", style = MaterialTheme.typography.labelMedium)
+                com.example.media.RawYuvFrameDecoder.STANDARD_PRESETS.forEach { preset ->
+                    TextButton(
+                        onClick = { onSelectPreset(preset) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = preset.label + if (preset.width == currentPreset.width && preset.height == currentPreset.height) "  (Active)" else "",
+                            fontWeight = if (preset.width == currentPreset.width && preset.height == currentPreset.height) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+                Text("Frame Rate (FPS)", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    fpsOptions.forEach { fps ->
+                        FilterChip(
+                            selected = currentFps == fps,
+                            onClick = { onSelectFps(fps) },
+                            label = { Text("${fps} fps") }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+

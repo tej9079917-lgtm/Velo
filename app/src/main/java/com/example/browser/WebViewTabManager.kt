@@ -870,9 +870,9 @@ class WebViewTabManager(
                     for (var l = 0; l < links.length && results.length < 25; l++) {
                         var href = links[l].href || '';
                         var lowH = href.toLowerCase().split('?')[0].split('#')[0];
-                        if (/\.(mp4|m3u8|webm|mkv|mov|m4v)$/.test(lowH)) {
+                        if (/\.(mp4|m4v|m4p|mov|qt|mkv|webm|avi|wmv|asf|mpg|mpeg|m2v|mts|m2ts|ts|vob|mxf|flv|f4v|swf|3gp|3g2|ogv|rm|amv|yuv|m3u8|mpd)$/.test(lowH)) {
                             pushUrl(href, 'HD', false, false, links[l].textContent || doc.title || '', '');
-                        } else if (/\.(mp3|m4a|aac|wav|ogg|flac)$/.test(lowH)) {
+                        } else if (/\.(mp3|m4a|aac|wav|ogg|flac|opus)$/.test(lowH)) {
                             pushUrl(href, 'Audio', false, true, links[l].textContent || doc.title || '', '');
                         }
                     }
@@ -895,9 +895,9 @@ class WebViewTabManager(
                         for (var k = 0; k < entries.length; k++) {
                             var name = (entries[k] && entries[k].name) ? String(entries[k].name) : '';
                             var low = name.toLowerCase().split('?')[0];
-                            if (low.endsWith('.mp4') || low.endsWith('.m3u8') || low.endsWith('.webm') || low.endsWith('.mkv') || low.endsWith('.mov') || name.toLowerCase().indexOf('mime=video') !== -1) {
+                            if (/\.(mp4|m4v|m4p|mov|qt|mkv|webm|avi|wmv|asf|mpg|mpeg|m2v|mts|m2ts|ts|vob|mxf|flv|f4v|swf|3gp|3g2|ogv|rm|amv|yuv|m3u8|mpd)$/.test(low) || name.toLowerCase().indexOf('mime=video') !== -1) {
                                 pushUrl(name, 'Stream', true, false, document.title || '', '');
-                            } else if (low.endsWith('.mp3') || low.endsWith('.m4a') || low.endsWith('.aac') || low.endsWith('.ogg') || low.endsWith('.wav') || low.endsWith('.flac') || name.toLowerCase().indexOf('mime=audio') !== -1) {
+                            } else if (/\.(mp3|m4a|aac|ogg|wav|flac|opus)$/.test(low) || name.toLowerCase().indexOf('mime=audio') !== -1) {
                                 pushUrl(name, 'Audio', true, true, document.title || '', '');
                             }
                         }
@@ -1126,16 +1126,7 @@ class WebViewTabManager(
         }
         val lower = url.lowercase()
         val path = lower.substringBefore('?').substringBefore('#')
-        val isVideo = path.endsWith(".mp4") ||
-            path.endsWith(".webm") ||
-            path.endsWith(".m3u8") ||
-            path.endsWith(".mkv") ||
-            path.endsWith(".mov") ||
-            path.endsWith(".m4v") ||
-            lower.contains("playlist.m3u8") ||
-            lower.contains("master.m3u8") ||
-            lower.contains("manifest.m3u8") ||
-            lower.contains("mime=video")
+        val isVideo = com.example.media.VideoFormatRegistry.isVideoSource(url)
         val isAudio = !isVideo && (
             path.endsWith(".mp3") ||
                 path.endsWith(".m4a") ||
@@ -1143,6 +1134,7 @@ class WebViewTabManager(
                 path.endsWith(".ogg") ||
                 path.endsWith(".wav") ||
                 path.endsWith(".flac") ||
+                path.endsWith(".opus") ||
                 lower.contains("mime=audio")
             )
         if (!isVideo && !isAudio) return null

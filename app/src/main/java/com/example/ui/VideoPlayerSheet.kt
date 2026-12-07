@@ -1,20 +1,17 @@
 package com.example.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.view.Surface
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -22,6 +19,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -46,12 +44,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
-import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Equalizer
@@ -59,6 +57,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MusicNote
@@ -74,6 +73,8 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,6 +82,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -102,8 +104,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -113,20 +117,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.browser.DownloadedMediaItem
 import com.example.browser.MediaQueueItem
 import com.example.browser.VideoPlayerRequest
+import com.example.media.ActiveMediaStreamInfo
 import com.example.media.AudioDspState
-import com.example.media.EqualizerPreset
+import com.example.media.ExoAudioTrackOption
+import com.example.media.RawYuvFrameDecoder
+import com.example.media.RawYuvPreset
 import com.example.media.SubtitleCue
 import com.example.media.SubtitleParser
 import com.example.media.SubtitleStylePreset
 import com.example.media.VeloAudioDspController
+import com.example.media.VeloExoPlayerFactory
+import com.example.media.VideoFormatRegistry
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -145,13 +164,14 @@ private enum class VideoAspectMode(val label: String) {
 private enum class GestureAxis { NONE, BRIGHTNESS, VOLUME, SEEK }
 
 /**
- * MX Player & VLC-grade Universal Video & Music Player for Android.
- * Supports Velo downloads, web streams, and local device files with swipe gestures (brightness,
- * volume up to 200%, scrub seek), double-tap ±10s, 0.25x-3x speed, aspect/crop/rotation,
- * screen lock, external .SRT/.VTT subtitles, 5-band Equalizer + Bass Boost + 200% Volume Boost,
- * Playlist Queue (shuffle/repeat), Background Audio mode, A-B Repeat loop, Sleep Timer,
- * Frame Snapshot PNG capture, and Floating/System Picture-in-Picture.
+ * MX Player & VLC-grade Universal Video & Music Player for Android powered by Jetpack Media3 ExoPlayer
+ * plus built-in Raw YUV420p frame engine.
+ * Supports all 14 video container families (29 extensions: MP4/M4V/M4P, MOV/QT, MKV, WebM, AVI,
+ * WMV/ASF, MPG/MPEG/M2V/MTS/M2TS/TS/VOB, MXF, FLV/F4V/SWF, 3GP/3G2, OGG/OGV, RM, AMV, YUV)
+ * and device hardware/software decoding for H.264/AVC, H.265/HEVC, AV1, VP8/VP9, MPEG-2,
+ * MPEG-4 Part 2/DivX, CineForm, and ProRes.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayerSheet(
     request: VideoPlayerRequest?,
@@ -201,6 +221,12 @@ fun VideoPlayerSheet(
     val currentTitle = activeQueueItem?.title ?: request?.title.orEmpty().ifBlank { "Velo Media Player" }
     val isAudioOnly = activeQueueItem?.isAudioOnly ?: (request?.isAudioOnly == true)
     val currentVariants = activeQueueItem?.qualityVariants ?: request?.qualityVariants.orEmpty()
+    val isRawYuvMode = remember(activeSource, currentTitle, activeQueueItem?.mimeType) {
+        !isAudioOnly && activeSource.isNotBlank() && (
+            VideoFormatRegistry.isRawYuvSource(activeSource, activeQueueItem?.mimeType) ||
+                VideoFormatRegistry.isRawYuvSource(currentTitle, activeQueueItem?.mimeType)
+            )
+    }
 
     var activeQualityLabel by remember(activeQueueItem?.id) {
         mutableStateOf(currentVariants.firstOrNull()?.first ?: "Auto")
@@ -215,10 +241,41 @@ fun VideoPlayerSheet(
     var videoWidth by remember(activeSource) { mutableIntStateOf(16) }
     var videoHeight by remember(activeSource) { mutableIntStateOf(9) }
 
+    // Live Stream Format & Codec Inspector state
+    var activeStreamInfo by remember(activeSource) {
+        val inferred = if (activeSource.isNotBlank()) {
+            VideoFormatRegistry.inferVideoFormat(currentTitle.ifBlank { activeSource }, activeQueueItem?.mimeType.orEmpty())
+        } else null
+        val containerSpec = VideoFormatRegistry.findContainerByExtension(
+            VideoFormatRegistry.extractExtension(currentTitle.ifBlank { activeSource })
+        )
+        mutableStateOf(
+            if (activeSource.isNotBlank()) {
+                ActiveMediaStreamInfo(
+                    containerName = containerSpec?.name ?: inferred?.first ?: "Media Stream",
+                    containerBadge = inferred?.first ?: containerSpec?.shortBadge ?: "MEDIA",
+                    videoCodec = if (isRawYuvMode) "Uncompressed YUV420p (I420)" else null,
+                    audioCodec = null,
+                    resolution = null,
+                    frameRateFps = null,
+                    bitrateKbps = null,
+                    engineLabel = if (isRawYuvMode) "Raw YUV420p Engine" else "Media3 ExoPlayer"
+                )
+            } else null
+        )
+    }
+
+    // Raw YUV420p engine state
+    val rawYuvDecoderRef = remember { mutableStateOf<RawYuvFrameDecoder?>(null) }
+    var rawYuvBitmap by remember(activeSource) { mutableStateOf<Bitmap?>(null) }
+    var rawYuvPreset by remember(activeSource) { mutableStateOf(RawYuvFrameDecoder.STANDARD_PRESETS[3]) }
+    var rawYuvFps by remember(activeSource) { mutableIntStateOf(30) }
+    var rawYuvFrameIndex by remember(activeSource) { mutableIntStateOf(0) }
+
     // MX/VLC Controls State
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
-    var zoomScale by remember { mutableFloatStateOf(1.0f) }
+    val zoomScale by remember { mutableFloatStateOf(1.0f) }
     var isMuted by remember { mutableStateOf(false) }
     var volumePercent by remember { mutableIntStateOf(100) } // 0..200% (100-200 uses LoudnessEnhancer)
     var brightnessLevel by remember { mutableFloatStateOf(0.75f) }
@@ -226,9 +283,8 @@ fun VideoPlayerSheet(
     var controlsVisible by remember { mutableStateOf(true) }
     var isLandscapeLocked by remember { mutableStateOf(false) }
 
-    // Audio Tracks
-    var audioTracks by remember(activeSource) { mutableStateOf<List<Pair<Int, String>>>(emptyList()) }
-    var selectedAudioTrack by remember(activeSource) { mutableIntStateOf(-1) }
+    // Embedded Audio Tracks (Media3 TrackSelectionOverride)
+    var audioTracks by remember(activeSource) { mutableStateOf<List<ExoAudioTrackOption>>(emptyList()) }
 
     // Equalizer & Boost DSP
     val dspController = remember { VeloAudioDspController() }
@@ -267,9 +323,10 @@ fun VideoPlayerSheet(
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
+    var showFormatsDialog by remember { mutableStateOf(false) }
+    var showRawYuvDialog by remember { mutableStateOf(false) }
 
-    val mediaPlayerRef = remember { mutableStateOf<MediaPlayer?>(null) }
-    val surfaceRef = remember { mutableStateOf<Surface?>(null) }
+    val exoPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
     val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
 
     fun showHud(msg: String) {
@@ -277,15 +334,49 @@ fun VideoPlayerSheet(
         gestureHudTimestamp = System.currentTimeMillis()
     }
 
+    fun seekActivePlayback(targetMs: Int) {
+        val clamped = targetMs.coerceIn(0, durationMs.coerceAtLeast(0))
+        positionMs = clamped
+        if (isRawYuvMode) {
+            val dec = rawYuvDecoderRef.value ?: return
+            val targetFrame = ((clamped / 1000.0) * rawYuvFps).roundToInt()
+                .coerceIn(0, (dec.frameCount - 1).coerceAtLeast(0))
+            rawYuvFrameIndex = targetFrame
+            scope.launch(Dispatchers.Default) {
+                val bmp = dec.decodeFrame(targetFrame)
+                withContext(Dispatchers.Main) {
+                    if (bmp != null) rawYuvBitmap = bmp
+                }
+            }
+        } else {
+            exoPlayerRef.value?.seekTo(clamped.toLong())
+        }
+    }
+
+    fun togglePlayPause() {
+        if (isRawYuvMode) {
+            isPlaying = !isPlaying
+            return
+        }
+        val player = exoPlayerRef.value ?: return
+        if (player.isPlaying) {
+            player.pause()
+            isPlaying = false
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0L)
+            }
+            player.play()
+            isPlaying = true
+        }
+    }
+
     fun applyVolumeAndBoost(pct: Int) {
         val clamped = pct.coerceIn(0, 200)
         volumePercent = clamped
         isMuted = clamped <= 0
         val baseVol = (clamped.coerceAtMost(100) / 100f)
-        try {
-            mediaPlayerRef.value?.setVolume(baseVol, baseVol)
-        } catch (_: Exception) {
-        }
+        exoPlayerRef.value?.volume = baseVol
         val boostPct = clamped.coerceAtLeast(100)
         dspState = dspState.copy(volumeBoostPercent = boostPct)
         dspController.setVolumeBoostPercent(boostPct)
@@ -315,23 +406,25 @@ fun VideoPlayerSheet(
     fun advanceTrack(manual: Boolean): Boolean {
         if (queue.isEmpty()) return false
         if (!manual && repeatMode == RepeatQueueMode.ONE) {
-            try {
-                mediaPlayerRef.value?.seekTo(0)
-                mediaPlayerRef.value?.start()
+            seekActivePlayback(0)
+            if (isRawYuvMode) {
                 isPlaying = true
-                return true
-            } catch (_: Exception) {
+            } else {
+                exoPlayerRef.value?.play()
+                isPlaying = true
             }
+            return true
         }
         if (queue.size <= 1) {
             if (repeatMode == RepeatQueueMode.ALL || repeatMode == RepeatQueueMode.ONE) {
-                try {
-                    mediaPlayerRef.value?.seekTo(0)
-                    mediaPlayerRef.value?.start()
+                seekActivePlayback(0)
+                if (isRawYuvMode) {
                     isPlaying = true
-                    return true
-                } catch (_: Exception) {
+                } else {
+                    exoPlayerRef.value?.play()
+                    isPlaying = true
                 }
+                return true
             }
             return false
         }
@@ -354,8 +447,7 @@ fun VideoPlayerSheet(
 
     fun previousTrack() {
         if (positionMs > 4000) {
-            positionMs = 0
-            try { mediaPlayerRef.value?.seekTo(0) } catch (_: Exception) {}
+            seekActivePlayback(0)
             return
         }
         if (queue.size > 1) {
@@ -364,50 +456,55 @@ fun VideoPlayerSheet(
         }
     }
 
-    // Zero-permission Pickers (single & multi-select videos, audio, subtitles)
+    fun enqueuePickedUris(uris: List<Uri>, forceAudio: Boolean = false) {
+        if (uris.isEmpty()) return
+        val added = uris.map { uri ->
+            val label = resolveUriLabel(uri, if (forceAudio) "Audio Track" else "Local Video")
+            val mime = try { context.contentResolver.getType(uri) } catch (_: Exception) { null }
+            val ext = VideoFormatRegistry.extractExtension(label)
+            val audio = forceAudio || (!VideoFormatRegistry.isVideoSource(label, mime) && ext in VideoFormatRegistry.allAudioExtensions)
+            MediaQueueItem(
+                title = label,
+                source = uri.toString(),
+                isLocalFile = true,
+                isAudioOnly = audio,
+                mimeType = mime.orEmpty()
+            )
+        }
+        if (queue.isEmpty()) {
+            queue = added
+            currentIndex = 0
+            // Notify parent callback for single-file handoff consistency if needed
+            uris.firstOrNull()?.let { firstUri ->
+                val isFirstAudio = added.first().isAudioOnly
+                if (request == null) onSelectLocalUri(firstUri, isFirstAudio)
+            }
+        } else {
+            queue = queue + added
+            onShowNotice("Added ${added.size} file(s) to playlist queue.")
+        }
+    }
+
+    // Zero-permission Pickers: Android Photo Picker + All-Formats SAF Document Picker + Audio + Subtitles
     val multiVideoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(25)
+    ) { uris -> enqueuePickedUris(uris, forceAudio = false) }
+
+    val allFormatsVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            val added = uris.map { uri ->
-                MediaQueueItem(
-                    title = resolveUriLabel(uri, "Local Video"),
-                    source = uri.toString(),
-                    isLocalFile = true,
-                    isAudioOnly = false
-                )
-            }
-            if (queue.isEmpty()) {
-                queue = added
-                currentIndex = 0
-            } else {
-                queue = queue + added
-                onShowNotice("Added ${added.size} video(s) to playlist queue.")
+        uris.forEach { uri ->
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
             }
         }
+        enqueuePickedUris(uris, forceAudio = false)
     }
 
     val multiAudioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            val added = uris.map { uri ->
-                MediaQueueItem(
-                    title = resolveUriLabel(uri, "Audio Track"),
-                    source = uri.toString(),
-                    isLocalFile = true,
-                    isAudioOnly = true
-                )
-            }
-            if (queue.isEmpty()) {
-                queue = added
-                currentIndex = 0
-            } else {
-                queue = queue + added
-                onShowNotice("Added ${added.size} audio track(s) to playlist queue.")
-            }
-        }
-    }
+    ) { uris -> enqueuePickedUris(uris, forceAudio = true) }
 
     val subtitlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -461,7 +558,7 @@ fun VideoPlayerSheet(
                 sleepRemainingSeconds -= 1
             }
             if (sleepRemainingSeconds <= 0 && sleepTimerOption.minutes > 0) {
-                try { mediaPlayerRef.value?.pause() } catch (_: Exception) {}
+                exoPlayerRef.value?.pause()
                 isPlaying = false
                 sleepTimerOption = SleepTimerOption.OFF
                 onShowNotice("Sleep timer finished — playback paused.")
@@ -472,31 +569,10 @@ fun VideoPlayerSheet(
     // Listen to Android system PiP RemoteAction controls
     LaunchedEffect(pipCommandFlow) {
         pipCommandFlow.collect { cmd ->
-            val mp = mediaPlayerRef.value ?: return@collect
-            try {
-                when (cmd) {
-                    PipRemoteCommand.TOGGLE_PLAY_PAUSE -> {
-                        if (mp.isPlaying) {
-                            mp.pause()
-                            isPlaying = false
-                        } else {
-                            mp.start()
-                            isPlaying = true
-                        }
-                    }
-                    PipRemoteCommand.REWIND_10 -> {
-                        val target = (mp.currentPosition - 10_000).coerceAtLeast(0)
-                        mp.seekTo(target)
-                        positionMs = target
-                    }
-                    PipRemoteCommand.FORWARD_10 -> {
-                        val max = mp.duration.coerceAtLeast(0)
-                        val target = (mp.currentPosition + 10_000).coerceAtMost(max)
-                        mp.seekTo(target)
-                        positionMs = target
-                    }
-                }
-            } catch (_: Exception) {
+            when (cmd) {
+                PipRemoteCommand.TOGGLE_PLAY_PAUSE -> togglePlayPause()
+                PipRemoteCommand.REWIND_10 -> seekActivePlayback(positionMs - 10_000)
+                PipRemoteCommand.FORWARD_10 -> seekActivePlayback(positionMs + 10_000)
             }
         }
     }
@@ -520,132 +596,215 @@ fun VideoPlayerSheet(
         }
     }
 
-    // Configure MediaPlayer whenever activeSource changes
-    DisposableEffect(activeSource) {
+    // Engine A: Raw YUV420p uncompressed video playback engine
+    DisposableEffect(activeSource, isRawYuvMode) {
         val src = activeSource.trim()
-        if (src.isEmpty()) {
+        if (!isRawYuvMode || src.isEmpty()) {
             onDispose { }
         } else {
-            val mp = MediaPlayer()
-            mediaPlayerRef.value = mp
             errorMessage = null
             isPrepared = false
             isPlaying = false
-
-            try {
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(
-                            if (isAudioOnly) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_MOVIE
-                        )
-                        .build()
-                )
-                if (src.startsWith("content://") || src.startsWith("file://")) {
-                    mp.setDataSource(context, src.toUri())
-                } else {
-                    mp.setDataSource(src)
-                }
-                surfaceRef.value?.let { surf ->
-                    if (surf.isValid && !isAudioOnly) {
-                        mp.setSurface(surf)
+            rawYuvFrameIndex = 0
+            val job = scope.launch(Dispatchers.IO) {
+                val decoder = RawYuvFrameDecoder.open(context, src, currentTitle)
+                if (decoder == null) {
+                    withContext(Dispatchers.Main) {
+                        errorMessage = "Unable to open raw .yuv file. Ensure it is stored locally on device."
                     }
+                    return@launch
                 }
-                mp.setOnPreparedListener { player ->
+                val firstFrame = decoder.decodeFrame(0)
+                withContext(Dispatchers.Main) {
+                    rawYuvDecoderRef.value = decoder
+                    rawYuvPreset = decoder.preset
+                    videoWidth = decoder.preset.width
+                    videoHeight = decoder.preset.height
+                    durationMs = ((decoder.frameCount.toDouble() / rawYuvFps) * 1000.0).roundToInt().coerceAtLeast(1000)
+                    rawYuvBitmap = firstFrame
+                    activeStreamInfo = ActiveMediaStreamInfo(
+                        containerName = "YUV / Raw Video",
+                        containerBadge = "YUV",
+                        videoCodec = "Uncompressed Planar YUV420p (I420)",
+                        audioCodec = "None (Raw Video)",
+                        resolution = "${decoder.preset.width}×${decoder.preset.height}",
+                        frameRateFps = rawYuvFps.toFloat(),
+                        bitrateKbps = ((decoder.preset.frameByteSize * 8L * rawYuvFps) / 1000L).toInt(),
+                        engineLabel = "Raw YUV420p Engine"
+                    )
                     isPrepared = true
-                    durationMs = player.duration.coerceAtLeast(0)
-                    if (player.videoWidth > 0 && player.videoHeight > 0) {
-                        videoWidth = player.videoWidth
-                        videoHeight = player.videoHeight
-                    }
-                    val baseVol = if (isMuted) 0f else (volumePercent.coerceAtMost(100) / 100f)
-                    player.setVolume(baseVol, baseVol)
-                    val labels = dspController.attach(player.audioSessionId, dspState)
-                    dspState = dspState.copy(bandLabels = labels)
-                    try {
-                        player.playbackParams = PlaybackParams().setSpeed(playbackSpeed)
-                    } catch (_: Exception) {
-                    }
-                    if (positionMs > 0 && positionMs < durationMs) {
-                        try {
-                            player.seekTo(positionMs)
-                        } catch (_: Exception) {
-                        }
-                    }
-                    // Discover embedded audio tracks
-                    try {
-                        val tracks = player.trackInfo.mapIndexedNotNull { idx, info ->
-                            if (info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                                val lang = info.language.orEmpty().ifBlank { "Track ${idx + 1}" }
-                                idx to "Audio (${lang.uppercase()})"
-                            } else null
-                        }
-                        audioTracks = tracks
-                        selectedAudioTrack = tracks.firstOrNull()?.first ?: -1
-                    } catch (_: Exception) {
-                        audioTracks = emptyList()
-                    }
-                    player.start()
                     isPlaying = true
-                    if (backgroundAudioActive) {
-                        onToggleBackgroundAudio(true, currentTitle, if (isAudioOnly) "Velo Music Player" else "Velo Background Audio")
+                }
+            }
+            onDispose {
+                job.cancel()
+                rawYuvDecoderRef.value?.close()
+                rawYuvDecoderRef.value = null
+                rawYuvBitmap = null
+            }
+        }
+    }
+
+    // Raw YUV frame playback loop
+    LaunchedEffect(isRawYuvMode, isPrepared, isPlaying, rawYuvPreset, rawYuvFps, playbackSpeed, abPointAMs, abPointBMs) {
+        if (!isRawYuvMode || !isPrepared || !isPlaying) return@LaunchedEffect
+        val dec = rawYuvDecoderRef.value ?: return@LaunchedEffect
+        durationMs = ((dec.frameCount.toDouble() / rawYuvFps) * 1000.0).roundToInt().coerceAtLeast(1000)
+        while (isPlaying) {
+            val frameDelayMs = ((1000.0 / rawYuvFps) / playbackSpeed.coerceIn(0.25f, 3.0f)).roundToInt().coerceAtLeast(12)
+            val nextBitmap = withContext(Dispatchers.Default) { dec.decodeFrame(rawYuvFrameIndex) }
+            if (nextBitmap != null) {
+                rawYuvBitmap = nextBitmap
+            }
+            val currentMs = ((rawYuvFrameIndex.toDouble() / rawYuvFps) * 1000.0).roundToInt()
+            positionMs = currentMs
+
+            val a = abPointAMs
+            val b = abPointBMs
+            if (a != null && b != null && b > a + 500 && currentMs >= b) {
+                rawYuvFrameIndex = ((a / 1000.0) * rawYuvFps).roundToInt().coerceIn(0, (dec.frameCount - 1).coerceAtLeast(0))
+            } else if (rawYuvFrameIndex + 1 < dec.frameCount) {
+                rawYuvFrameIndex += 1
+            } else if (repeatMode == RepeatQueueMode.ONE || repeatMode == RepeatQueueMode.ALL) {
+                rawYuvFrameIndex = 0
+            } else {
+                isPlaying = false
+                break
+            }
+            delay(frameDelayMs.toLong())
+        }
+    }
+
+    // Engine B: Jetpack Media3 ExoPlayer for all container formats & adaptive streams
+    DisposableEffect(activeSource, isRawYuvMode, isAudioOnly) {
+        val src = activeSource.trim()
+        if (isRawYuvMode || src.isEmpty()) {
+            onDispose { }
+        } else {
+            val player = VeloExoPlayerFactory.create(context, isAudioOnly = isAudioOnly)
+            exoPlayerRef.value = player
+            errorMessage = null
+            isPrepared = false
+            isPlaying = false
+            audioTracks = emptyList()
+
+            val attachDsp: (Int) -> Unit = { sessionId ->
+                if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                    val labels = dspController.attach(sessionId, dspState)
+                    dspState = dspState.copy(bandLabels = labels)
+                }
+            }
+
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    when (playbackState) {
+                        Player.STATE_READY -> {
+                            isPrepared = true
+                            val dur = player.duration
+                            if (dur > 0L) durationMs = dur.toInt()
+                            val baseVol = if (isMuted) 0f else (volumePercent.coerceAtMost(100) / 100f)
+                            player.volume = baseVol
+                            player.playbackParameters = PlaybackParameters(playbackSpeed)
+                            attachDsp(player.audioSessionId)
+                            if (backgroundAudioActive) {
+                                onToggleBackgroundAudio(
+                                    true,
+                                    currentTitle,
+                                    if (isAudioOnly) "Velo Music Player" else "Velo Background Audio"
+                                )
+                            }
+                        }
+                        Player.STATE_ENDED -> {
+                            if (sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
+                                isPlaying = false
+                                sleepTimerOption = SleepTimerOption.OFF
+                                onShowNotice("Sleep timer: paused at end of track.")
+                            } else if (!advanceTrack(manual = false)) {
+                                isPlaying = false
+                            }
+                        }
+                        else -> Unit
                     }
                 }
-                mp.setOnVideoSizeChangedListener { _, w, h ->
-                    if (w > 0 && h > 0) {
-                        videoWidth = w
-                        videoHeight = h
+
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                }
+
+                override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                    attachDsp(audioSessionId)
+                }
+
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        videoWidth = videoSize.width
+                        videoHeight = videoSize.height
                     }
                 }
-                mp.setOnCompletionListener {
-                    if (sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
-                        isPlaying = false
-                        sleepTimerOption = SleepTimerOption.OFF
-                        onShowNotice("Sleep timer: paused at end of track.")
-                    } else if (!advanceTrack(manual = false)) {
-                        isPlaying = false
-                    }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    val (info, audioList) = VeloExoPlayerFactory.inspectTracks(
+                        tracks = tracks,
+                        sourceName = currentTitle.ifBlank { src },
+                        mimeHint = activeQueueItem?.mimeType
+                    )
+                    activeStreamInfo = info
+                    audioTracks = audioList
                 }
-                mp.setOnErrorListener { _, what, extra ->
-                    errorMessage = "Playback error (code $what/$extra). Format or stream may be restricted."
+
+                override fun onPlayerError(error: PlaybackException) {
+                    val containerSpec = VideoFormatRegistry.findContainerByExtension(
+                        VideoFormatRegistry.extractExtension(currentTitle.ifBlank { src })
+                    )
+                    val fmtTag = containerSpec?.name ?: VideoFormatRegistry.extractExtension(currentTitle.ifBlank { src }).uppercase().ifBlank { "Stream" }
+                    errorMessage = "Unable to decode $fmtTag on this device (${error.errorCodeName}). " +
+                        "You can inspect device codec support or open this file in an external player."
                     isPrepared = false
                     isPlaying = false
-                    true
                 }
-                mp.prepareAsync()
+            }
+
+            player.addListener(listener)
+            if (!isAudioOnly) {
+                textureViewRef.value?.let { player.setVideoTextureView(it) }
+            }
+            try {
+                player.setMediaItem(VeloExoPlayerFactory.buildMediaItem(src))
+                if (positionMs > 0) {
+                    player.seekTo(positionMs.toLong())
+                }
+                player.playWhenReady = true
+                player.prepare()
             } catch (e: Exception) {
                 errorMessage = e.localizedMessage ?: "Unable to initialize media source."
             }
 
             onDispose {
-                try {
-                    if (mp.isPlaying) mp.stop()
-                    mp.reset()
-                    mp.release()
-                } catch (_: Exception) {
-                }
-                if (mediaPlayerRef.value === mp) {
-                    mediaPlayerRef.value = null
+                player.removeListener(listener)
+                player.clearVideoTextureView(textureViewRef.value)
+                player.release()
+                if (exoPlayerRef.value === player) {
+                    exoPlayerRef.value = null
                 }
             }
         }
     }
 
     // Live position ticker + A-B Repeat loop enforcement (200ms resolution for crisp subtitles & A-B)
-    LaunchedEffect(isPrepared, isPlaying, abPointAMs, abPointBMs) {
+    LaunchedEffect(isRawYuvMode, isPrepared, isPlaying, abPointAMs, abPointBMs) {
+        if (isRawYuvMode) return@LaunchedEffect
         while (isPrepared && isPlaying) {
-            val mp = mediaPlayerRef.value
-            if (mp != null) {
-                try {
-                    val pos = mp.currentPosition.coerceAtLeast(0)
-                    positionMs = pos
-                    val a = abPointAMs
-                    val b = abPointBMs
-                    if (a != null && b != null && b > a + 500 && pos >= b) {
-                        mp.seekTo(a)
-                        positionMs = a
-                    }
-                } catch (_: Exception) {
+            val player = exoPlayerRef.value
+            if (player != null) {
+                val pos = player.currentPosition.coerceAtLeast(0L).toInt()
+                positionMs = pos
+                val dur = player.duration
+                if (dur > 0L) durationMs = dur.toInt()
+                val a = abPointAMs
+                val b = abPointBMs
+                if (a != null && b != null && b > a + 500 && pos >= b) {
+                    player.seekTo(a.toLong())
+                    positionMs = a
                 }
             }
             delay(200L)
@@ -672,7 +831,7 @@ fun VideoPlayerSheet(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(controlsLocked, isInSystemPipMode, durationMs) {
+                .pointerInput(controlsLocked, isInSystemPipMode, durationMs, isRawYuvMode) {
                     if (isInSystemPipMode) return@pointerInput
                     detectTapGestures(
                         onTap = {
@@ -687,13 +846,12 @@ fun VideoPlayerSheet(
                             val isRightHalf = offset.x >= size.width / 2f
                             val delta = if (isRightHalf) 10_000 else -10_000
                             val target = (positionMs + delta).coerceIn(0, durationMs.coerceAtLeast(0))
-                            positionMs = target
-                            try { mediaPlayerRef.value?.seekTo(target) } catch (_: Exception) {}
+                            seekActivePlayback(target)
                             showHud(if (isRightHalf) "+10s  (${formatMillis(target)})" else "-10s  (${formatMillis(target)})")
                         }
                     )
                 }
-                .pointerInput(controlsLocked, isInSystemPipMode, activeSource, durationMs) {
+                .pointerInput(controlsLocked, isInSystemPipMode, activeSource, durationMs, isRawYuvMode) {
                     if (isInSystemPipMode || activeSource.isBlank()) return@pointerInput
                     var axis = GestureAxis.NONE
                     var isLeftHalf = true
@@ -751,8 +909,7 @@ fun VideoPlayerSheet(
                                     if (durationMs > 0) {
                                         val deltaMs = (totalDragX / size.width.coerceAtLeast(400) * 90_000f).roundToInt()
                                         val target = (startSeekMs + deltaMs).coerceIn(0, durationMs)
-                                        positionMs = target
-                                        try { mediaPlayerRef.value?.seekTo(target) } catch (_: Exception) {}
+                                        seekActivePlayback(target)
                                         val sign = if (deltaMs >= 0) "+" else "-"
                                         showHud("${formatMillis(target)}  ($sign${abs(deltaMs) / 1000}s)")
                                     }
@@ -765,7 +922,7 @@ fun VideoPlayerSheet(
             contentAlignment = Alignment.Center
         ) {
             if (activeSource.isBlank()) {
-                // Empty Hub: Pick Local Video, Music, Downloaded Files, or Network Stream
+                // Empty Hub: Pick Gallery Video, All-Format Video Files, Local Music, Velo Downloads, or Stream URL
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -784,9 +941,9 @@ fun VideoPlayerSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "MX Player & VLC experience: swipe gestures, .SRT/.VTT captions, 5-band EQ + 200% boost, playlists & floating PiP.",
+                        text = "Media3 ExoPlayer + Raw YUV engine: MP4, MOV, MKV, WebM, AVI, WMV, MPEG/TS/VOB, MXF, FLV, 3GP, OGV, RM, AMV, YUV • H.264, H.265/HEVC, AV1, VP8/VP9, MPEG-2 & DivX.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f),
+                        color = Color.White.copy(alpha = 0.74f),
                         textAlign = TextAlign.Center
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -798,17 +955,37 @@ fun VideoPlayerSheet(
                             },
                             modifier = Modifier.testTag("player_pick_video_button")
                         ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Local Videos")
+                            Text("Gallery Videos")
                         }
                         Button(
+                            onClick = {
+                                allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                            },
+                            modifier = Modifier.testTag("player_pick_all_formats_button")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("All Formats")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
                             onClick = { multiAudioPicker.launch(arrayOf("audio/*")) },
                             modifier = Modifier.testTag("player_pick_audio_button")
                         ) {
-                            Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Local Music")
+                            Text("Local Music", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = { showFormatsDialog = true },
+                            modifier = Modifier.testTag("player_formats_catalog_button")
+                        ) {
+                            Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Formats & Codecs", color = ShieldEmerald)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -821,7 +998,6 @@ fun VideoPlayerSheet(
                     }
                 }
             } else if (isAudioOnly) {
-                // Hi-Fi Music Stage with Animated Spectrum Visualizer
                 MusicVisualizerStage(
                     title = currentTitle,
                     playbackSpeed = playbackSpeed,
@@ -844,38 +1020,42 @@ fun VideoPlayerSheet(
                     }
                 }
                 val effectiveScale = if (aspectMode == VideoAspectMode.CROP) zoomScale.coerceAtLeast(1.18f) else zoomScale
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            textureViewRef.value = this
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    val surf = Surface(st)
-                                    surfaceRef.value = surf
-                                    try {
-                                        mediaPlayerRef.value?.setSurface(surf)
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    try {
-                                        mediaPlayerRef.value?.setSurface(null)
-                                    } catch (_: Exception) {
-                                    }
-                                    surfaceRef.value?.release()
-                                    surfaceRef.value = null
-                                    return true
-                                }
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+
+                if (isRawYuvMode) {
+                    val bmp = rawYuvBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Raw YUV video frame",
+                            contentScale = if (aspectMode == VideoAspectMode.FILL || aspectMode == VideoAspectMode.CROP) {
+                                ContentScale.Crop
+                            } else {
+                                ContentScale.Fit
+                            },
+                            modifier = baseModifier.graphicsLayer(
+                                scaleX = effectiveScale,
+                                scaleY = effectiveScale
+                            )
+                        )
+                    }
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { tv ->
+                                textureViewRef.value = tv
+                                exoPlayerRef.value?.setVideoTextureView(tv)
                             }
-                        }
-                    },
-                    modifier = baseModifier.graphicsLayer(
-                        scaleX = effectiveScale,
-                        scaleY = effectiveScale
+                        },
+                        update = { tv ->
+                            textureViewRef.value = tv
+                            exoPlayerRef.value?.setVideoTextureView(tv)
+                        },
+                        modifier = baseModifier.graphicsLayer(
+                            scaleX = effectiveScale,
+                            scaleY = effectiveScale
+                        )
                     )
-                )
+                }
             }
 
             // Buffering Spinner
@@ -883,23 +1063,51 @@ fun VideoPlayerSheet(
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             }
 
-            // Error Notice
+            // Error Notice with External Player Fallback & Format Diagnostics
             if (errorMessage != null && !isInSystemPipMode) {
                 Surface(
-                    color = Color.Black.copy(alpha = 0.82f),
+                    color = Color.Black.copy(alpha = 0.86f),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
                             text = errorMessage.orEmpty(),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.error
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
                         )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    try {
+                                        val inferredMime = VideoFormatRegistry.inferVideoFormat(
+                                            currentTitle.ifBlank { activeSource },
+                                            activeQueueItem?.mimeType.orEmpty()
+                                        )?.second ?: "video/*"
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(activeSource.toUri(), inferredMime)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Open video with"))
+                                    } catch (_: Exception) {
+                                        onShowNotice("No external player available for this file.")
+                                    }
+                                },
+                                modifier = Modifier.testTag("player_open_external_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("External Player")
+                            }
+                            OutlinedButton(onClick = { showFormatsDialog = true }) {
+                                Text("Codecs Info", color = Color.White)
+                            }
+                        }
                         TextButton(onClick = { showOpenUrlDialog = true }) {
                             Text("Try Another Stream URL")
                         }
@@ -934,7 +1142,7 @@ fun VideoPlayerSheet(
                 }
             }
 
-            // Gesture Feedback HUD Pill (Brightness / Volume 200% / Scrub Seek)
+            // Gesture Feedback HUD Pill
             if (gestureHudText != null && !isInSystemPipMode) {
                 Surface(
                     color = Color.Black.copy(alpha = 0.78f),
@@ -999,6 +1207,8 @@ fun VideoPlayerSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     val metaLine = buildString {
+                        activeStreamInfo?.containerBadge?.let { append("$it • ") }
+                        activeStreamInfo?.videoCodec?.let { append("$it • ") }
                         if (isPrepared && !isAudioOnly && videoHeight > 16) append("${videoWidth}×${videoHeight} • ")
                         append("${"%.2f".format(playbackSpeed).trimEnd('0').trimEnd('.')}x")
                         if (volumePercent > 100) append(" • Boost ${volumePercent}%")
@@ -1017,11 +1227,19 @@ fun VideoPlayerSheet(
                     )
                 }
 
-                // Frame Snapshot PNG (video only)
+                // Formats & Codecs Inspector button
+                IconButton(
+                    onClick = { showFormatsDialog = true },
+                    modifier = Modifier.size(44.dp).testTag("player_formats_info_button")
+                ) {
+                    Icon(Icons.Default.Info, contentDescription = "Supported video formats and codecs", tint = Color.White)
+                }
+
+                // Frame Snapshot PNG (video only — supports both Media3 TextureView and Raw YUV bitmap!)
                 if (!isAudioOnly && activeSource.isNotBlank() && isPrepared) {
                     IconButton(
                         onClick = {
-                            val bmp = textureViewRef.value?.bitmap
+                            val bmp = if (isRawYuvMode) rawYuvBitmap else textureViewRef.value?.bitmap
                             if (bmp != null) {
                                 onSaveFrameSnapshot(bmp, currentTitle)
                                 showHud("Frame snapshot saved!")
@@ -1035,8 +1253,8 @@ fun VideoPlayerSheet(
                     }
                 }
 
-                // Minimize into In-App Floating PiP Player
-                if (!isAudioOnly && activeSource.isNotBlank()) {
+                // Minimize into In-App Floating PiP Player (Media3 sources)
+                if (!isAudioOnly && !isRawYuvMode && activeSource.isNotBlank()) {
                     IconButton(
                         onClick = {
                             val req = VideoPlayerRequest(
@@ -1120,10 +1338,7 @@ fun VideoPlayerSheet(
                     )
                     Slider(
                         value = if (durationMs > 0) positionMs.toFloat().coerceIn(0f, durationMs.toFloat()) else 0f,
-                        onValueChange = { target ->
-                            positionMs = target.toInt()
-                            try { mediaPlayerRef.value?.seekTo(target.toInt()) } catch (_: Exception) {}
-                        },
+                        onValueChange = { target -> seekActivePlayback(target.toInt()) },
                         valueRange = 0f..(durationMs.coerceAtLeast(1).toFloat()),
                         modifier = Modifier.weight(1f).testTag("player_scrubber_slider")
                     )
@@ -1154,11 +1369,7 @@ fun VideoPlayerSheet(
                         Icon(Icons.Default.SkipPrevious, contentDescription = "Previous track", tint = Color.White)
                     }
                     IconButton(
-                        onClick = {
-                            val target = (positionMs - 10_000).coerceAtLeast(0)
-                            positionMs = target
-                            try { mediaPlayerRef.value?.seekTo(target) } catch (_: Exception) {}
-                        },
+                        onClick = { seekActivePlayback(positionMs - 10_000) },
                         modifier = Modifier.size(48.dp).testTag("player_rewind_button")
                     ) {
                         Icon(Icons.Default.Replay10, contentDescription = "Rewind 10 seconds", tint = Color.White)
@@ -1169,19 +1380,7 @@ fun VideoPlayerSheet(
                         modifier = Modifier.size(54.dp)
                     ) {
                         IconButton(
-                            onClick = {
-                                val mp = mediaPlayerRef.value ?: return@IconButton
-                                try {
-                                    if (isPlaying) {
-                                        mp.pause()
-                                        isPlaying = false
-                                    } else {
-                                        mp.start()
-                                        isPlaying = true
-                                    }
-                                } catch (_: Exception) {
-                                }
-                            },
+                            onClick = { togglePlayPause() },
                             modifier = Modifier.fillMaxSize().testTag("player_play_pause_button")
                         ) {
                             Icon(
@@ -1193,11 +1392,7 @@ fun VideoPlayerSheet(
                         }
                     }
                     IconButton(
-                        onClick = {
-                            val target = (positionMs + 10_000).coerceAtMost(durationMs.coerceAtLeast(0))
-                            positionMs = target
-                            try { mediaPlayerRef.value?.seekTo(target) } catch (_: Exception) {}
-                        },
+                        onClick = { seekActivePlayback(positionMs + 10_000) },
                         modifier = Modifier.size(48.dp).testTag("player_forward_button")
                     ) {
                         Icon(Icons.Default.Forward10, contentDescription = "Forward 10 seconds", tint = Color.White)
@@ -1214,7 +1409,7 @@ fun VideoPlayerSheet(
                                 applyVolumeAndBoost(if (volumePercent <= 0) 100 else volumePercent)
                             } else {
                                 isMuted = true
-                                try { mediaPlayerRef.value?.setVolume(0f, 0f) } catch (_: Exception) {}
+                                exoPlayerRef.value?.volume = 0f
                             }
                         },
                         modifier = Modifier.size(48.dp).testTag("player_mute_button")
@@ -1234,6 +1429,22 @@ fun VideoPlayerSheet(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (isRawYuvMode) {
+                        FilterChip(
+                            selected = true,
+                            onClick = { showRawYuvDialog = true },
+                            label = { Text("YUV ${rawYuvPreset.width}×${rawYuvPreset.height} @ ${rawYuvFps}fps", color = Color.White) },
+                            leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White) },
+                            modifier = Modifier.testTag("player_yuv_config_chip")
+                        )
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = { showFormatsDialog = true },
+                        label = { Text(activeStreamInfo?.containerBadge ?: "Formats", color = Color.White) },
+                        leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White) },
+                        modifier = Modifier.testTag("player_formats_chip")
+                    )
                     FilterChip(
                         selected = playbackSpeed != 1.0f,
                         onClick = { showSpeedDialog = true },
@@ -1363,7 +1574,7 @@ fun VideoPlayerSheet(
                         FilterChip(
                             selected = false,
                             onClick = { showAudioTrackDialog = true },
-                            label = { Text("Audio Track", color = Color.White) },
+                            label = { Text("Audio Track (${audioTracks.size})", color = Color.White) },
                             leadingIcon = { Icon(Icons.Default.Audiotrack, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White) }
                         )
                     }
@@ -1374,15 +1585,54 @@ fun VideoPlayerSheet(
 
     // --- MODULAR PRO DIALOGS ---
 
+    if (showFormatsDialog) {
+        FormatsAndCodecsDialog(
+            activeStreamInfo = activeStreamInfo,
+            onDismiss = { showFormatsDialog = false }
+        )
+    }
+
+    if (showRawYuvDialog) {
+        RawYuvConfigDialog(
+            currentPreset = rawYuvPreset,
+            currentFps = rawYuvFps,
+            onSelectPreset = { newPreset: RawYuvPreset ->
+                rawYuvPreset = newPreset
+                val dec = rawYuvDecoderRef.value
+                if (dec != null) {
+                    dec.updatePreset(newPreset)
+                    videoWidth = newPreset.width
+                    videoHeight = newPreset.height
+                    durationMs = ((dec.frameCount.toDouble() / rawYuvFps) * 1000.0).roundToInt().coerceAtLeast(1000)
+                    rawYuvFrameIndex = rawYuvFrameIndex.coerceIn(0, (dec.frameCount - 1).coerceAtLeast(0))
+                    activeStreamInfo = activeStreamInfo?.copy(
+                        resolution = "${newPreset.width}×${newPreset.height}",
+                        bitrateKbps = ((newPreset.frameByteSize * 8L * rawYuvFps) / 1000L).toInt()
+                    )
+                    scope.launch(Dispatchers.Default) {
+                        val bmp = dec.decodeFrame(rawYuvFrameIndex)
+                        withContext(Dispatchers.Main) { if (bmp != null) rawYuvBitmap = bmp }
+                    }
+                }
+            },
+            onSelectFps = { fps ->
+                rawYuvFps = fps
+                val dec = rawYuvDecoderRef.value
+                if (dec != null) {
+                    durationMs = ((dec.frameCount.toDouble() / fps) * 1000.0).roundToInt().coerceAtLeast(1000)
+                    activeStreamInfo = activeStreamInfo?.copy(frameRateFps = fps.toFloat())
+                }
+            },
+            onDismiss = { showRawYuvDialog = false }
+        )
+    }
+
     if (showSpeedDialog) {
         SpeedControlDialog(
             currentSpeed = playbackSpeed,
             onSpeedSelected = { spd ->
                 playbackSpeed = spd
-                try {
-                    mediaPlayerRef.value?.playbackParams = PlaybackParams().setSpeed(spd)
-                } catch (_: Exception) {
-                }
+                exoPlayerRef.value?.playbackParameters = PlaybackParameters(spd)
             },
             onDismiss = { showSpeedDialog = false }
         )
@@ -1424,7 +1674,7 @@ fun VideoPlayerSheet(
                 dspState = reset
                 volumePercent = 100
                 dspController.applyFullState(reset)
-                try { mediaPlayerRef.value?.setVolume(1f, 1f) } catch (_: Exception) {}
+                exoPlayerRef.value?.volume = 1f
             },
             onDismiss = { showEqDialog = false }
         )
@@ -1485,12 +1735,17 @@ fun VideoPlayerSheet(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                 )
             },
+            onAddAllFormatVideos = {
+                allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+            },
             onAddLocalAudio = {
                 multiAudioPicker.launch(arrayOf("audio/*"))
             },
             onAddDownloadedItem = { dl ->
-                val isAudio = dl.mimeType.startsWith("audio/", ignoreCase = true) ||
-                    dl.formatLabel.uppercase() in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AAC")
+                val isAudio = !VideoFormatRegistry.isVideoSource(dl.localPath, dl.mimeType) && (
+                    dl.mimeType.startsWith("audio/", ignoreCase = true) ||
+                        dl.formatLabel.uppercase() in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AAC", "OPUS")
+                    )
                 val item = MediaQueueItem(
                     title = dl.title,
                     source = dl.localPath,
@@ -1556,18 +1811,19 @@ fun VideoPlayerSheet(
             title = { Text("Select Audio Track") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    audioTracks.forEach { (idx, label) ->
+                    audioTracks.forEach { option ->
                         TextButton(
                             onClick = {
-                                selectedAudioTrack = idx
-                                try { mediaPlayerRef.value?.selectTrack(idx) } catch (_: Exception) {}
+                                exoPlayerRef.value?.let { player ->
+                                    VeloExoPlayerFactory.selectAudioTrack(player, option)
+                                }
                                 showAudioTrackDialog = false
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = label + if (idx == selectedAudioTrack) "  (Active)" else "",
-                                fontWeight = if (idx == selectedAudioTrack) FontWeight.Bold else FontWeight.Normal
+                                text = option.label + if (option.isSelected) "  (Active)" else "",
+                                fontWeight = if (option.isSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         }
                     }
@@ -1628,7 +1884,6 @@ private fun MusicVisualizerStage(
             )
         }
 
-        // Animated Spectrum Equalizer Bars
         Canvas(
             modifier = Modifier
                 .fillMaxWidth(0.75f)

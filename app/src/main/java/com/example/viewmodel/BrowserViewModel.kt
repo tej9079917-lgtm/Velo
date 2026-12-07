@@ -2703,12 +2703,12 @@ class BrowserViewModel(
         val pathLower = uri.path?.lowercase().orEmpty()
 
         val isPdf = rawMime == "application/pdf" || nameLower.endsWith(".pdf") || pathLower.endsWith(".pdf")
-        val isVideo = rawMime.startsWith("video/") ||
-            listOf(".mp4", ".mkv", ".webm", ".mov", ".m4v", ".3gp", ".ts", ".m3u8").any { nameLower.endsWith(it) || pathLower.endsWith(it) }
+        val isVideo = com.example.media.VideoFormatRegistry.isVideoSource(displayName, rawMime) ||
+            com.example.media.VideoFormatRegistry.isVideoSource(uri.toString(), rawMime)
         val isImage = rawMime.startsWith("image/") ||
             listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic").any { nameLower.endsWith(it) || pathLower.endsWith(it) }
-        val isAudio = rawMime.startsWith("audio/") ||
-            listOf(".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac").any { nameLower.endsWith(it) || pathLower.endsWith(it) }
+        val isAudio = !isVideo && (rawMime.startsWith("audio/") ||
+            listOf(".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus").any { nameLower.endsWith(it) || pathLower.endsWith(it) })
 
         when {
             isPdf -> {

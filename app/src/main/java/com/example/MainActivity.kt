@@ -247,19 +247,19 @@ class MainActivity : ComponentActivity() {
             }
             "http", "https" -> {
                 val pathLower = uri.path?.lowercase().orEmpty()
+                val inferredVideo = com.example.media.VideoFormatRegistry.inferVideoFormat(uri.toString(), resolvedMime.orEmpty())
                 val isDirectMediaOrPdf = resolvedMime == "application/pdf" ||
+                    inferredVideo != null ||
                     resolvedMime?.startsWith("video/") == true ||
                     resolvedMime?.startsWith("audio/") == true ||
                     resolvedMime?.startsWith("image/") == true ||
                     pathLower.endsWith(".pdf") ||
-                    pathLower.endsWith(".mp4") ||
                     pathLower.endsWith(".mp3")
                 if (isDirectMediaOrPdf) {
                     pendingExternalFile = ExternalOpenRequest(
                         uriString = uri.toString(),
-                        mimeType = resolvedMime ?: when {
+                        mimeType = resolvedMime ?: inferredVideo?.second ?: when {
                             pathLower.endsWith(".pdf") -> "application/pdf"
-                            pathLower.endsWith(".mp4") -> "video/mp4"
                             pathLower.endsWith(".mp3") -> "audio/mpeg"
                             else -> null
                         }
@@ -277,7 +277,9 @@ class MainActivity : ComponentActivity() {
             contentResolver.getType(uri)?.takeIf { it.isNotBlank() && it != "*/*" }?.let { return it }
         } catch (_: Exception) {
         }
-        val ext = MimeTypeMap.getFileExtensionFromUrl(uri.toString())?.lowercase().orEmpty()
+        val uriStr = uri.toString()
+        com.example.media.VideoFormatRegistry.inferVideoFormat(uriStr)?.second?.let { return it }
+        val ext = MimeTypeMap.getFileExtensionFromUrl(uriStr)?.lowercase().orEmpty()
         if (ext.isNotBlank()) {
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
         }

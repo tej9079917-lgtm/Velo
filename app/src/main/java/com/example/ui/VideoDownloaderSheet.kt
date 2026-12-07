@@ -1276,7 +1276,8 @@ private fun DownloadedVideoCard(
     val isPdf = lowerMime == "application/pdf" || fmt == "PDF"
     val isImage = lowerMime.startsWith("image/") || fmt in setOf("PNG", "JPG", "JPEG", "WEBP", "GIF", "BMP", "AVIF", "IMAGE")
     val isAudio = lowerMime.startsWith("audio/") || fmt in setOf("MP3", "M4A", "WAV", "OGG", "FLAC", "AAC", "OPUS", "AUDIO")
-    val isVideo = lowerMime.startsWith("video/") || fmt in setOf("MP4", "WEBM", "MKV", "MOV", "M4V", "3GP", "TS", "HLS", "HLS/TS", "HLS/MP4", "VIDEO")
+    val isVideo = com.example.media.VideoFormatRegistry.isVideoSource(item.localPath, item.mimeType) ||
+        com.example.media.VideoFormatRegistry.isVideoFormatBadge(fmt)
 
     val itemIcon = when {
         isPdf -> Icons.Default.PictureAsPdf
