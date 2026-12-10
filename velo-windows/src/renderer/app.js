@@ -132,6 +132,61 @@
   // --- Modal Helpers ---
   let pwModalCloseTimer = null;
   let pwHelloBusy = false;
+  let pendingWindowsHelloReauth = false;
+  let dismissedGoogleAuthUrl = '';
+
+  function isGoogleAuthHostClient(hostname) {
+    const h = String(hostname || '').trim().toLowerCase();
+    return (
+      h === 'accounts.google.com' ||
+      h.startsWith('accounts.google.') ||
+      h === 'accounts.youtube.com' ||
+      h === 'oauth2.googleapis.com' ||
+      h === 'myaccount.google.com'
+    );
+  }
+
+  function isGoogleSignInRejectedUrlClient(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return false;
+      if (!isGoogleAuthHostClient(parsed.hostname)) return false;
+      const p = parsed.pathname.toLowerCase();
+      return p.includes('/signin/rejected') || p.endsWith('/rejected');
+    } catch {
+      return false;
+    }
+  }
+
+  function isTrackableOAuthStartUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return false;
+      const h = parsed.hostname.toLowerCase();
+      const p = parsed.pathname.toLowerCase();
+      if (isGoogleSignInRejectedUrlClient(rawUrl)) return false;
+      if (h === 'github.com' && (p.startsWith('/login') || p.startsWith('/session') || p.startsWith('/signup'))) {
+        return true;
+      }
+      if (isGoogleAuthHostClient(h) && (p.includes('/oauth2') || p.includes('/signin') || p.includes('/accountchooser'))) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function syncGoogleAuthRecoveryBar() {
+    const bar = $('google-auth-recovery-bar');
+    if (!bar) return;
+    const tab = getActiveTab();
+    const url = tab && tab.url ? String(tab.url) : '';
+    const show = Boolean(url && isGoogleSignInRejectedUrlClient(url) && dismissedGoogleAuthUrl !== url);
+    bar.classList.toggle('hidden', !show);
+  }
 
   function openModal(id) {
     const node = $(id);
@@ -202,6 +257,7 @@
       darkWebCssKey: null,
       autoRefreshSec: 0,
       autoRefreshRemaining: 0,
+      lastOAuthStartUrl: '',
       loading: false,
       canGoBack: false,
       canGoForward: false
@@ -273,6 +329,9 @@
       const onNavUpdate = (e) => {
         if (!e.url) return;
         tab.url = e.url;
+        if (isTrackableOAuthStartUrl(e.url)) {
+          tab.lastOAuthStartUrl = e.url;
+        }
         tab.canGoBack = wv.canGoBack();
         tab.canGoForward = wv.canGoForward();
         if (!tab.isPrivate && /^https?:\/\//i.test(e.url)) {
@@ -452,6 +511,7 @@
     }
     const isBookmarked = tab && state.bookmarks.some((b) => b.url === tab.url);
     $('btn-bookmark').textContent = isBookmarked ? '★' : '☆';
+    syncGoogleAuthRecoveryBar();
   }
 
   // --- Bookmarks & History ---
@@ -1541,12 +1601,20 @@
     const status = await velo.pwStatus();
     const authView = $('pw-auth-view');
     const unlockedView = $('pw-unlocked-view');
+    const inactivityBanner = $('pw-inactivity-banner');
+    const inactivityBannerText = $('pw-inactivity-banner-text');
+
     authView.classList.toggle('hidden', status.unlocked);
     unlockedView.classList.toggle('hidden', !status.unlocked);
     $('btn-pw-lock').classList.toggle('hidden', !status.unlocked);
 
     if (!status.unlocked) {
       unlockedView.classList.remove('vault-view-reveal');
+      if (options.animateLockTransition) {
+        authView.classList.remove('vault-view-reveal');
+        void authView.offsetWidth;
+        authView.classList.add('vault-view-reveal');
+      }
       $('pw-master-input').value = '';
       $('pw-master-confirm').value = '';
       const genMasterBtn = $('btn-pw-gen-master');
@@ -1556,6 +1624,22 @@
         hintEl.classList.add('hidden');
         hintEl.textContent = '';
       }
+
+      const lockReason = status.lockReason || 'none';
+      const showReauthBanner = Boolean(status.configured && (lockReason === 'inactivity' || lockReason === 'background'));
+      if (inactivityBanner && inactivityBannerText) {
+        inactivityBanner.classList.toggle('hidden', !showReauthBanner);
+        if (lockReason === 'background') {
+          inactivityBannerText.textContent = status.windowsHelloEnabled
+            ? 'Locked while Velo was minimized or sleeping — verify with Windows Hello to resume.'
+            : 'Locked while Velo was minimized or sleeping — enter your Master Passphrase to resume.';
+        } else if (lockReason === 'inactivity') {
+          inactivityBannerText.textContent = status.windowsHelloEnabled
+            ? 'Locked after inactivity — verify with Windows Hello to resume.'
+            : 'Locked after inactivity — enter your Master Passphrase to resume.';
+        }
+      }
+
       if (!status.configured) {
         $('pw-auth-heading').textContent = 'Create 3-Layer Encrypted Vault';
         $('pw-auth-desc').textContent = 'Protected with PBKDF2 (210,000 iterations), Ephemeral DEK AES-256-GCM, CBC-HMAC, and Outer GCM Seal.';
@@ -1564,7 +1648,7 @@
         if (helloBtn) helloBtn.classList.add('hidden');
         $('pw-auth-submit').textContent = 'Initialize Vault';
       } else {
-        $('pw-auth-heading').textContent = 'Unlock Password Vault';
+        $('pw-auth-heading').textContent = showReauthBanner ? 'Resume Password Vault' : 'Unlock Password Vault';
         $('pw-auth-desc').textContent = `Key Fingerprint: ${status.keyFingerprint} • Screen capture protection active.`;
         $('pw-master-confirm').classList.add('hidden');
         if (genMasterBtn) genMasterBtn.classList.add('hidden');
@@ -1572,6 +1656,8 @@
         $('pw-auth-submit').textContent = 'Unlock Vault';
       }
     } else {
+      pendingWindowsHelloReauth = false;
+      if (inactivityBanner) inactivityBanner.classList.add('hidden');
       if (options.animateReveal) {
         unlockedView.classList.remove('vault-view-reveal');
         void unlockedView.offsetWidth;
@@ -1589,11 +1675,16 @@
     }
 
     if (!status.unlocked && status.configured && status.windowsHelloEnabled && !options.skipAutoHello) {
-      setTimeout(() => {
-        if (!$('modal-passwords').classList.contains('hidden')) {
-          triggerWindowsHelloUnlock(true).catch(() => {});
-        }
-      }, 200);
+      if (document.hasFocus()) {
+        pendingWindowsHelloReauth = false;
+        setTimeout(() => {
+          if (!$('modal-passwords').classList.contains('hidden') && !$('pw-auth-view').classList.contains('hidden')) {
+            triggerWindowsHelloUnlock(true).catch(() => {});
+          }
+        }, 220);
+      } else {
+        pendingWindowsHelloReauth = true;
+      }
     }
   }
 
@@ -2195,6 +2286,60 @@
       });
     });
 
+    // Inline Google Sign-In Recovery Actions
+    if ($('btn-google-auth-window')) {
+      $('btn-google-auth-window').addEventListener('click', async () => {
+        const tab = getActiveTab();
+        if (!tab || !tab.url) return;
+        try {
+          await velo.openGoogleAuthWindow({
+            url: tab.url,
+            fallbackUrl: tab.lastOAuthStartUrl || '',
+            webContentsId: getActiveWebContentsId(),
+            isPrivate: tab.isPrivate
+          });
+        } catch (err) {
+          toast(`Auth window failed: ${err.message}`);
+        }
+      });
+    }
+    if ($('btn-google-auth-external')) {
+      $('btn-google-auth-external').addEventListener('click', async () => {
+        const tab = getActiveTab();
+        const target = (tab && (tab.lastOAuthStartUrl || tab.url)) || '';
+        if (!target) return;
+        try {
+          await velo.openExternalHttps(target);
+        } catch (err) {
+          toast(err.message || 'Unable to open system browser.');
+        }
+      });
+    }
+    if ($('btn-google-auth-dismiss')) {
+      $('btn-google-auth-dismiss').addEventListener('click', () => {
+        const tab = getActiveTab();
+        dismissedGoogleAuthUrl = (tab && tab.url) ? String(tab.url) : '';
+        syncGoogleAuthRecoveryBar();
+      });
+    }
+
+    // Trigger pending Windows Hello biometric re-auth as soon as Velo regains focus
+    window.addEventListener('focus', () => {
+      if (!pendingWindowsHelloReauth) return;
+      const pwModal = $('modal-passwords');
+      const authView = $('pw-auth-view');
+      if (pwModal && !pwModal.classList.contains('hidden') && authView && !authView.classList.contains('hidden')) {
+        pendingWindowsHelloReauth = false;
+        setTimeout(() => {
+          if (!$('modal-passwords').classList.contains('hidden') && !$('pw-auth-view').classList.contains('hidden')) {
+            triggerWindowsHelloUnlock(true).catch(() => {});
+          }
+        }, 180);
+      } else {
+        pendingWindowsHelloReauth = false;
+      }
+    });
+
     // Global Keyboard Shortcuts
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey && e.key.toLowerCase() === 't') {
@@ -2285,15 +2430,60 @@
     velo.onVaultsAutoLocked((payload) => {
       const pwModal = $('modal-passwords');
       const wasPwOpen = pwModal && !pwModal.classList.contains('hidden');
-      if (!payload || payload.passwordLocked !== false) {
-        closeModal('modal-passwords');
-      }
+      const reason = payload && payload.reason ? payload.reason : '';
+      const isInactivityOrBg = reason === 'inactivity' || reason === 'minimize' || reason === 'lock-screen' || reason === 'suspend';
+
       if (!payload || !payload.passwordOnly) {
         closeModal('modal-secret-vault');
       }
-      if (wasPwOpen && payload && payload.reason === 'inactivity') {
-        toast('Password Vault auto-locked after inactivity.');
+
+      if (!payload || payload.passwordLocked !== false) {
+        if (wasPwOpen && isInactivityOrBg) {
+          // Keep the frosted vault modal open and transition smoothly to biometric re-auth
+          const isFocused = document.hasFocus();
+          if (!isFocused) {
+            pendingWindowsHelloReauth = true;
+          }
+          openPasswordVaultModal({
+            skipAutoHello: !isFocused,
+            animateLockTransition: true
+          }).catch(() => {});
+          if (reason === 'inactivity') {
+            toast('Password Vault locked after inactivity — re-authenticate to resume.');
+          }
+        } else {
+          closeModal('modal-passwords');
+        }
       }
+    });
+
+    // Sync parent browser tab when dedicated Google OAuth window finishes sign-in
+    velo.onGoogleAuthCompleted(({ webContentsId, url }) => {
+      if (!url) return;
+      dismissedGoogleAuthUrl = '';
+      let targetTab = null;
+      if (webContentsId) {
+        for (const tab of state.tabs) {
+          const wv = tabWebviews.get(tab.id);
+          try {
+            if (wv && typeof wv.getWebContentsId === 'function' && Number(wv.getWebContentsId()) === Number(webContentsId)) {
+              targetTab = tab;
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (!targetTab) {
+        targetTab = getActiveTab();
+      }
+      if (targetTab) {
+        ensureWebviewForTab(targetTab, url);
+        targetTab.url = url;
+        if (state.activeTabId === targetTab.id) {
+          syncNavChrome();
+        }
+      }
+      toast('Signed in with Google');
     });
 
     // Auto-PiP when the main Velo Browser window is minimized while a video is playing

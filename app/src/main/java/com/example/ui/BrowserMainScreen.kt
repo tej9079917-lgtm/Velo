@@ -18,12 +18,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -115,9 +118,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -160,6 +165,7 @@ import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
 import com.example.viewmodel.BrowserViewModel
 import com.example.viewmodel.VaultGateState
+import com.example.viewmodel.VaultLockReason
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 
@@ -251,7 +257,10 @@ fun BrowserMainScreen(
     val vaultAutoLockMinutes by viewModel.vaultAutoLockMinutes.collectAsStateWithLifecycle()
     val vaultAutoLockRemainingSec by viewModel.vaultAutoLockRemainingSec.collectAsStateWithLifecycle()
     val vaultLockOnBackground by viewModel.vaultLockOnBackground.collectAsStateWithLifecycle()
+    val vaultLockReason by viewModel.vaultLockReason.collectAsStateWithLifecycle()
+    val vaultLockEventId by viewModel.vaultLockEventId.collectAsStateWithLifecycle()
     val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
+    var isAppInForeground by remember { mutableStateOf(true) }
 
     var showNavBarContextMenu by remember { mutableStateOf(false) }
     var justCopiedUrl by remember { mutableStateOf(false) }
@@ -366,11 +375,19 @@ fun BrowserMainScreen(
         }
     }
 
-    // Automatically lock Password Vault (if enabled) & Secret Media Vault whenever app leaves foreground
+    // Track foreground state, auto-lock vaults on background, and re-prompt biometrics on resume
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.onAppMovedToBackground()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
+                    viewModel.onAppResumedToForeground()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isAppInForeground = false
+                    viewModel.onAppMovedToBackground()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -594,8 +611,28 @@ fun BrowserMainScreen(
         else emptyList()
     }
 
+    val isVaultOverlayVisible = activeOverlay == ActiveOverlay.PASSWORD_VAULT
+    val vaultBackdropBlur by animateDpAsState(
+        targetValue = if (isVaultOverlayVisible) 18.dp else 0.dp,
+        animationSpec = spring(
+            dampingRatio = 0.86f,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "vault_backdrop_blur"
+    )
+
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && vaultBackdropBlur > 0.5.dp) {
+                        Modifier.blur(vaultBackdropBlur)
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
             // --- TOP MINIMALIST OMNIBOX BAR (HIDDEN IN PIP MODE) ---
             if (!isInPipMode) {
                 Surface(
@@ -1214,6 +1251,60 @@ fun BrowserMainScreen(
                                 viewModel.closeTranslationBar(activeTab.id)
                             }
                         )
+
+                        // Smart Google Sign-In OAuth Rejection Recovery Banner
+                        if (WebViewTabManager.isGoogleSignInRejectedUrl(activeTab.url)) {
+                            Surface(
+                                color = WarningAmber.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("google_auth_recovery_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = WarningAmber,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.google_auth_rejected_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    TextButton(
+                                        onClick = { webViewManager.retryGoogleAuthInCompatMode(activeTab) },
+                                        modifier = Modifier.testTag("google_auth_retry_button")
+                                    ) {
+                                        Text(stringResource(R.string.google_auth_retry_action))
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val safeUrl = activeTab.url.trim()
+                                            if (safeUrl.startsWith("https://", ignoreCase = true)) {
+                                                try {
+                                                    context.startActivity(Intent(Intent.ACTION_VIEW, safeUrl.toUri()))
+                                                } catch (_: Exception) {
+                                                    viewModel.showTransientBanner("No external browser available.")
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("google_auth_external_button")
+                                    ) {
+                                        Text(stringResource(R.string.google_auth_external_action))
+                                    }
+                                }
+                            }
+                        }
 
                         if (activeTab.isLoading && activeTab.progress in 1..99) {
                             LinearProgressIndicator(
@@ -2521,59 +2612,96 @@ fun BrowserMainScreen(
             }
         }
 
-        // Animated 3-Layer Password Vault Modal (Backdrop Fade + Smooth Spring Scale-Up + Biometric Unlock)
+        // Frosted-Glass Spring 3-Layer Password Vault Modal (Live Backdrop Blur + Gentle Spring Settle + Inactivity Biometric Re-Auth)
         val biometricAvailability = remember(activeOverlay, isVaultBiometricEnabled) {
             viewModel.checkBiometricAvailability()
         }
         val biometricPromptTitle = stringResource(R.string.vault_biometric_prompt_title)
         val biometricPromptSubtitle = stringResource(R.string.vault_biometric_prompt_subtitle)
+        val biometricResumeSubtitle = stringResource(R.string.vault_biometric_resume_subtitle)
         val biometricEnableTitle = stringResource(R.string.vault_biometric_enable_prompt_title)
         val biometricEnableSubtitle = stringResource(R.string.vault_biometric_enable_prompt_subtitle)
 
         AnimatedVisibility(
-            visible = activeOverlay == ActiveOverlay.PASSWORD_VAULT,
-            enter = fadeIn(animationSpec = tween(220)),
-            exit = fadeOut(animationSpec = tween(170)),
+            visible = isVaultOverlayVisible,
+            enter = fadeIn(animationSpec = tween(260)),
+            exit = fadeOut(animationSpec = tween(190)),
             modifier = Modifier.fillMaxSize()
         ) {
+            val scrimAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.44f else 0.72f
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.56f))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0xFF060B14).copy(alpha = scrimAlpha + 0.08f),
+                                Color(0xFF0B1220).copy(alpha = scrimAlpha)
+                            )
+                        )
+                    )
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                    tonalElevation = 6.dp,
+                    shadowElevation = 22.dp,
                     modifier = Modifier
                         .fillMaxSize()
                         .animateEnterExit(
                             enter = scaleIn(
-                                initialScale = 0.90f,
+                                initialScale = 0.88f,
                                 transformOrigin = TransformOrigin.Center,
                                 animationSpec = spring(
-                                    dampingRatio = 0.78f,
-                                    stiffness = Spring.StiffnessMediumLow
+                                    dampingRatio = 0.82f,
+                                    stiffness = 260f
                                 )
-                            ) + fadeIn(animationSpec = tween(220)),
+                            ) + slideInVertically(
+                                initialOffsetY = { it / 16 },
+                                animationSpec = spring(
+                                    dampingRatio = 0.82f,
+                                    stiffness = 260f
+                                )
+                            ) + fadeIn(animationSpec = tween(240)),
                             exit = scaleOut(
-                                targetScale = 0.94f,
+                                targetScale = 0.93f,
                                 transformOrigin = TransformOrigin.Center,
-                                animationSpec = tween(160)
-                            ) + fadeOut(animationSpec = tween(160))
+                                animationSpec = tween(180)
+                            ) + slideOutVertically(
+                                targetOffsetY = { it / 24 },
+                                animationSpec = tween(180)
+                            ) + fadeOut(animationSpec = tween(170))
+                        )
+                        .border(
+                            width = 1.dp,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.22f),
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    Color.White.copy(alpha = 0.06f)
+                                )
+                            ),
+                            shape = RoundedCornerShape(28.dp)
                         )
                 ) {
                     AnimatedContent(
                         targetState = vaultGateState,
                         contentKey = { gate -> gate::class },
                         transitionSpec = {
-                            (fadeIn(tween(220)) + scaleIn(
-                                initialScale = 0.96f,
+                            (fadeIn(tween(240)) + scaleIn(
+                                initialScale = 0.95f,
                                 animationSpec = spring(
-                                    dampingRatio = 0.82f,
-                                    stiffness = Spring.StiffnessMediumLow
+                                    dampingRatio = 0.84f,
+                                    stiffness = 280f
                                 )
                             )).togetherWith(
-                                fadeOut(tween(150)) + scaleOut(
-                                    targetScale = 0.98f,
-                                    animationSpec = tween(150)
+                                fadeOut(tween(160)) + scaleOut(
+                                    targetScale = 0.97f,
+                                    animationSpec = tween(160)
                                 )
                             )
                         },
@@ -2585,7 +2713,7 @@ fun BrowserMainScreen(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .background(MaterialTheme.colorScheme.background),
+                                        .background(Color.Transparent),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Column(
@@ -2618,6 +2746,9 @@ fun BrowserMainScreen(
                                 isBusy = vaultBusy,
                                 errorMessage = vaultError,
                                 isBiometricEnabled = isVaultBiometricEnabled,
+                                lockReason = vaultLockReason,
+                                lockEventId = vaultLockEventId,
+                                isAppInForeground = isAppInForeground,
                                 onTriggerBiometricUnlock = {
                                     val hostActivity = context.findFragmentActivity()
                                     if (hostActivity == null) {
@@ -2626,10 +2757,12 @@ fun BrowserMainScreen(
                                             isUserCanceled = false
                                         )
                                     } else {
+                                        val isResumeAfterIdle = vaultLockReason == VaultLockReason.INACTIVITY ||
+                                            vaultLockReason == VaultLockReason.BACKGROUND
                                         BiometricVaultManager.authenticate(
                                             activity = hostActivity,
                                             title = biometricPromptTitle,
-                                            subtitle = biometricPromptSubtitle,
+                                            subtitle = if (isResumeAfterIdle) biometricResumeSubtitle else biometricPromptSubtitle,
                                             onSuccess = {
                                                 viewModel.unlockVaultWithBiometricsAfterAuth(gate.config)
                                             },
@@ -2650,7 +2783,7 @@ fun BrowserMainScreen(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .background(MaterialTheme.colorScheme.background)
+                                        .background(Color.Transparent)
                                         .padding(24.dp),
                                     contentAlignment = Alignment.Center
                                 ) {

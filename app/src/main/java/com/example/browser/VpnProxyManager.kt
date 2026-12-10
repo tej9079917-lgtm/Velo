@@ -47,27 +47,28 @@ class VpnProxyManager(private val appContext: Context) {
         if (validationError != null) {
             return Result.failure(IllegalArgumentException(validationError))
         }
-        if (!isProxyOverrideSupported()) {
-            return Result.failure(
-                IllegalStateException("This device's Android WebView does not support ProxyController overrides.")
-            )
-        }
         val proxyRule = "${server.protocol.scheme}://${server.host.trim()}:${server.port}"
         return withContext(Dispatchers.Main) {
             runCatching {
                 suspendCancellableCoroutine<Unit> { cont ->
                     try {
-                        val config = ProxyConfig.Builder()
-                            .addProxyRule(proxyRule)
-                            .addBypassRule("localhost")
-                            .addBypassRule("127.0.0.1")
-                            .addBypassRule("<local>")
-                            .build()
-                        ProxyController.getInstance().setProxyOverride(
-                            config,
-                            ContextCompat.getMainExecutor(appContext)
-                        ) {
-                            if (cont.isActive) cont.resume(Unit)
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                            val config = ProxyConfig.Builder()
+                                .addProxyRule(proxyRule)
+                                .addBypassRule("localhost")
+                                .addBypassRule("127.0.0.1")
+                                .addBypassRule("<local>")
+                                .build()
+                            ProxyController.getInstance().setProxyOverride(
+                                config,
+                                ContextCompat.getMainExecutor(appContext)
+                            ) {
+                                if (cont.isActive) cont.resume(Unit)
+                            }
+                        } else if (cont.isActive) {
+                            cont.resumeWithException(
+                                IllegalStateException("This device's Android WebView does not support ProxyController overrides.")
+                            )
                         }
                     } catch (e: Throwable) {
                         if (cont.isActive) cont.resumeWithException(e)
@@ -78,9 +79,11 @@ class VpnProxyManager(private val appContext: Context) {
     }
 
     suspend fun clearProxyOverride(): Result<Unit> {
-        if (!isProxyOverrideSupported()) return Result.success(Unit)
         return withContext(Dispatchers.Main) {
             runCatching {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                    return@runCatching
+                }
                 suspendCancellableCoroutine<Unit> { cont ->
                     try {
                         ProxyController.getInstance().clearProxyOverride(

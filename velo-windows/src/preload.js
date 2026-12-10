@@ -99,6 +99,10 @@ contextBridge.exposeInMainWorld('velo', {
   vaultExportItem: (id) => ipcRenderer.invoke('vault:export-item', id),
   vaultDeleteItem: (id) => ipcRenderer.invoke('vault:delete-item', id),
 
+  // Google / GitHub OAuth Compatibility Helpers
+  openGoogleAuthWindow: (payload) => ipcRenderer.invoke('auth:open-google-window', payload),
+  openExternalHttps: (url) => ipcRenderer.invoke('auth:open-external-https', url),
+
   // Events
   onTrackerBlocked: (cb) => onEvent('velo:tracker-blocked', cb),
   onDownloadUpdated: (cb) => onEvent('velo:download-updated', cb),
@@ -111,5 +115,6 @@ contextBridge.exposeInMainWorld('velo', {
   onWindowMinimized: (cb) => onEvent('velo:window-minimized', cb),
   onPipReturned: (cb) => onEvent('velo:pip-returned', cb),
   onPipClosed: (cb) => onEvent('velo:pip-closed', cb),
-  onPdfExportProgress: (cb) => onEvent('velo:pdf-export-progress', cb)
+  onPdfExportProgress: (cb) => onEvent('velo:pdf-export-progress', cb),
+  onGoogleAuthCompleted: (cb) => onEvent('velo:google-auth-completed', cb)
 });

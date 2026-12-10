@@ -10,16 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -64,11 +61,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.LockClock
+import androidx.compose.ui.graphics.Color
 import com.example.R
 import com.example.crypto.E2EECryptoEngine
 import com.example.data.local.LocalVaultConfigEntity
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
+import com.example.viewmodel.VaultLockReason
 
 @Composable
 fun VaultUnlockScreen(
@@ -77,6 +77,9 @@ fun VaultUnlockScreen(
     isBusy: Boolean,
     errorMessage: String?,
     isBiometricEnabled: Boolean = false,
+    lockReason: VaultLockReason = VaultLockReason.NONE,
+    lockEventId: Int = 0,
+    isAppInForeground: Boolean = true,
     onTriggerBiometricUnlock: (() -> Unit)? = null,
     onCreateVault: (String, String) -> Unit,
     onUnlockVault: (String, LocalVaultConfigEntity) -> Unit,
@@ -90,12 +93,17 @@ fun VaultUnlockScreen(
     var passphrase by remember { mutableStateOf("") }
     var confirmPassphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
-    var hasAutoPromptedBiometrics by remember(vaultConfig?.keyFingerprint) { mutableStateOf(false) }
+    var lastPromptedEventId by remember(vaultConfig?.keyFingerprint) { mutableStateOf(-1) }
 
-    LaunchedEffect(isSetupMode, isBiometricEnabled, vaultConfig?.keyFingerprint) {
-        if (!isSetupMode && isBiometricEnabled && onTriggerBiometricUnlock != null && !hasAutoPromptedBiometrics) {
-            hasAutoPromptedBiometrics = true
-            delay(180L)
+    LaunchedEffect(isSetupMode, isBiometricEnabled, vaultConfig?.keyFingerprint, lockEventId, isAppInForeground) {
+        if (!isSetupMode &&
+            isBiometricEnabled &&
+            isAppInForeground &&
+            onTriggerBiometricUnlock != null &&
+            lastPromptedEventId != lockEventId
+        ) {
+            lastPromptedEventId = lockEventId
+            delay(230L)
             onTriggerBiometricUnlock()
         }
     }
@@ -107,8 +115,7 @@ fun VaultUnlockScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .background(Color.Transparent),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -183,6 +190,39 @@ fun VaultUnlockScreen(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+
+            if (!isSetupMode && (lockReason == VaultLockReason.INACTIVITY || lockReason == VaultLockReason.BACKGROUND)) {
+                Surface(
+                    color = WarningAmber.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, WarningAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .testTag("vault_inactivity_reauth_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LockClock,
+                            contentDescription = null,
+                            tint = WarningAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (lockReason == VaultLockReason.INACTIVITY) {
+                                stringResource(R.string.vault_inactivity_reauth_badge)
+                            } else {
+                                stringResource(R.string.vault_background_reauth_badge)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = WarningAmber
+                        )
+                    }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

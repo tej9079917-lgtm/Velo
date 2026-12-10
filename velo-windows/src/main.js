@@ -24,6 +24,7 @@ const cryptoEngine = require('./crypto-engine');
 const mediaInterceptorLib = require('./media-interceptor');
 const windowsHello = require('./windows-hello');
 const { createVpnManager } = require('./vpn-manager');
+const googleAuthCompat = require('./google-auth-compat');
 
 // Ensure single instance on Windows so double-clicking PDFs/MP4s/Images opens in existing Velo window
 const gotLock = app.requestSingleInstanceLock();
@@ -83,6 +84,7 @@ const DEFAULT_VAULT_TRIGGER = '#0000';
 
 let mainWindow = null;
 let pipWindow = null;
+let googleAuthWindow = null;
 let isAppQuitting = false;
 let isMainWindowClosing = false;
 let pendingPipPayload = null;
@@ -94,6 +96,7 @@ let vaultAutoLockMinutes = 5;
 let vaultLockOnBackground = true;
 let pwAutoLockRemainingSec = 0;
 let pwAutoLockTimer = null;
+let pwLockReason = 'none';
 
 // In-memory cryptographic session keys (never written to disk)
 let passwordMasterKey = null;
@@ -337,46 +340,8 @@ function showDownloadCompleteNotification(record) {
 }
 
 // --- Session Ad-Blocker, Media Stream Interceptor & Download Hook ---
-function normalizeChromeRequestHeaders(_details, headers) {
-  if (!headers || typeof headers !== 'object') return null;
-  let uaKey = 'User-Agent';
-  for (const k of Object.keys(headers)) {
-    if (k.toLowerCase() === 'user-agent') {
-      uaKey = k;
-      break;
-    }
-  }
-  let ua = String(headers[uaKey] || '');
-  if (!ua || /electron\/|velo-browser/i.test(ua)) {
-    ua = CHROME_IDENTITY.ua;
-    headers[uaKey] = ua;
-  }
-
-  const isDesktopChrome = /Chrome\/\d+/i.test(ua) && !/Mobile|Android|iPhone|iPad|Firefox\//i.test(ua);
-  const isNonChromium = /Firefox\/|iPhone|iPad/i.test(ua) && !/Chrome\//i.test(ua);
-
-  // Strip case-insensitive duplicates of Client Hint headers before setting clean Chrome brands
-  if (isDesktopChrome || isNonChromium) {
-    for (const k of Object.keys(headers)) {
-      const lk = k.toLowerCase();
-      if (
-        lk === 'sec-ch-ua' ||
-        lk === 'sec-ch-ua-full-version-list' ||
-        lk === 'sec-ch-ua-mobile' ||
-        lk === 'sec-ch-ua-platform'
-      ) {
-        delete headers[k];
-      }
-    }
-  }
-
-  if (isDesktopChrome) {
-    headers['Sec-CH-UA'] = CHROME_IDENTITY.secChUa;
-    headers['Sec-CH-UA-Full-Version-List'] = CHROME_IDENTITY.secChUaFullVersionList;
-    headers['Sec-CH-UA-Mobile'] = '?0';
-    headers['Sec-CH-UA-Platform'] = '"Windows"';
-  }
-  return headers;
+function normalizeChromeRequestHeaders(details, headers) {
+  return googleAuthCompat.rewriteRequestHeadersForAuthAndChrome(details, headers, CHROME_IDENTITY);
 }
 
 const hookedSessions = new WeakSet();
@@ -424,13 +389,17 @@ function attachSessionHooks(ses) {
   // Network-level M3U8/MP4/Audio stream interceptor (+ clean Chrome User-Agent & Client Hints)
   mediaInterceptor.attachToSession(ses);
 
-  // Ad & Tracker Blocker
+  // Ad & Tracker Blocker (never blocks OAuth / Google Sign-In / GitHub login subresources)
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
     if (!adBlockEnabled) {
       return callback({ cancel: false });
     }
     try {
       const host = new URL(details.url).hostname.toLowerCase();
+      const refHost = googleAuthCompat.parseHostname(details.referrer || '');
+      if (googleAuthCompat.isOAuthFlowHost(host) || googleAuthCompat.isGoogleAuthHost(refHost)) {
+        return callback({ cancel: false });
+      }
       const matched = AD_BLOCK_HOSTS.some((bad) => host === bad || host.endsWith(`.${bad}`));
       if (matched) {
         totalBlockedCount += 1;
@@ -562,9 +531,12 @@ function createMainWindow() {
     }
   });
 
-  // Ensure every attached <webview> starts with a genuine Chrome User-Agent
+  // Ensure every attached <webview> starts with Google Auth Firefox UA or clean Chrome UA
   mainWindow.webContents.on('will-attach-webview', (_event, _webPreferences, params) => {
-    if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
+    const targetHost = googleAuthCompat.parseHostname(params.src || '');
+    if (googleAuthCompat.isGoogleAuthHost(targetHost)) {
+      params.useragent = googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA;
+    } else if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
       params.useragent = CHROME_IDENTITY.ua;
     }
   });
@@ -591,12 +563,117 @@ function createMainWindow() {
   mainWindow.on('closed', () => {
     isMainWindowClosing = true;
     lockAllSensitiveVaults('window-closed');
+    if (googleAuthWindow && !googleAuthWindow.isDestroyed()) {
+      try { googleAuthWindow.close(); } catch {}
+    }
+    googleAuthWindow = null;
     if (pipWindow && !pipWindow.isDestroyed()) {
       try { pipWindow.close(); } catch {}
     }
     pipWindow = null;
     mainWindow = null;
   });
+}
+
+// --- Dedicated Sandboxed Native OAuth Window (Shares Active Tab Session Cookies) ---
+function openGoogleAuthPopupWindow({ url, fallbackUrl = '', sourceWebContents = null, isPrivate = false } = {}) {
+  const startUrl = googleAuthCompat.resolveGoogleAuthStartUrl(url, fallbackUrl);
+  if (!googleAuthCompat.isSafeExternalHttpsUrl(startUrl)) {
+    throw new Error('Only secure HTTPS sign-in URLs are allowed.');
+  }
+
+  const targetSession = (sourceWebContents && !sourceWebContents.isDestroyed() && sourceWebContents.session)
+    ? sourceWebContents.session
+    : session.fromPartition(isPrivate ? 'velo-private-auth' : 'persist:velo-main');
+  attachSessionHooks(targetSession);
+
+  const sourceWcId = (sourceWebContents && !sourceWebContents.isDestroyed()) ? sourceWebContents.id : null;
+
+  if (googleAuthWindow && !googleAuthWindow.isDestroyed()) {
+    try { googleAuthWindow.close(); } catch {}
+    googleAuthWindow = null;
+  }
+
+  const authWin = new BrowserWindow({
+    width: 540,
+    height: 700,
+    minWidth: 420,
+    minHeight: 540,
+    parent: getDialogParent(),
+    autoHideMenuBar: true,
+    backgroundColor: '#0f172a',
+    title: 'Sign in with Google — Velo Browser',
+    webPreferences: {
+      session: targetSession,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+  googleAuthWindow = authWin;
+
+  let sawGoogleHost = googleAuthCompat.isGoogleAuthHost(googleAuthCompat.parseHostname(startUrl));
+  let completed = false;
+
+  const syncAuthWindowUa = (targetUrl) => {
+    try {
+      const h = googleAuthCompat.parseHostname(targetUrl);
+      if (googleAuthCompat.isGoogleAuthHost(h)) {
+        sawGoogleHost = true;
+        authWin.webContents.setUserAgent(googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA);
+      } else {
+        authWin.webContents.setUserAgent(CHROME_IDENTITY.ua);
+      }
+    } catch {}
+  };
+
+  const checkOAuthCompletion = (navUrl) => {
+    if (completed || authWin.isDestroyed()) return;
+    const h = googleAuthCompat.parseHostname(navUrl);
+    if (!h) return;
+    if (googleAuthCompat.isGoogleAuthHost(h)) {
+      sawGoogleHost = true;
+      return;
+    }
+    // Once redirected away from Google Auth back to the originating app (e.g. github.com), sync parent tab
+    if (sawGoogleHost && googleAuthCompat.isSafeExternalHttpsUrl(navUrl)) {
+      completed = true;
+      setTimeout(() => {
+        sendToRenderer('velo:google-auth-completed', {
+          webContentsId: sourceWcId,
+          url: navUrl
+        });
+        if (!authWin.isDestroyed()) {
+          try { authWin.close(); } catch {}
+        }
+      }, 300);
+    }
+  };
+
+  authWin.webContents.setUserAgent(
+    sawGoogleHost ? googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA : CHROME_IDENTITY.ua
+  );
+  authWin.webContents.on('will-navigate', (_e, navUrl) => syncAuthWindowUa(navUrl));
+  authWin.webContents.on('will-redirect', (_e, navUrl) => syncAuthWindowUa(navUrl));
+  authWin.webContents.on('did-navigate', (_e, navUrl) => checkOAuthCompletion(navUrl));
+  authWin.webContents.on('did-navigate-in-page', (_e, navUrl) => checkOAuthCompletion(navUrl));
+
+  authWin.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
+    if (googleAuthCompat.isSafeExternalHttpsUrl(popupUrl)) {
+      syncAuthWindowUa(popupUrl);
+      authWin.loadURL(popupUrl).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  authWin.on('closed', () => {
+    if (googleAuthWindow === authWin) {
+      googleAuthWindow = null;
+    }
+  });
+
+  authWin.loadURL(startUrl).catch(() => {});
+  return { ok: true, url: startUrl };
 }
 
 // --- Dedicated Floating Always-On-Top Picture-in-Picture Window ---
@@ -712,11 +789,14 @@ function lockPasswordVaultOnly(reason = 'manual') {
     passwordMasterKey = null;
   }
   stopPwAutoLockTimer();
+  if (wasUnlocked) {
+    pwLockReason = reason === 'inactivity' ? 'inactivity' : 'manual';
+  }
   if (wasUnlocked && mainWindow && !mainWindow.isDestroyed()) {
     if (!mediaVaultMasterKey) {
       try { mainWindow.setContentProtection(false); } catch {}
     }
-    sendToRenderer('velo:vaults-auto-locked', { reason, passwordOnly: true });
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordOnly: true, lockReason: pwLockReason });
   }
 }
 
@@ -731,22 +811,31 @@ function lockSensitiveVaultsOnBackground(reason = 'background') {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
     stopPwAutoLockTimer();
+    pwLockReason = 'background';
     lockedPassword = true;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (!passwordMasterKey && !mediaVaultMasterKey) {
       try { mainWindow.setContentProtection(false); } catch {}
     }
-    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: lockedPassword });
+    sendToRenderer('velo:vaults-auto-locked', {
+      reason,
+      passwordLocked: lockedPassword,
+      lockReason: lockedPassword ? 'background' : pwLockReason
+    });
   }
 }
 
 function lockAllSensitiveVaults(reason = 'system') {
+  const hadPw = Boolean(passwordMasterKey);
   if (passwordMasterKey) {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
   stopPwAutoLockTimer();
+  if (hadPw) {
+    pwLockReason = 'background';
+  }
   if (mediaVaultMasterKey) {
     mediaVaultMasterKey.fill(0);
     mediaVaultMasterKey = null;
@@ -754,7 +843,7 @@ function lockAllSensitiveVaults(reason = 'system') {
   wipeVaultPreviews();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.setContentProtection(false); } catch {}
-    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: true });
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: true, lockReason: pwLockReason });
   }
 }
 
@@ -864,6 +953,33 @@ app.on('web-contents-created', (_event, wc) => {
       if (!currentUa || /electron\/|velo-browser/i.test(currentUa)) {
         wc.setUserAgent(CHROME_IDENTITY.ua);
       }
+
+      const syncWebviewAuthUa = (targetUrl) => {
+        try {
+          const h = googleAuthCompat.parseHostname(targetUrl);
+          const curUa = String(wc.getUserAgent() || '');
+          if (googleAuthCompat.isGoogleAuthHost(h)) {
+            if (curUa !== googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA) {
+              wc.setUserAgent(googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA);
+            }
+          } else if (curUa === googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA) {
+            wc.setUserAgent(CHROME_IDENTITY.ua);
+          }
+        } catch {}
+      };
+
+      wc.on('will-navigate', (_e, navUrl) => syncWebviewAuthUa(navUrl));
+      wc.on('will-redirect', (_e, navUrl) => syncWebviewAuthUa(navUrl));
+
+      // Route Google Sign-In OAuth popups into Velo's dedicated session-sharing native auth window
+      wc.setWindowOpenHandler(({ url: popupUrl }) => {
+        const popupHost = googleAuthCompat.parseHostname(popupUrl);
+        if (googleAuthCompat.isSafeExternalHttpsUrl(popupUrl) && googleAuthCompat.isGoogleAuthHost(popupHost)) {
+          openGoogleAuthPopupWindow({ url: popupUrl, sourceWebContents: wc });
+          return { action: 'deny' };
+        }
+        return { action: 'allow' };
+      });
     }
   } catch {}
   wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
@@ -2276,7 +2392,8 @@ ipcMain.handle('pw:status', () => {
     count: Array.isArray(store.items) ? store.items.length : 0,
     keyFingerprint: store.config ? store.config.keyFingerprint : null,
     iterations: store.config ? store.config.iterations : cryptoEngine.KDF_ITERATIONS,
-    windowsHelloEnabled: Boolean(store.windowsHello && store.windowsHello.enabled && store.windowsHello.protectedKeyBase64)
+    windowsHelloEnabled: Boolean(store.windowsHello && store.windowsHello.enabled && store.windowsHello.protectedKeyBase64),
+    lockReason: passwordMasterKey ? 'none' : pwLockReason
   };
 });
 
@@ -2287,6 +2404,7 @@ ipcMain.handle('pw:setup', (_event, passphrase) => {
   const { config, masterKey } = cryptoEngine.createVaultConfig(passphrase);
   if (passwordMasterKey) passwordMasterKey.fill(0);
   passwordMasterKey = masterKey;
+  pwLockReason = 'none';
   writeJsonAtomic(PW_VAULT_PATH(), { config, items: [] });
   restartPwAutoLockTimer();
   return { ok: true, keyFingerprint: config.keyFingerprint };
@@ -2301,6 +2419,7 @@ ipcMain.handle('pw:unlock', (_event, passphrase) => {
   }
   if (passwordMasterKey) passwordMasterKey.fill(0);
   passwordMasterKey = masterKey;
+  pwLockReason = 'none';
   restartPwAutoLockTimer();
   return { ok: true, keyFingerprint: store.config.keyFingerprint };
 });
@@ -2310,6 +2429,7 @@ ipcMain.handle('pw:lock', () => {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  pwLockReason = 'manual';
   stopPwAutoLockTimer();
   return { ok: true };
 });
@@ -2500,6 +2620,7 @@ ipcMain.handle('pw:bio-unlock', async () => {
     }
     if (passwordMasterKey) passwordMasterKey.fill(0);
     passwordMasterKey = candidateKey;
+    pwLockReason = 'none';
     restartPwAutoLockTimer();
     return { ok: true, keyFingerprint: store.config.keyFingerprint };
   } catch (err) {
@@ -3034,5 +3155,25 @@ ipcMain.handle('vault:delete-item', (_event, id) => {
   }
   const items = (store.items || []).filter((x) => x.id !== id);
   writeJsonAtomic(MEDIA_VAULT_PATH(), { ...store, items });
+  return { ok: true };
+});
+
+// --- Google / GitHub OAuth Compatibility IPC ---
+ipcMain.handle('auth:open-google-window', (_event, payload = {}) => {
+  const { url = '', fallbackUrl = '', webContentsId = null, isPrivate = false } = payload || {};
+  const sourceWc = webContentsId ? webContents.fromId(Number(webContentsId)) : null;
+  return openGoogleAuthPopupWindow({
+    url,
+    fallbackUrl,
+    sourceWebContents: sourceWc,
+    isPrivate: Boolean(isPrivate)
+  });
+});
+
+ipcMain.handle('auth:open-external-https', async (_event, rawUrl) => {
+  if (!googleAuthCompat.isSafeExternalHttpsUrl(rawUrl)) {
+    throw new Error('Only secure HTTPS links can be opened in your system browser.');
+  }
+  await shell.openExternal(String(rawUrl).trim());
   return { ok: true };
 });

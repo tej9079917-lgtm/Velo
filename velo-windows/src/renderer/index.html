@@ -177,6 +177,19 @@
       </div>
     </div>
 
+    <!-- Inline Google Sign-In Compatibility Recovery Bar -->
+    <div id="google-auth-recovery-bar" class="google-auth-recovery-bar hidden" role="status" aria-live="polite">
+      <div class="google-auth-recovery-left">
+        <span class="google-auth-badge">Google Sign-In Compat</span>
+        <span id="google-auth-recovery-text" class="google-auth-recovery-text">Google blocked embedded sign-in on this page. Continue in Velo's dedicated auth window or your system browser.</span>
+      </div>
+      <div class="google-auth-recovery-actions">
+        <button id="btn-google-auth-window" class="primary-btn">Open Auth Window</button>
+        <button id="btn-google-auth-external" class="small-btn">System Browser</button>
+        <button id="btn-google-auth-dismiss" class="icon-btn" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
     <!-- Main Browser Workspace -->
     <main id="workspace">
       <section id="primary-pane" class="pane">
@@ -704,6 +717,10 @@
           <div id="pw-auth-view" class="auth-card">
             <h3 id="pw-auth-heading">Unlock Password Vault</h3>
             <p id="pw-auth-desc" class="modal-sub">Screen capture protection is enabled while this vault is open.</p>
+            <div id="pw-inactivity-banner" class="pw-inactivity-banner hidden" role="status">
+              <span class="pw-inactivity-dot"></span>
+              <span id="pw-inactivity-banner-text">Locked after inactivity — verify with Windows Hello to resume.</span>
+            </div>
             <form id="pw-auth-form" class="stacked-form" autocomplete="off">
               <input id="pw-master-input" type="password" class="text-input" placeholder="Enter Master Passphrase (min 6 chars)" required />
               <input id="pw-master-confirm" type="password" class="text-input hidden" placeholder="Confirm Master Passphrase" />

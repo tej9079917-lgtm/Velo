@@ -124,6 +124,13 @@ sealed interface VaultGateState {
     data class Error(val message: String) : VaultGateState
 }
 
+enum class VaultLockReason {
+    NONE,
+    MANUAL,
+    INACTIVITY,
+    BACKGROUND
+}
+
 data class DecryptedOfflineReaderState(
     val item: ReadingListItem,
     val htmlContent: String,
@@ -471,14 +478,28 @@ class BrowserViewModel(
     val vaultAutoLockRemainingSec: StateFlow<Int> = _vaultAutoLockRemainingSec.asStateFlow()
     private var vaultAutoLockJob: Job? = null
 
+    private val _vaultLockReason = MutableStateFlow(VaultLockReason.NONE)
+    val vaultLockReason: StateFlow<VaultLockReason> = _vaultLockReason.asStateFlow()
+
+    private val _vaultLockEventId = MutableStateFlow(0)
+    val vaultLockEventId: StateFlow<Int> = _vaultLockEventId.asStateFlow()
+
+    private var pendingBiometricReauthOnResume: Boolean = false
+
     // --- COUNTRY VPN PROXY & RANDOM LOCATION ROTATION BUFFER ---
     private val vpnProxyManager = VpnProxyManager(appContext)
-    private val _vpnState = MutableStateFlow(
-        VpnUiState(isSupportedOnDevice = vpnProxyManager.isProxyOverrideSupported())
-    )
+    private var vpnSupportChecked: Boolean = false
+    private val _vpnState = MutableStateFlow(VpnUiState(isSupportedOnDevice = true))
     val vpnState: StateFlow<VpnUiState> = _vpnState.asStateFlow()
     private var vpnConnectJob: Job? = null
     private var vpnRotationJob: Job? = null
+
+    private fun ensureVpnDeviceSupportChecked() {
+        if (vpnSupportChecked) return
+        vpnSupportChecked = true
+        val supported = vpnProxyManager.isProxyOverrideSupported()
+        _vpnState.update { it.copy(isSupportedOnDevice = supported) }
+    }
 
     private val vaultConfigStream: StateFlow<Result<LocalVaultConfigEntity?>?> =
         localVaultRepository.vaultConfig
@@ -660,6 +681,8 @@ class BrowserViewModel(
                 localPrefs.clearBiometricWrappedKey()
                 BiometricVaultManager.deleteKeystoreKey()
                 _vaultKey.value = bundle.derivedKey
+                _vaultLockReason.value = VaultLockReason.NONE
+                pendingBiometricReauthOnResume = false
                 restartVaultAutoLockTimer()
                 showTransientBanner("Local 3-Layer E2EE Vault initialized (${bundle.keyFingerprint}).")
                 if (settings.value.notificationsEnabled) {
@@ -698,6 +721,8 @@ class BrowserViewModel(
                 }
                 if (key != null) {
                     _vaultKey.value = key
+                    _vaultLockReason.value = VaultLockReason.NONE
+                    pendingBiometricReauthOnResume = false
                     restartVaultAutoLockTimer()
                     showTransientBanner("Local Vault unlocked (${config.keyFingerprint}).")
                 } else {
@@ -764,6 +789,8 @@ class BrowserViewModel(
                 }
                 if (verifiedKey != null) {
                     _vaultKey.value = verifiedKey
+                    _vaultLockReason.value = VaultLockReason.NONE
+                    pendingBiometricReauthOnResume = false
                     restartVaultAutoLockTimer()
                     showTransientBanner("Local Vault unlocked with Biometrics (${config.keyFingerprint}).")
                 } else {
@@ -790,14 +817,20 @@ class BrowserViewModel(
         }
     }
 
-    fun lockVault(reasonBanner: String? = null) {
+    fun lockVault(
+        reasonBanner: String? = null,
+        reason: VaultLockReason = VaultLockReason.MANUAL,
+        keepModalOpenForReauth: Boolean = false
+    ) {
         val wasUnlocked = _vaultKey.value != null
         vaultAutoLockJob?.cancel()
         vaultAutoLockJob = null
         _vaultAutoLockRemainingSec.value = 0
         _vaultKey.value = null
         _offlineReaderState.value = null
-        if (_activeOverlay.value == ActiveOverlay.PASSWORD_VAULT) {
+        _vaultLockReason.value = reason
+        _vaultLockEventId.update { it + 1 }
+        if (!keepModalOpenForReauth && _activeOverlay.value == ActiveOverlay.PASSWORD_VAULT) {
             _activeOverlay.value = ActiveOverlay.NONE
         }
         if (wasUnlocked && !reasonBanner.isNullOrBlank()) {
@@ -832,7 +865,22 @@ class BrowserViewModel(
     fun onAppMovedToBackground() {
         lockSecretMediaVault()
         if (vaultLockOnBackground.value && _vaultKey.value != null) {
-            lockVault(reasonBanner = "Password Vault auto-locked on app switch.")
+            val vaultWasOpen = _activeOverlay.value == ActiveOverlay.PASSWORD_VAULT
+            pendingBiometricReauthOnResume = true
+            lockVault(
+                reasonBanner = "Password Vault auto-locked on app switch.",
+                reason = VaultLockReason.BACKGROUND,
+                keepModalOpenForReauth = vaultWasOpen
+            )
+        }
+    }
+
+    fun onAppResumedToForeground() {
+        if (pendingBiometricReauthOnResume && _vaultKey.value == null) {
+            pendingBiometricReauthOnResume = false
+            if (_activeOverlay.value == ActiveOverlay.PASSWORD_VAULT) {
+                _vaultLockEventId.update { it + 1 }
+            }
         }
     }
 
@@ -858,7 +906,12 @@ class BrowserViewModel(
                 _vaultAutoLockRemainingSec.value = remaining.coerceAtLeast(0)
             }
             if (isActive && remaining <= 0 && _vaultKey.value != null) {
-                lockVault(reasonBanner = "Password Vault auto-locked after $minutes min of inactivity.")
+                val vaultCurrentlyOpen = _activeOverlay.value == ActiveOverlay.PASSWORD_VAULT
+                lockVault(
+                    reasonBanner = "Password Vault auto-locked after $minutes min of inactivity.",
+                    reason = VaultLockReason.INACTIVITY,
+                    keepModalOpenForReauth = vaultCurrentlyOpen
+                )
             }
         }
     }
@@ -866,6 +919,7 @@ class BrowserViewModel(
     // --- IN-BROWSER COUNTRY VPN & RANDOM LOCATION ROTATION BUFFER ---
 
     fun refreshVpnDirectory() {
+        ensureVpnDeviceSupportChecked()
         if (_vpnState.value.isRefreshingDirectory) return
         viewModelScope.launch {
             _vpnState.update { cur ->
@@ -920,6 +974,7 @@ class BrowserViewModel(
     }
 
     fun connectToVpnServer(server: VpnServerEndpoint, isRotationHop: Boolean = false) {
+        ensureVpnDeviceSupportChecked()
         vpnConnectJob?.cancel()
         vpnConnectJob = viewModelScope.launch {
             val validationError = VpnProxyManager.validateServerEndpoint(server.protocol, server.host, server.port)
@@ -1462,6 +1517,9 @@ class BrowserViewModel(
     // --- NAVIGATION, TABS & SPLIT-SCREEN ---
 
     fun setOverlay(overlay: ActiveOverlay) {
+        if (overlay == ActiveOverlay.VPN_PROXY) {
+            ensureVpnDeviceSupportChecked()
+        }
         _activeOverlay.value = overlay
     }
 

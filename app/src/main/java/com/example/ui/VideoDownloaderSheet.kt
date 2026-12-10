@@ -82,13 +82,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.browser.ActiveDownloadProgress
-import com.example.browser.DetectedImageMedia
 import com.example.browser.DetectedVideoMedia
 import com.example.browser.DownloadFileFilter
 import com.example.browser.DownloadSortOrder
 import com.example.browser.DownloadTransferStatus
 import com.example.browser.DownloadedMediaItem
-import com.example.browser.ImageDownloadFormat
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber

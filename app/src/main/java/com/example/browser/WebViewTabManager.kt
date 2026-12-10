@@ -18,6 +18,7 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.os.Message
 import androidx.annotation.Keep
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withScale
@@ -139,6 +140,7 @@ class WebViewTabManager(
             (tab.url.startsWith("http://", ignoreCase = true) || tab.url.startsWith("https://", ignoreCase = true))
         ) {
             currentHosts[tab.id] = tab.url.toUri().host.orEmpty()
+            applyAuthCompatibilityForUrl(created, tab, tab.url)
             created.loadUrl(tab.url)
         }
         return created
@@ -204,7 +206,8 @@ class WebViewTabManager(
             )
             settings.apply {
                 javaScriptEnabled = true
-                javaScriptCanOpenWindowsAutomatically = false
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(true)
                 allowFileAccess = false
                 allowContentAccess = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -214,6 +217,7 @@ class WebViewTabManager(
                 displayZoomControls = false
                 setSupportZoom(true)
                 mediaPlaybackRequiresUserGesture = false
+                userAgentString = sanitizeAndroidWebViewUa(userAgentString)
                 if (tab.isPrivate) {
                     domStorageEnabled = false
                     cacheMode = WebSettings.LOAD_NO_CACHE
@@ -243,6 +247,36 @@ class WebViewTabManager(
                     if (!title.isNullOrBlank()) {
                         callbacks.onTitleReceived(tab.id, title)
                     }
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val parentWebView = view ?: return false
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val tempWebView = WebView(context)
+                    tempWebView.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            popupView: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val popupUri = request?.url ?: return true
+                            val popupScheme = popupUri.scheme?.lowercase()
+                            if (popupScheme == "http" || popupScheme == "https") {
+                                val targetUrl = popupUri.toString()
+                                applyAuthCompatibilityForUrl(parentWebView, tab, targetUrl)
+                                parentWebView.loadUrl(targetUrl)
+                            }
+                            popupView?.destroy()
+                            return true
+                        }
+                    }
+                    transport.webView = tempWebView
+                    resultMsg.sendToTarget()
+                    return true
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest?) {
@@ -381,6 +415,15 @@ class WebViewTabManager(
                         )
                         return true
                     }
+                    // Domain-scoped Google/GitHub OAuth compatibility: update UA + 3P cookies before request fires
+                    if (view != null && (scheme == "http" || scheme == "https")) {
+                        val targetUrl = uri.toString()
+                        val uaChanged = applyAuthCompatibilityForUrl(view, tab, targetUrl)
+                        if (uaChanged && request.isForMainFrame) {
+                            view.loadUrl(targetUrl)
+                            return true
+                        }
+                    }
                     return false
                 }
 
@@ -391,8 +434,11 @@ class WebViewTabManager(
                     val reqUrl = request?.url?.toString() ?: return null
                     if (request.isForMainFrame) return null
                     val pageHost = currentHosts[tab.id].orEmpty()
-                    val decision = AdBlockerEngine.evaluateRequest(reqUrl, pageHost, adBlockEnabled)
                     val reqHost = request.url?.host.orEmpty()
+                    if (isGoogleAuthHost(pageHost) || isGoogleAuthHost(reqHost) || isOAuthCookieFlowHost(pageHost)) {
+                        return super.shouldInterceptRequest(view, request)
+                    }
+                    val decision = AdBlockerEngine.evaluateRequest(reqUrl, pageHost, adBlockEnabled)
                     val resType = classifyResourceType(reqUrl)
 
                     if (pendingLogs.size < 180) {
@@ -483,18 +529,61 @@ class WebViewTabManager(
         if (bypassHttpsCheck) {
             httpBypassUrls.add(url)
         }
-        val targetUa = WebAppService.requiredUserAgentForUrl(url, tab.isDesktopMode)
-        if (wv.settings.userAgentString != targetUa) {
-            wv.settings.userAgentString = targetUa
-        }
-        // Enable 3rd-party cookies selectively for Spotify/WhatsApp/Instagram auth flows when not private
-        val matchedApp = WebAppService.matchForUrl(url)
-        if (!tab.isPrivate) {
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, matchedApp != null)
-        }
+        applyAuthCompatibilityForUrl(wv, tab, url)
         currentHosts[tab.id] = host
         wv.loadUrl(url)
         return true
+    }
+
+    private fun applyAuthCompatibilityForUrl(wv: WebView, tab: BrowserTab, url: String): Boolean {
+        val host = try {
+            url.toUri().host.orEmpty().lowercase().removePrefix("www.")
+        } catch (_: Exception) {
+            ""
+        }
+        val manualMode = tabUserAgents[tab.id] ?: if (tab.isDesktopMode) UserAgentMode.DESKTOP else UserAgentMode.DEFAULT
+        val targetUa = when {
+            isGoogleAuthHost(host) -> GOOGLE_AUTH_FIREFOX_UA
+            else -> WebAppService.requiredUserAgentForUrl(url, tab.isDesktopMode)
+                ?: resolveUserAgentString(manualMode)
+                ?: safeDefaultUserAgent()
+        }
+        val uaChanged = wv.settings.userAgentString != targetUa
+        if (uaChanged) {
+            wv.settings.userAgentString = targetUa
+        }
+        // Preserve 3rd-party cookies for OAuth sign-in flows (GitHub <-> Google) and Web Apps Hub when not private
+        val matchedApp = WebAppService.matchForUrl(url)
+        if (!tab.isPrivate) {
+            val allowThirdParty = matchedApp != null || isGoogleAuthHost(host) || isOAuthCookieFlowHost(host)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, allowThirdParty)
+        }
+        return uaChanged
+    }
+
+    private fun safeDefaultUserAgent(): String {
+        val raw = try {
+            WebSettings.getDefaultUserAgent(context)
+        } catch (_: Throwable) {
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        }
+        return sanitizeAndroidWebViewUa(raw)
+    }
+
+    fun retryGoogleAuthInCompatMode(tab: BrowserTab) {
+        val wv = webViews[tab.id] ?: return
+        wv.settings.userAgentString = GOOGLE_AUTH_FIREFOX_UA
+        if (!tab.isPrivate) {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+            CookieManager.getInstance().flush()
+        }
+        // Step back past /signin/rejected to re-initiate the OAuth handshake with the clean compat UA
+        if (wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            wv.loadUrl("https://accounts.google.com/ServiceLogin")
+        }
     }
 
     fun loadOfflineHtml(tab: BrowserTab, baseUrl: String, html: String) {
@@ -510,7 +599,7 @@ class WebViewTabManager(
     fun setTabUserAgent(tabId: String, mode: UserAgentMode) {
         tabUserAgents[tabId] = mode
         val wv = webViews[tabId] ?: return
-        wv.settings.userAgentString = resolveUserAgentString(mode)
+        wv.settings.userAgentString = resolveUserAgentString(mode) ?: safeDefaultUserAgent()
         wv.settings.useWideViewPort = true
         wv.settings.loadWithOverviewMode = true
         if (!wv.url.isNullOrBlank()) {
@@ -523,7 +612,7 @@ class WebViewTabManager(
         UserAgentMode.DESKTOP -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         UserAgentMode.MOBILE -> "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         UserAgentMode.IPHONE -> "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
-        UserAgentMode.FIREFOX -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0"
+        UserAgentMode.FIREFOX -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
     }
 
     fun setTabZoom(tabId: String, zoomPercent: Int) {
@@ -1395,6 +1484,63 @@ class WebViewTabManager(
         private const val MAX_BRIDGE_CHARS = 40 * 1024 * 1024
         private const val MAX_LIVE_WEBVIEWS = 6
         private const val TELEMETRY_BATCH_MS = 60L
+        private const val GOOGLE_AUTH_FIREFOX_UA =
+            "Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0"
+
+        fun sanitizeAndroidWebViewUa(rawUa: String?): String {
+            val base = rawUa.orEmpty().trim()
+            if (base.isBlank()) {
+                return "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            }
+            return base
+                .replace("; wv)", ")")
+                .replace(Regex("""\bVersion/\d+(\.\d+)*\s*"""), "")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+        }
+
+        fun isGoogleAuthHost(rawHost: String): Boolean {
+            val host = rawHost.trim().lowercase().removePrefix("www.")
+            if (host.isBlank()) return false
+            return host == "accounts.google.com" ||
+                host.startsWith("accounts.google.") ||
+                host == "accounts.youtube.com" ||
+                host == "oauth2.googleapis.com" ||
+                host == "myaccount.google.com"
+        }
+
+        fun isOAuthCookieFlowHost(rawHost: String): Boolean {
+            val host = rawHost.trim().lowercase().removePrefix("www.")
+            if (host.isBlank()) return false
+            return host == "github.com" ||
+                host.endsWith(".github.com") ||
+                host == "google.com" ||
+                host.endsWith(".google.com") ||
+                host == "gstatic.com" ||
+                host.endsWith(".gstatic.com") ||
+                host == "googleusercontent.com" ||
+                host.endsWith(".googleusercontent.com") ||
+                host == "login.microsoftonline.com" ||
+                host == "appleid.apple.com"
+        }
+
+        fun isGoogleSignInRejectedUrl(rawUrl: String?): Boolean {
+            val url = rawUrl.orEmpty().trim()
+            if (!url.startsWith("https://", ignoreCase = true)) return false
+            return try {
+                val uri = url.toUri()
+                val host = uri.host.orEmpty().lowercase()
+                val path = uri.path.orEmpty().lowercase()
+                isGoogleAuthHost(host) && (
+                    path.contains("/signin/rejected") ||
+                        path.contains("/rejected") ||
+                        path.contains("/disabled")
+                    )
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         private val DIRECT_DOWNLOAD_EXTENSIONS = mapOf(
             ".pdf" to "application/pdf",
             ".zip" to "application/zip",
