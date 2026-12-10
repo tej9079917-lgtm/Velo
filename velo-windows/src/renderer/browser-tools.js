@@ -363,6 +363,18 @@ window.createVeloBrowserTools = function createVeloBrowserTools(ctx) {
     syncToolsUi();
   }
 
+  function getCleanDefaultUa() {
+    const stripped = String(navigator.userAgent || '')
+      .replace(/\s*velo[-a-z0-9]*\/[^\s]+/gi, '')
+      .replace(/\s*Electron\/[^\s]+/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (/Chrome\/\d+/i.test(stripped) && !/Electron/i.test(stripped)) {
+      return stripped;
+    }
+    return USER_AGENTS.desktop.ua;
+  }
+
   function applyUserAgentToTab(tab, modeKey) {
     if (!tab) return;
     const preset = USER_AGENTS[modeKey] || USER_AGENTS.default;
@@ -370,11 +382,7 @@ window.createVeloBrowserTools = function createVeloBrowserTools(ctx) {
     const wv = tabWebviews.get(tab.id);
     if (wv && tab.url && tab.url !== NEWTAB_URL) {
       try {
-        if (preset.ua) {
-          wv.setUserAgent(preset.ua);
-        } else {
-          wv.setUserAgent(navigator.userAgent);
-        }
+        wv.setUserAgent(preset.ua || getCleanDefaultUa());
         wv.reload();
       } catch {}
     }

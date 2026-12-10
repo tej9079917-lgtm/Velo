@@ -34,6 +34,9 @@
   const probedStreamCache = new Map();
   let proPlayer = null;
   let browserTools = null;
+  let translatorCtrl = null;
+  let pwGeneratorCtrl = null;
+  let vpnAutoLockCtrl = null;
   let splitWebview = null;
   let revealTimers = new Map();
   const inAppPipState = { active: false, payload: null };
@@ -127,19 +130,52 @@
   }
 
   // --- Modal Helpers ---
+  let pwModalCloseTimer = null;
+  let pwHelloBusy = false;
+
   function openModal(id) {
-    $(id).classList.remove('hidden');
+    const node = $(id);
+    if (!node) return;
+    if (id === 'modal-passwords') {
+      if (pwModalCloseTimer) {
+        clearTimeout(pwModalCloseTimer);
+        pwModalCloseTimer = null;
+      }
+      node.classList.remove('hidden', 'vault-closing', 'vault-open');
+      // Force starting frame before applying spring scale-up class
+      void node.offsetWidth;
+      requestAnimationFrame(() => {
+        node.classList.add('vault-open');
+      });
+      return;
+    }
+    node.classList.remove('hidden');
   }
 
   function closeModal(id) {
-    $(id).classList.add('hidden');
+    const node = $(id);
+    if (!node) return;
+    if (id === 'modal-passwords') {
+      if (node.classList.contains('hidden')) return;
+      node.classList.remove('vault-open');
+      node.classList.add('vault-closing');
+      if (pwModalCloseTimer) clearTimeout(pwModalCloseTimer);
+      pwModalCloseTimer = setTimeout(() => {
+        node.classList.add('hidden');
+        node.classList.remove('vault-closing');
+        pwModalCloseTimer = null;
+        velo.setContentProtection(false).catch(() => {});
+      }, 180);
+      return;
+    }
+    node.classList.add('hidden');
     if (id === 'modal-player' && proPlayer) {
       proPlayer.pauseAndClose();
     }
     if (id === 'modal-reader' && browserTools) {
       browserTools.stopReaderTts();
     }
-    if (id === 'modal-passwords' || id === 'modal-secret-vault') {
+    if (id === 'modal-secret-vault') {
       velo.setContentProtection(false).catch(() => {});
     }
   }
@@ -190,12 +226,26 @@
     return tab;
   }
 
+  function getCleanChromeUserAgent() {
+    const raw = String(navigator.userAgent || '');
+    const stripped = raw
+      .replace(/\s*velo[-a-z0-9]*\/[^\s]+/gi, '')
+      .replace(/\s*Electron\/[^\s]+/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (/Chrome\/\d+/i.test(stripped) && !/Electron/i.test(stripped)) {
+      return stripped;
+    }
+    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  }
+
   function ensureWebviewForTab(tab, urlToLoad) {
     let wv = tabWebviews.get(tab.id);
     if (!wv) {
       wv = document.createElement('webview');
       wv.setAttribute('allowpopups', '');
       wv.setAttribute('partition', tab.isPrivate ? `velo-private-${tab.id}` : 'persist:velo-main');
+      wv.setAttribute('useragent', getCleanChromeUserAgent());
       wv.className = 'inactive-wv';
 
       wv.addEventListener('did-start-loading', () => {
@@ -231,6 +281,7 @@
         if (state.activeTabId === tab.id) {
           syncNavChrome();
         }
+        if (translatorCtrl) translatorCtrl.onTabNavigated(tab.id, e.url);
       };
       wv.addEventListener('did-navigate', onNavUpdate);
       wv.addEventListener('did-navigate-in-page', onNavUpdate);
@@ -279,6 +330,7 @@
     renderTabs();
     syncNavChrome();
     if (browserTools) browserTools.syncToolsUi();
+    if (translatorCtrl) translatorCtrl.onActiveTabChanged();
     if (!showStart) {
       syncInterceptedStreamsForActiveTab().catch(() => {});
       scanActiveWebviewMedia().catch(() => {});
@@ -294,6 +346,7 @@
       return;
     }
     if (browserTools) browserTools.clearTabAutoRefresh(id);
+    if (translatorCtrl) translatorCtrl.onTabClosed(id);
     if (!target.isPrivate && target.url && target.url !== NEWTAB_URL) {
       state.recentlyClosedTabs = state.recentlyClosedTabs || [];
       state.recentlyClosedTabs.unshift({
@@ -1408,31 +1461,140 @@
   }
 
   // --- 3-Layer Password Vault ---
-  async function openPasswordVaultModal() {
+  async function syncWindowsHelloUnlockedBar() {
+    const bar = $('pw-hello-bar');
+    const statusText = $('pw-hello-status-text');
+    const toggleBtn = $('btn-pw-hello-toggle');
+    if (!bar || !statusText || !toggleBtn) return;
+
+    const bio = await velo.pwBioStatus().catch(() => ({
+      available: false,
+      enabled: false,
+      reason: 'Windows Hello status unavailable.'
+    }));
+
+    bar.classList.toggle('hello-active', Boolean(bio.enabled));
+    toggleBtn.classList.toggle('hello-on-btn', Boolean(bio.enabled));
+    toggleBtn.setAttribute('data-hello-enabled', bio.enabled ? 'true' : 'false');
+
+    if (bio.enabled) {
+      statusText.textContent = 'Enabled — Auto-prompts Windows Hello (Fingerprint, Face, or PIN) when opening the vault.';
+      toggleBtn.textContent = 'Disable Windows Hello';
+      toggleBtn.disabled = false;
+    } else if (bio.available) {
+      statusText.textContent = 'Ready — Unlock faster with Windows Hello Fingerprint, Face, or PIN (protected via DPAPI).';
+      toggleBtn.textContent = 'Enable Windows Hello';
+      toggleBtn.disabled = false;
+    } else {
+      statusText.textContent = bio.reason || 'Set up Windows Hello in Windows Settings to enable quick unlock.';
+      toggleBtn.textContent = 'Unavailable';
+      toggleBtn.disabled = true;
+    }
+  }
+
+  async function triggerWindowsHelloUnlock(isAutoPrompt) {
+    if (pwHelloBusy) return;
+    const helloBtn = $('btn-pw-hello-unlock');
+    const hintEl = $('pw-hello-auth-hint');
+    pwHelloBusy = true;
+    if (helloBtn) {
+      helloBtn.disabled = true;
+      helloBtn.textContent = 'Waiting for Windows Hello...';
+    }
+    if (hintEl) {
+      hintEl.classList.remove('hidden');
+      hintEl.textContent = 'Complete Windows Hello verification, or cancel to use your Master Passphrase.';
+    }
+    try {
+      const res = await velo.pwBioUnlock();
+      if (res && res.ok) {
+        toast(`Vault unlocked with Windows Hello (${res.keyFingerprint})`);
+        await openPasswordVaultModal({ skipAutoHello: true, animateReveal: true });
+      } else if (res && !res.canceled && res.error) {
+        if (hintEl) {
+          hintEl.classList.remove('hidden');
+          hintEl.textContent = res.error;
+        }
+        if (!isAutoPrompt) toast(res.error);
+      } else if (hintEl) {
+        hintEl.classList.remove('hidden');
+        hintEl.textContent = 'Windows Hello dismissed. Enter your Master Passphrase or click above to retry.';
+        const masterInput = $('pw-master-input');
+        if (masterInput) masterInput.focus();
+      }
+    } catch (err) {
+      if (hintEl) {
+        hintEl.classList.remove('hidden');
+        hintEl.textContent = err.message || 'Windows Hello failed. Use your Master Passphrase.';
+      }
+    } finally {
+      pwHelloBusy = false;
+      if (helloBtn) {
+        helloBtn.disabled = false;
+        helloBtn.textContent = 'Unlock with Windows Hello (Fingerprint / Face / PIN)';
+      }
+    }
+  }
+
+  async function openPasswordVaultModal(options = {}) {
     await velo.setContentProtection(true).catch(() => {});
     const status = await velo.pwStatus();
-    $('pw-auth-view').classList.toggle('hidden', status.unlocked);
-    $('pw-unlocked-view').classList.toggle('hidden', !status.unlocked);
+    const authView = $('pw-auth-view');
+    const unlockedView = $('pw-unlocked-view');
+    authView.classList.toggle('hidden', status.unlocked);
+    unlockedView.classList.toggle('hidden', !status.unlocked);
     $('btn-pw-lock').classList.toggle('hidden', !status.unlocked);
 
     if (!status.unlocked) {
+      unlockedView.classList.remove('vault-view-reveal');
       $('pw-master-input').value = '';
       $('pw-master-confirm').value = '';
+      const genMasterBtn = $('btn-pw-gen-master');
+      const helloBtn = $('btn-pw-hello-unlock');
+      const hintEl = $('pw-hello-auth-hint');
+      if (hintEl) {
+        hintEl.classList.add('hidden');
+        hintEl.textContent = '';
+      }
       if (!status.configured) {
         $('pw-auth-heading').textContent = 'Create 3-Layer Encrypted Vault';
         $('pw-auth-desc').textContent = 'Protected with PBKDF2 (210,000 iterations), Ephemeral DEK AES-256-GCM, CBC-HMAC, and Outer GCM Seal.';
         $('pw-master-confirm').classList.remove('hidden');
+        if (genMasterBtn) genMasterBtn.classList.remove('hidden');
+        if (helloBtn) helloBtn.classList.add('hidden');
         $('pw-auth-submit').textContent = 'Initialize Vault';
       } else {
         $('pw-auth-heading').textContent = 'Unlock Password Vault';
         $('pw-auth-desc').textContent = `Key Fingerprint: ${status.keyFingerprint} • Screen capture protection active.`;
         $('pw-master-confirm').classList.add('hidden');
+        if (genMasterBtn) genMasterBtn.classList.add('hidden');
+        if (helloBtn) helloBtn.classList.toggle('hidden', !status.windowsHelloEnabled);
         $('pw-auth-submit').textContent = 'Unlock Vault';
       }
     } else {
+      if (options.animateReveal) {
+        unlockedView.classList.remove('vault-view-reveal');
+        void unlockedView.offsetWidth;
+        unlockedView.classList.add('vault-view-reveal');
+      }
       await renderPasswordEntries();
+      await syncWindowsHelloUnlockedBar();
+      if (pwGeneratorCtrl) pwGeneratorCtrl.onVaultOpened(true);
+      if (vpnAutoLockCtrl) await vpnAutoLockCtrl.syncAutoLockSettings();
     }
-    openModal('modal-passwords');
+
+    const modalWasHidden = $('modal-passwords').classList.contains('hidden');
+    if (modalWasHidden) {
+      openModal('modal-passwords');
+    }
+
+    if (!status.unlocked && status.configured && status.windowsHelloEnabled && !options.skipAutoHello) {
+      setTimeout(() => {
+        if (!$('modal-passwords').classList.contains('hidden')) {
+          triggerWindowsHelloUnlock(true).catch(() => {});
+        }
+      }, 200);
+    }
   }
 
   async function renderPasswordEntries() {
@@ -1591,6 +1753,7 @@
       splitWebview = document.createElement('webview');
       splitWebview.setAttribute('allowpopups', '');
       splitWebview.setAttribute('partition', 'persist:velo-main');
+      splitWebview.setAttribute('useragent', getCleanChromeUserAgent());
       splitWebview.src = 'https://www.google.com';
       $('split-url-input').value = 'https://www.google.com';
       $('split-webview-host').appendChild(splitWebview);
@@ -1867,12 +2030,43 @@
     });
 
     // Password Vault Modal
-    $('btn-pw-vault').addEventListener('click', openPasswordVaultModal);
+    $('btn-pw-vault').addEventListener('click', () => openPasswordVaultModal());
     $('btn-pw-lock').addEventListener('click', async () => {
       await velo.pwLock();
       closeModal('modal-passwords');
       toast('Password Vault locked');
     });
+    const helloUnlockBtn = $('btn-pw-hello-unlock');
+    if (helloUnlockBtn) {
+      helloUnlockBtn.addEventListener('click', () => {
+        triggerWindowsHelloUnlock(false).catch(() => {});
+      });
+    }
+    const helloToggleBtn = $('btn-pw-hello-toggle');
+    if (helloToggleBtn) {
+      helloToggleBtn.addEventListener('click', async () => {
+        const currentlyEnabled = helloToggleBtn.getAttribute('data-hello-enabled') === 'true';
+        helloToggleBtn.disabled = true;
+        try {
+          if (currentlyEnabled) {
+            await velo.pwBioDisable();
+            toast('Windows Hello quick unlock disabled');
+          } else {
+            helloToggleBtn.textContent = 'Verifying...';
+            const res = await velo.pwBioEnable();
+            if (res && res.ok) {
+              toast('Windows Hello quick unlock enabled!');
+            } else if (res && !res.canceled && res.error) {
+              toast(res.error);
+            }
+          }
+        } catch (err) {
+          toast(err.message || 'Could not update Windows Hello setting.');
+        } finally {
+          await syncWindowsHelloUnlockedBar();
+        }
+      });
+    }
     $('pw-auth-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const pass = $('pw-master-input').value;
@@ -1889,7 +2083,7 @@
         } else {
           await velo.pwUnlock(pass);
         }
-        await openPasswordVaultModal();
+        await openPasswordVaultModal({ skipAutoHello: true, animateReveal: true });
       } catch (err) {
         toast(err.message);
       }
@@ -1960,6 +2154,7 @@
     // Settings Modal
     $('btn-settings').addEventListener('click', () => {
       renderHistory();
+      if (translatorCtrl) translatorCtrl.syncSettingsUi().catch(() => {});
       openModal('modal-settings');
     });
     $('setting-adblock').addEventListener('change', (e) => {
@@ -2087,9 +2282,18 @@
       }
     });
 
-    velo.onVaultsAutoLocked(() => {
-      closeModal('modal-passwords');
-      closeModal('modal-secret-vault');
+    velo.onVaultsAutoLocked((payload) => {
+      const pwModal = $('modal-passwords');
+      const wasPwOpen = pwModal && !pwModal.classList.contains('hidden');
+      if (!payload || payload.passwordLocked !== false) {
+        closeModal('modal-passwords');
+      }
+      if (!payload || !payload.passwordOnly) {
+        closeModal('modal-secret-vault');
+      }
+      if (wasPwOpen && payload && payload.reason === 'inactivity') {
+        toast('Password Vault auto-locked after inactivity.');
+      }
     });
 
     // Auto-PiP when the main Velo Browser window is minimized while a video is playing
@@ -2173,10 +2377,36 @@
       refreshDownloads
     });
 
+    translatorCtrl = window.createVeloTranslatorController({
+      velo,
+      $,
+      toast,
+      openModal,
+      NEWTAB_URL,
+      getActiveTab,
+      tabWebviews
+    });
+    pwGeneratorCtrl = window.createVeloPasswordGeneratorController({
+      velo,
+      $,
+      toast
+    });
+    vpnAutoLockCtrl = window.createVeloVpnAndAutoLockController({
+      velo,
+      $,
+      el,
+      clearChildren,
+      toast,
+      openModal
+    });
+
     applyTheme();
     renderBookmarks();
     wireUiEvents();
     browserTools.wireAllToolEvents();
+    await translatorCtrl.initAndWire();
+    pwGeneratorCtrl.wireEvents();
+    await vpnAutoLockCtrl.initAndWire();
     wireMainEvents();
     refreshDownloads().catch(() => {});
     drawSpeedGauge(0, 'Ready to test');

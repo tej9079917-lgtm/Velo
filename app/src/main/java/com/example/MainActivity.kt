@@ -14,33 +14,28 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.webkit.MimeTypeMap
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.ai.GeminiPageTranslator
+import com.example.ai.configureAppCheck
 import com.example.browser.ExternalOpenRequest
 import com.example.browser.OfflinePageArchiver
 import com.example.crypto.SecretMediaVaultManager
 import com.example.data.local.LocalPreferencesStore
+import com.example.data.local.LocalVaultRepository
 import com.example.data.local.VeloDatabase
-import com.example.data.remote.VeloSyncRepository
-import com.example.data.remote.authStateFlow
-import com.example.data.remote.signOutGoogle
 import com.example.media.PdfEngine
 import com.example.media.SpeedTestEngine
 import com.example.media.VideoDownloadEngine
@@ -50,17 +45,11 @@ import com.example.ui.BrowserMainScreen
 import com.example.ui.PipRemoteCommand
 import com.example.ui.theme.VeloBrowserTheme
 import com.example.viewmodel.BrowserViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.flowOf
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private var pendingExternalUrl by mutableStateOf<String?>(null)
     private var pendingExternalFile by mutableStateOf<ExternalOpenRequest?>(null)
@@ -86,6 +75,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         captureExternalIntent(intent)
 
@@ -304,70 +294,17 @@ private fun VeloBrowserApp(
     onUpdatePipPlaybackState: (Boolean, Int, Int) -> Unit,
     onEnterPipMode: () -> Unit
 ) {
-    val context = LocalContext.current
-    val hasFirebase = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
-    val authFlow = remember(hasFirebase) {
-        if (hasFirebase) Firebase.auth.authStateFlow() else flowOf<FirebaseUser?>(null)
-    }
-    val initialUser = remember(hasFirebase) {
-        if (hasFirebase) Firebase.auth.currentUser else null
-    }
-    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = initialUser)
-    val user = currentUser
-    val sessionKey = user?.uid ?: "local_guest"
-
-    key(sessionKey) {
-        BrowserWorkspaceRoot(
-            sessionKey = sessionKey,
-            currentUserId = user?.uid,
-            userEmail = user?.email,
-            isInPipMode = isInPipMode,
-            pipCommandFlow = pipCommandFlow,
-            pendingExternalUrl = pendingExternalUrl,
-            pendingExternalFile = pendingExternalFile,
-            onConsumeExternalUrl = onConsumeExternalUrl,
-            onConsumeExternalFile = onConsumeExternalFile,
-            onUpdatePipPlaybackState = onUpdatePipPlaybackState,
-            onEnterPipMode = onEnterPipMode
-        )
-    }
-}
-
-@Composable
-private fun BrowserWorkspaceRoot(
-    sessionKey: String,
-    currentUserId: String?,
-    userEmail: String?,
-    isInPipMode: Boolean,
-    pipCommandFlow: SharedFlow<PipRemoteCommand>,
-    pendingExternalUrl: String?,
-    pendingExternalFile: ExternalOpenRequest?,
-    onConsumeExternalUrl: () -> Unit,
-    onConsumeExternalFile: () -> Unit,
-    onUpdatePipPlaybackState: (Boolean, Int, Int) -> Unit,
-    onEnterPipMode: () -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
     val viewModel: BrowserViewModel = viewModel(
-        key = sessionKey,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val syncRepository = if (currentUserId != null && FirebaseApp.getApps(app).isNotEmpty()) {
-                    val databaseId = app.getString(R.string.firestore_database_id)
-                    VeloSyncRepository(FirebaseFirestore.getInstance(databaseId))
-                } else {
-                    null
-                }
                 val localDb = VeloDatabase.getInstance(app)
                 BrowserViewModel(
                     appContext = app.applicationContext,
-                    syncRepository = syncRepository,
+                    localVaultRepository = LocalVaultRepository(localDb.localVaultDao()),
+                    geminiTranslator = GeminiPageTranslator(),
                     cachedPageDao = localDb.cachedPageDao(),
                     localShortcutDao = localDb.localShortcutDao(),
                     scratchpadClipDao = localDb.scratchpadClipDao(),
@@ -381,8 +318,7 @@ private fun BrowserWorkspaceRoot(
                     videoDownloadEngine = VideoDownloadEngine(app),
                     pdfEngine = PdfEngine(app),
                     speedTestEngine = SpeedTestEngine(app),
-                    secretVaultManager = SecretMediaVaultManager(app),
-                    currentUserId = currentUserId
+                    secretVaultManager = SecretMediaVaultManager(app)
                 )
             }
         }
@@ -397,7 +333,6 @@ private fun BrowserWorkspaceRoot(
     ) {
         BrowserMainScreen(
             viewModel = viewModel,
-            userEmail = userEmail,
             isInPipMode = isInPipMode,
             pipCommandFlow = pipCommandFlow,
             initialExternalUrl = pendingExternalUrl,
@@ -405,8 +340,7 @@ private fun BrowserWorkspaceRoot(
             onConsumeExternalUrl = onConsumeExternalUrl,
             onConsumeExternalFile = onConsumeExternalFile,
             onUpdatePipPlaybackState = onUpdatePipPlaybackState,
-            onEnterPipMode = onEnterPipMode,
-            onSignOut = { signOutGoogle(context, credentialManager, scope) }
+            onEnterPipMode = onEnterPipMode
         )
     }
 }

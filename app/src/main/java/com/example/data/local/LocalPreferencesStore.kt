@@ -23,6 +23,11 @@ data class SecretVaultConfig(
     val iterations: Int
 )
 
+data class BiometricWrappedKey(
+    val ciphertextBase64: String,
+    val ivBase64: String
+)
+
 class LocalPreferencesStore(private val context: Context) {
 
     companion object {
@@ -35,12 +40,28 @@ class LocalPreferencesStore(private val context: Context) {
         private val KEY_TRACKERS_BLOCKED = longPreferencesKey("trackers_blocked_total")
         private val KEY_CUSTOM_BLOCKED_HOSTS = stringSetPreferencesKey("custom_blocked_hosts")
         private val KEY_FOCUS_BLOCKLIST = stringSetPreferencesKey("focus_blocklist")
+        private val KEY_TRANSLATE_LANGUAGE = stringPreferencesKey("preferred_translate_language")
 
         // Secret Media Vault PBKDF2 verifier metadata (secret code is NEVER stored in plaintext)
         private val KEY_SECRET_VAULT_SALT = stringPreferencesKey("secret_vault_salt")
         private val KEY_SECRET_VAULT_VERIFIER = stringPreferencesKey("secret_vault_verifier")
         private val KEY_SECRET_VAULT_IV = stringPreferencesKey("secret_vault_iv")
         private val KEY_SECRET_VAULT_ITER = intPreferencesKey("secret_vault_iter")
+
+        // Biometric / Device Credential hardware-wrapped Vault Master Key (never plaintext)
+        private val KEY_VAULT_BIO_CIPHERTEXT = stringPreferencesKey("vault_bio_wrapped_key")
+        private val KEY_VAULT_BIO_IV = stringPreferencesKey("vault_bio_wrapped_iv")
+
+        // Password Vault Auto-Lock preferences
+        private val KEY_VAULT_AUTOLOCK_MIN = intPreferencesKey("vault_autolock_minutes")
+        private val KEY_VAULT_LOCK_ON_BG = booleanPreferencesKey("vault_lock_on_background")
+
+        // In-Browser Country VPN & Location Rotation Buffer preferences
+        private val KEY_VPN_BUFFER_MIN = intPreferencesKey("vpn_rotation_buffer_minutes")
+        private val KEY_VPN_CUSTOM_SERVERS_JSON = stringPreferencesKey("vpn_custom_servers_json")
+
+        const val DEFAULT_TRANSLATE_LANGUAGE = "en"
+        const val DEFAULT_VAULT_AUTOLOCK_MINUTES = 5
 
         val DEFAULT_FOCUS_DOMAINS: Set<String> = setOf(
             "x.com",
@@ -73,6 +94,10 @@ class LocalPreferencesStore(private val context: Context) {
         prefs[KEY_FOCUS_BLOCKLIST] ?: DEFAULT_FOCUS_DOMAINS
     }
 
+    val preferredTranslateLanguageFlow: Flow<String> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_TRANSLATE_LANGUAGE] ?: DEFAULT_TRANSLATE_LANGUAGE
+    }
+
     val secretVaultConfigFlow: Flow<SecretVaultConfig?> = context.veloDataStore.data.map { prefs ->
         val salt = prefs[KEY_SECRET_VAULT_SALT]
         val verifier = prefs[KEY_SECRET_VAULT_VERIFIER]
@@ -82,6 +107,74 @@ class LocalPreferencesStore(private val context: Context) {
             SecretVaultConfig(salt, verifier, iv, iter)
         } else {
             null
+        }
+    }
+
+    val biometricWrappedKeyFlow: Flow<BiometricWrappedKey?> = context.veloDataStore.data.map { prefs ->
+        val ct = prefs[KEY_VAULT_BIO_CIPHERTEXT]
+        val iv = prefs[KEY_VAULT_BIO_IV]
+        if (!ct.isNullOrBlank() && !iv.isNullOrBlank()) {
+            BiometricWrappedKey(ct, iv)
+        } else {
+            null
+        }
+    }
+
+    val vaultAutoLockMinutesFlow: Flow<Int> = context.veloDataStore.data.map { prefs ->
+        val raw = prefs[KEY_VAULT_AUTOLOCK_MIN] ?: DEFAULT_VAULT_AUTOLOCK_MINUTES
+        if (raw in setOf(0, 1, 5, 15, 30)) raw else DEFAULT_VAULT_AUTOLOCK_MINUTES
+    }
+
+    val vaultLockOnBackgroundFlow: Flow<Boolean> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_VAULT_LOCK_ON_BG] ?: true
+    }
+
+    val vpnRotationBufferMinutesFlow: Flow<Int> = context.veloDataStore.data.map { prefs ->
+        val raw = prefs[KEY_VPN_BUFFER_MIN] ?: 0
+        if (raw in setOf(0, 1, 3, 5, 10, 15, 30)) raw else 0
+    }
+
+    val vpnCustomServersJsonFlow: Flow<String> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_VPN_CUSTOM_SERVERS_JSON] ?: "[]"
+    }
+
+    suspend fun setVaultAutoLockMinutes(minutes: Int) {
+        val safe = if (minutes in setOf(0, 1, 5, 15, 30)) minutes else DEFAULT_VAULT_AUTOLOCK_MINUTES
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_VAULT_AUTOLOCK_MIN] = safe
+        }
+    }
+
+    suspend fun setVaultLockOnBackground(enabled: Boolean) {
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_VAULT_LOCK_ON_BG] = enabled
+        }
+    }
+
+    suspend fun setVpnRotationBufferMinutes(minutes: Int) {
+        val safe = if (minutes in setOf(0, 1, 3, 5, 10, 15, 30)) minutes else 0
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_VPN_BUFFER_MIN] = safe
+        }
+    }
+
+    suspend fun saveVpnCustomServersJson(json: String) {
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_VPN_CUSTOM_SERVERS_JSON] = json
+        }
+    }
+
+    suspend fun saveBiometricWrappedKey(ciphertextBase64: String, ivBase64: String) {
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_VAULT_BIO_CIPHERTEXT] = ciphertextBase64
+            prefs[KEY_VAULT_BIO_IV] = ivBase64
+        }
+    }
+
+    suspend fun clearBiometricWrappedKey() {
+        context.veloDataStore.edit { prefs ->
+            prefs.remove(KEY_VAULT_BIO_CIPHERTEXT)
+            prefs.remove(KEY_VAULT_BIO_IV)
         }
     }
 
@@ -164,6 +257,13 @@ class LocalPreferencesStore(private val context: Context) {
             val updated = (prefs[KEY_FOCUS_BLOCKLIST] ?: DEFAULT_FOCUS_DOMAINS).toMutableSet()
             updated.remove(domain)
             prefs[KEY_FOCUS_BLOCKLIST] = updated
+        }
+    }
+
+    suspend fun setPreferredTranslateLanguage(languageCode: String) {
+        val clean = languageCode.trim().lowercase().ifBlank { DEFAULT_TRANSLATE_LANGUAGE }
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_TRANSLATE_LANGUAGE] = clean
         }
     }
 }

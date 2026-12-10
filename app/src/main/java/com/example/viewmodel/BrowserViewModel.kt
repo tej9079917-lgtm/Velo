@@ -15,6 +15,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.GeminiPageTranslator
+import com.example.ai.PageTextSegment
 import com.example.browser.ActiveDownloadProgress
 import com.example.browser.ActiveOverlay
 import com.example.browser.AdBlockerEngine
@@ -32,6 +34,7 @@ import com.example.browser.ImageDownloadFormat
 import com.example.browser.ImageViewerRequest
 import com.example.browser.NetworkRequestLog
 import com.example.browser.OfflinePageArchiver
+import com.example.browser.PageTranslationStatus
 import com.example.browser.PdfDocumentItem
 import com.example.browser.ReaderArticle
 import com.example.browser.ReadingListItem
@@ -44,14 +47,24 @@ import com.example.browser.SpeedTestLiveState
 import com.example.browser.SpeedTestPhase
 import com.example.browser.SpeedTestRecord
 import com.example.browser.SplitPane
+import com.example.browser.TabTranslationState
 import com.example.browser.ThemeMode
 import com.example.browser.UserAgentMode
 import com.example.browser.VaultCredential
 import com.example.browser.VideoPlayerRequest
+import com.example.browser.VpnConnectionStatus
+import com.example.browser.VpnProtocol
+import com.example.browser.VpnProxyManager
+import com.example.browser.VpnServerEndpoint
+import com.example.browser.VpnUiState
 import com.example.browser.WebAppIntegrationMode
 import com.example.browser.WebAppService
+import com.example.crypto.BiometricAvailability
+import com.example.crypto.BiometricKeyInvalidatedException
+import com.example.crypto.BiometricVaultManager
 import com.example.crypto.E2EECryptoEngine
 import com.example.crypto.SecretMediaVaultManager
+import com.example.data.local.BiometricWrappedKey
 import com.example.data.local.CachedPageDao
 import com.example.data.local.CachedPageEntity
 import com.example.data.local.DownloadedMediaDao
@@ -59,6 +72,9 @@ import com.example.data.local.DownloadedMediaEntity
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.local.LocalShortcutDao
 import com.example.data.local.LocalShortcutEntity
+import com.example.data.local.LocalVaultConfigEntity
+import com.example.data.local.LocalVaultCredentialEntity
+import com.example.data.local.LocalVaultRepository
 import com.example.data.local.ScratchpadClipDao
 import com.example.data.local.ScratchpadClipEntity
 import com.example.data.local.SecretMediaDao
@@ -66,12 +82,6 @@ import com.example.data.local.SecretMediaEntity
 import com.example.data.local.SecretVaultConfig
 import com.example.data.local.SpeedTestHistoryDao
 import com.example.data.local.SpeedTestHistoryEntity
-import com.example.data.remote.BrowserPreferencesDoc
-import com.example.data.remote.ReadingPageDoc
-import com.example.data.remote.ShortcutDoc
-import com.example.data.remote.VaultConfigDoc
-import com.example.data.remote.VaultItemDoc
-import com.example.data.remote.VeloSyncRepository
 import com.example.media.PdfEngine
 import com.example.media.SpeedTestEngine
 import com.example.media.VeloDownloadManagerWrapper
@@ -80,11 +90,10 @@ import com.example.system.MediaPlaybackForegroundService
 import com.example.system.NetworkConnectivityObserver
 import com.example.system.VeloFileSharing
 import com.example.system.VeloNotificationManager
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -92,24 +101,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.SecretKey
 
 sealed interface VaultGateState {
-    data object SignedOut : VaultGateState
     data object Loading : VaultGateState
     data object NeedsSetup : VaultGateState
-    data class Locked(val config: VaultConfigDoc) : VaultGateState
+    data class Locked(val config: LocalVaultConfigEntity) : VaultGateState
     data class Unlocked(val keyFingerprint: String) : VaultGateState
     data class Error(val message: String) : VaultGateState
 }
@@ -122,7 +132,8 @@ data class DecryptedOfflineReaderState(
 
 class BrowserViewModel(
     private val appContext: Context,
-    private val syncRepository: VeloSyncRepository?,
+    private val localVaultRepository: LocalVaultRepository,
+    private val geminiTranslator: GeminiPageTranslator,
     private val cachedPageDao: CachedPageDao,
     private val localShortcutDao: LocalShortcutDao,
     private val scratchpadClipDao: ScratchpadClipDao,
@@ -136,11 +147,10 @@ class BrowserViewModel(
     private val videoDownloadEngine: VideoDownloadEngine,
     val pdfEngine: PdfEngine,
     private val speedTestEngine: SpeedTestEngine,
-    private val secretVaultManager: SecretMediaVaultManager,
-    val currentUserId: String?
+    private val secretVaultManager: SecretMediaVaultManager
 ) : ViewModel() {
 
-    private val localOwnerId: String = currentUserId ?: LOCAL_GUEST_ID
+    private val localOwnerId: String = LOCAL_GUEST_ID
 
     private val _vaultKey = MutableStateFlow<SecretKey?>(null)
     private val _vaultErrorMessage = MutableStateFlow<String?>(null)
@@ -421,28 +431,69 @@ class BrowserViewModel(
             initialValue = connectivityObserver.isCurrentlyOnline()
         )
 
-    // --- OPTIONAL FIRESTORE STREAMS (NEVER STARTED WHEN SIGNED OUT) ---
-    private val vaultConfigStream: StateFlow<Result<VaultConfigDoc?>?> =
-        if (currentUserId != null && syncRepository != null) {
-            syncRepository.observeVaultConfig(currentUserId)
-                .map<VaultConfigDoc?, Result<VaultConfigDoc?>?> { Result.success(it) }
-                .catch { error ->
-                    val fsError = unwrapFirestoreError(error)
-                    if (fsError == null && error is CancellationException) throw error
-                    emit(Result.failure(fsError ?: error))
-                }
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-        } else {
-            MutableStateFlow<Result<VaultConfigDoc?>?>(null).asStateFlow()
-        }
+    // --- GEMINI AI INLINE WEBPAGE TRANSLATOR STATE ---
+    val preferredTranslateLanguage: StateFlow<String> = localPrefs.preferredTranslateLanguageFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LocalPreferencesStore.DEFAULT_TRANSLATE_LANGUAGE)
+
+    private val _translationByTab = MutableStateFlow<Map<String, TabTranslationState>>(emptyMap())
+    val activeTabTranslationState: StateFlow<TabTranslationState> =
+        combine(activeTab, _translationByTab, preferredTranslateLanguage) { tab, map, prefLang ->
+            map[tab.id] ?: TabTranslationState(targetLanguageCode = prefLang)
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            TabTranslationState(targetLanguageCode = LocalPreferencesStore.DEFAULT_TRANSLATE_LANGUAGE)
+        )
+
+    private val translationJobs = ConcurrentHashMap<String, Job>()
+
+    // --- LOCAL ON-DEVICE ROOM VAULT & DATASTORE STREAMS ---
+    private val vaultBiometricWrappedKey: StateFlow<BiometricWrappedKey?> =
+        localPrefs.biometricWrappedKeyFlow
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val isVaultBiometricEnabled: StateFlow<Boolean> = vaultBiometricWrappedKey
+        .map { it != null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    // --- PASSWORD VAULT AUTO-LOCK STATE ---
+    val vaultAutoLockMinutes: StateFlow<Int> = localPrefs.vaultAutoLockMinutesFlow
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            LocalPreferencesStore.DEFAULT_VAULT_AUTOLOCK_MINUTES
+        )
+
+    val vaultLockOnBackground: StateFlow<Boolean> = localPrefs.vaultLockOnBackgroundFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    private val _vaultAutoLockRemainingSec = MutableStateFlow(0)
+    val vaultAutoLockRemainingSec: StateFlow<Int> = _vaultAutoLockRemainingSec.asStateFlow()
+    private var vaultAutoLockJob: Job? = null
+
+    // --- COUNTRY VPN PROXY & RANDOM LOCATION ROTATION BUFFER ---
+    private val vpnProxyManager = VpnProxyManager(appContext)
+    private val _vpnState = MutableStateFlow(
+        VpnUiState(isSupportedOnDevice = vpnProxyManager.isProxyOverrideSupported())
+    )
+    val vpnState: StateFlow<VpnUiState> = _vpnState.asStateFlow()
+    private var vpnConnectJob: Job? = null
+    private var vpnRotationJob: Job? = null
+
+    private val vaultConfigStream: StateFlow<Result<LocalVaultConfigEntity?>?> =
+        localVaultRepository.vaultConfig
+            .map<LocalVaultConfigEntity?, Result<LocalVaultConfigEntity?>?> { Result.success(it) }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(Result.failure(error))
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val vaultGateState: StateFlow<VaultGateState> = combine(vaultConfigStream, _vaultKey) { configResult, key ->
-        if (currentUserId == null || syncRepository == null) {
-            VaultGateState.SignedOut
-        } else when {
+        when {
             configResult == null -> VaultGateState.Loading
             configResult.isFailure -> VaultGateState.Error(
-                configResult.exceptionOrNull()?.localizedMessage ?: "Failed to sync vault configuration."
+                configResult.exceptionOrNull()?.localizedMessage ?: "Failed to read local vault configuration."
             )
             else -> {
                 val cfg = configResult.getOrNull()
@@ -456,39 +507,13 @@ class BrowserViewModel(
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        if (currentUserId == null) VaultGateState.SignedOut else VaultGateState.Loading
+        VaultGateState.Loading
     )
 
-    private val rawRemotePreferences: StateFlow<BrowserPreferencesDoc?> =
-        if (currentUserId != null && syncRepository != null) {
-            syncRepository.observePreferences(currentUserId)
-                .catch { error ->
-                    val fsError = unwrapFirestoreError(error)
-                    if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing preferences", fsError ?: error)
-                }
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-        } else {
-            flowOf<BrowserPreferencesDoc?>(null).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-        }
+    val settings: StateFlow<BrowserSettings> = localPrefs.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BrowserSettings())
 
-    val settings: StateFlow<BrowserSettings> = combine(localPrefs.settingsFlow, rawRemotePreferences) { local, remote ->
-        if (remote == null) {
-            local
-        } else {
-            BrowserSettings(
-                themeMode = ThemeMode.fromWire(remote.themeMode),
-                adBlockEnabled = remote.adBlockEnabled,
-                httpsOnlyEnabled = remote.httpsOnlyEnabled,
-                darkWebPagesEnabled = remote.darkWebPagesEnabled,
-                notificationsEnabled = remote.notificationsEnabled,
-                searchEngine = SearchEngine.fromWire(remote.searchEngine),
-                trackersBlockedTotal = maxOf(local.trackersBlockedTotal, remote.trackersBlockedTotal)
-            )
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BrowserSettings())
-
-    private val localShortcuts: StateFlow<List<ShortcutItem>> = localShortcutDao.observeShortcuts()
+    val shortcuts: StateFlow<List<ShortcutItem>> = localShortcutDao.observeShortcuts()
         .map { entities ->
             entities.map { e ->
                 ShortcutItem(
@@ -502,98 +527,39 @@ class BrowserViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val rawRemoteShortcuts: StateFlow<List<ShortcutDoc>> =
-        if (currentUserId != null && syncRepository != null) {
-            syncRepository.observeShortcuts(currentUserId)
-                .catch { error ->
-                    val fsError = unwrapFirestoreError(error)
-                    if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing shortcuts", fsError ?: error)
-                }
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        } else {
-            flowOf(emptyList<ShortcutDoc>()).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        }
+    private val rawLocalVaultItems: StateFlow<List<LocalVaultCredentialEntity>> =
+        localVaultRepository.encryptedCredentials
+            .catch { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Error observing local vault items", error)
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val shortcuts: StateFlow<List<ShortcutItem>> = combine(localShortcuts, rawRemoteShortcuts, _vaultKey) { local, remoteDocs, key ->
-        if (currentUserId != null && key != null) {
-            val decrypted = remoteDocs.mapNotNull { doc -> decryptShortcut(doc, key) }
-                .sortedBy { it.orderIndex }
-            if (decrypted.isNotEmpty()) decrypted else local
-        } else {
-            local
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    private val rawVaultItems: StateFlow<List<VaultItemDoc>> =
-        if (currentUserId != null && syncRepository != null) {
-            syncRepository.observeVaultItems(currentUserId)
-                .catch { error ->
-                    val fsError = unwrapFirestoreError(error)
-                    if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing vault items", fsError ?: error)
-                }
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        } else {
-            flowOf(emptyList<VaultItemDoc>()).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        }
-
-    val vaultCredentials: StateFlow<List<VaultCredential>> = combine(rawVaultItems, _vaultKey) { docs, key ->
+    val vaultCredentials: StateFlow<List<VaultCredential>> = combine(rawLocalVaultItems, _vaultKey) { docs, key ->
         if (key == null) emptyList()
-        else docs.mapNotNull { doc -> decryptVaultItem(doc, key) }
+        else docs.mapNotNull { doc -> decryptLocalVaultItem(doc, key) }
             .sortedBy { it.siteName.lowercase() }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    private val rawReadingPages: StateFlow<List<ReadingPageDoc>> =
-        if (currentUserId != null && syncRepository != null) {
-            syncRepository.observeReadingList(currentUserId)
-                .catch { error ->
-                    val fsError = unwrapFirestoreError(error)
-                    if (fsError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing reading list", fsError ?: error)
-                }
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        } else {
-            flowOf(emptyList<ReadingPageDoc>()).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-        }
 
     private val localCachedPages: StateFlow<List<CachedPageEntity>> =
         cachedPageDao.observeCachedPages(localOwnerId)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val readingList: StateFlow<List<ReadingListItem>> =
-        combine(rawReadingPages, localCachedPages, _vaultKey) { docs, localCache, key ->
-            val cachedMap = localCache.associateBy { it.urlHash }
-            val result = mutableListOf<ReadingListItem>()
-            val seenHashes = mutableSetOf<String>()
-
-            if (currentUserId != null && key != null) {
-                docs.forEach { doc ->
-                    decryptReadingPage(doc, key, cachedMap[doc.urlHash])?.let { item ->
-                        result.add(item)
-                        seenHashes.add(item.urlHash)
-                    }
-                }
-            }
-            // Include local unencrypted offline pages (available immediately without login or vault unlock)
-            localCache.forEach { entity ->
-                if (!entity.isEncrypted && entity.urlHash !in seenHashes) {
-                    result.add(
-                        ReadingListItem(
-                            id = entity.urlHash,
-                            urlHash = entity.urlHash,
-                            title = entity.title,
-                            url = entity.url,
-                            excerpt = entity.excerpt,
-                            cachedByteSize = entity.byteSize,
-                            archived = entity.archived,
-                            isCachedLocally = true,
-                            savedAtMillis = entity.cachedAtMillis
-                        )
-                    )
-                }
-            }
-            result.sortedByDescending { it.savedAtMillis }
+        localCachedPages.map { localCache ->
+            localCache.map { entity ->
+                ReadingListItem(
+                    id = entity.urlHash,
+                    urlHash = entity.urlHash,
+                    title = entity.title,
+                    url = entity.url,
+                    excerpt = entity.excerpt,
+                    cachedByteSize = entity.byteSize,
+                    archived = entity.archived,
+                    isCachedLocally = true,
+                    savedAtMillis = entity.cachedAtMillis
+                )
+            }.sortedByDescending { it.savedAtMillis }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var pendingTrackerSyncCount = 0L
@@ -602,13 +568,35 @@ class BrowserViewModel(
         viewModelScope.launch {
             seedLocalDefaultShortcutsIfEmpty()
             refreshSavedPdfs()
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.ensurePreferencesExist(currentUserId)
-            }
         }
         viewModelScope.launch {
             localPrefs.customBlockedHostsFlow.collect { hosts ->
                 AdBlockerEngine.setCustomBlockedHosts(hosts)
+            }
+        }
+        viewModelScope.launch {
+            localPrefs.vpnRotationBufferMinutesFlow.collect { mins ->
+                _vpnState.update { cur ->
+                    cur.copy(
+                        rotationBufferMinutes = mins,
+                        rotationRemainingSec = if (mins > 0 && cur.status == VpnConnectionStatus.CONNECTED) {
+                            if (cur.rotationRemainingSec in 1..(mins * 60)) cur.rotationRemainingSec else mins * 60
+                        } else {
+                            0
+                        }
+                    )
+                }
+                if (_vpnState.value.status == VpnConnectionStatus.CONNECTED) {
+                    restartVpnRotationTimer(mins)
+                } else {
+                    vpnRotationJob?.cancel()
+                }
+            }
+        }
+        viewModelScope.launch {
+            localPrefs.vpnCustomServersJsonFlow.collect { json ->
+                val custom = VpnProxyManager.parseCustomServers(json)
+                _vpnState.update { it.copy(customServers = custom) }
             }
         }
         try {
@@ -638,15 +626,13 @@ class BrowserViewModel(
         localShortcutDao.upsertAll(defaults)
     }
 
-    // --- E2EE VAULT SETUP / UNLOCK / LOCK ---
+    // --- LOCAL 3-LAYER E2EE VAULT SETUP / UNLOCK / LOCK ---
 
     fun clearVaultError() {
         _vaultErrorMessage.value = null
     }
 
     fun setupNewVault(passphrase: String, confirmPassphrase: String) {
-        val uid = currentUserId ?: return
-        val repo = syncRepository ?: return
         if (passphrase.length < 8) {
             _vaultErrorMessage.value = "Use at least 8 characters for strong AES-256 encryption."
             return
@@ -662,35 +648,37 @@ class BrowserViewModel(
                 val bundle = withContext(Dispatchers.Default) {
                     E2EECryptoEngine.createNewVault(passphrase)
                 }
-                val result = repo.createVaultConfig(
-                    userId = uid,
-                    saltBase64 = bundle.saltBase64,
-                    verifierCiphertext = bundle.verifierCiphertext,
-                    verifierIv = bundle.verifierIv,
-                    kdfIterations = bundle.kdfIterations,
-                    keyFingerprint = bundle.keyFingerprint
+                localVaultRepository.saveVaultConfig(
+                    LocalVaultConfigEntity(
+                        saltBase64 = bundle.saltBase64,
+                        verifierCiphertext = bundle.verifierCiphertext,
+                        verifierIv = bundle.verifierIv,
+                        kdfIterations = bundle.kdfIterations,
+                        keyFingerprint = bundle.keyFingerprint
+                    )
                 )
-                if (result.isSuccess) {
-                    _vaultKey.value = bundle.derivedKey
-                    seedRemoteDefaultShortcutsIfEmpty(uid, repo, bundle.derivedKey)
-                    showTransientBanner("E2EE Cloud Vault initialized (${bundle.keyFingerprint}).")
-                    if (settings.value.notificationsEnabled) {
-                        notificationManager.notifySecurityAlert(
-                            title = "E2EE Vault Initialized",
-                            body = "AES-256-GCM key active (${bundle.keyFingerprint}). Synced across devices."
-                        )
-                    }
-                } else {
-                    _vaultErrorMessage.value = result.exceptionOrNull()?.localizedMessage
-                        ?: "Could not save vault configuration."
+                localPrefs.clearBiometricWrappedKey()
+                BiometricVaultManager.deleteKeystoreKey()
+                _vaultKey.value = bundle.derivedKey
+                restartVaultAutoLockTimer()
+                showTransientBanner("Local 3-Layer E2EE Vault initialized (${bundle.keyFingerprint}).")
+                if (settings.value.notificationsEnabled) {
+                    notificationManager.notifySecurityAlert(
+                        title = "Local 3-Layer Vault Initialized",
+                        body = "AES-256-GCM key active (${bundle.keyFingerprint}). Stored strictly on-device."
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _vaultErrorMessage.value = e.localizedMessage ?: "Could not save local vault configuration."
             } finally {
                 _vaultBusy.value = false
             }
         }
     }
 
-    fun unlockExistingVault(passphrase: String, config: VaultConfigDoc) {
+    fun unlockExistingVault(passphrase: String, config: LocalVaultConfigEntity) {
         if (passphrase.isBlank()) {
             _vaultErrorMessage.value = "Enter your master passphrase to unlock."
             return
@@ -705,12 +693,13 @@ class BrowserViewModel(
                         saltBase64 = config.saltBase64,
                         verifierCiphertext = config.verifierCiphertext,
                         verifierIv = config.verifierIv,
-                        iterations = config.kdfIterations.toInt()
+                        iterations = config.kdfIterations
                     )
                 }
                 if (key != null) {
                     _vaultKey.value = key
-                    showTransientBanner("Vault unlocked & synced (${config.keyFingerprint}).")
+                    restartVaultAutoLockTimer()
+                    showTransientBanner("Local Vault unlocked (${config.keyFingerprint}).")
                 } else {
                     _vaultErrorMessage.value = "Incorrect master passphrase. Unable to verify decryption key."
                 }
@@ -720,25 +709,754 @@ class BrowserViewModel(
         }
     }
 
-    fun lockVault() {
+    fun checkBiometricAvailability(): BiometricAvailability {
+        return BiometricVaultManager.checkAvailability(appContext)
+    }
+
+    fun enableVaultBiometricUnlockAfterAuth() {
+        val currentKey = _vaultKey.value ?: return
+        viewModelScope.launch {
+            try {
+                val (ciphertext, iv) = withContext(Dispatchers.Default) {
+                    BiometricVaultManager.wrapMasterKey(currentKey.encoded)
+                }
+                localPrefs.saveBiometricWrappedKey(ciphertext, iv)
+                showTransientBanner("Biometric & PIN quick unlock enabled.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showTransientBanner(e.localizedMessage ?: "Could not enable biometric unlock.")
+            }
+        }
+    }
+
+    fun disableVaultBiometricUnlock() {
+        viewModelScope.launch {
+            withContext(Dispatchers.Default) {
+                BiometricVaultManager.deleteKeystoreKey()
+            }
+            localPrefs.clearBiometricWrappedKey()
+            showTransientBanner("Biometric quick unlock disabled.")
+        }
+    }
+
+    fun unlockVaultWithBiometricsAfterAuth(config: LocalVaultConfigEntity) {
+        viewModelScope.launch {
+            _vaultBusy.value = true
+            _vaultErrorMessage.value = null
+            try {
+                val wrapped = vaultBiometricWrappedKey.value ?: localPrefs.biometricWrappedKeyFlow.first()
+                if (wrapped == null) {
+                    _vaultErrorMessage.value = "Biometric unlock is not configured. Use your Master Passphrase."
+                    return@launch
+                }
+                val verifiedKey = withContext(Dispatchers.Default) {
+                    val rawKey = BiometricVaultManager.unwrapMasterKey(wrapped.ciphertextBase64, wrapped.ivBase64)
+                    try {
+                        E2EECryptoEngine.verifyMasterKeyBytes(
+                            rawKeyBytes = rawKey,
+                            verifierCiphertext = config.verifierCiphertext,
+                            verifierIv = config.verifierIv
+                        )
+                    } finally {
+                        rawKey.fill(0)
+                    }
+                }
+                if (verifiedKey != null) {
+                    _vaultKey.value = verifiedKey
+                    restartVaultAutoLockTimer()
+                    showTransientBanner("Local Vault unlocked with Biometrics (${config.keyFingerprint}).")
+                } else {
+                    localPrefs.clearBiometricWrappedKey()
+                    BiometricVaultManager.deleteKeystoreKey()
+                    _vaultErrorMessage.value = "Stored biometric key could not verify this vault. Unlock with Master Passphrase."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BiometricKeyInvalidatedException) {
+                localPrefs.clearBiometricWrappedKey()
+                _vaultErrorMessage.value = e.message ?: "Biometrics changed. Unlock with Master Passphrase to re-enable."
+            } catch (e: Exception) {
+                _vaultErrorMessage.value = e.localizedMessage ?: "Biometric unlock failed. Use your Master Passphrase."
+            } finally {
+                _vaultBusy.value = false
+            }
+        }
+    }
+
+    fun reportVaultBiometricError(message: String, isUserCanceled: Boolean) {
+        if (!isUserCanceled && message.isNotBlank()) {
+            _vaultErrorMessage.value = message
+        }
+    }
+
+    fun lockVault(reasonBanner: String? = null) {
+        val wasUnlocked = _vaultKey.value != null
+        vaultAutoLockJob?.cancel()
+        vaultAutoLockJob = null
+        _vaultAutoLockRemainingSec.value = 0
         _vaultKey.value = null
         _offlineReaderState.value = null
         if (_activeOverlay.value == ActiveOverlay.PASSWORD_VAULT) {
             _activeOverlay.value = ActiveOverlay.NONE
         }
+        if (wasUnlocked && !reasonBanner.isNullOrBlank()) {
+            showTransientBanner(reasonBanner)
+        }
     }
 
-    private suspend fun seedRemoteDefaultShortcutsIfEmpty(uid: String, repo: VeloSyncRepository, key: SecretKey) {
-        if (rawRemoteShortcuts.value.isNotEmpty()) return
-        DEFAULT_SHORTCUTS.forEachIndexed { index, (title, url, accent) ->
-            val json = JSONObject().apply {
-                put("title", title)
-                put("url", url)
-                put("accentHex", accent)
-            }.toString()
-            val env = E2EECryptoEngine.encrypt(json, key)
-            repo.addShortcut(uid, env.ciphertextBase64, env.ivBase64, index)
+    fun setVaultAutoLockMinutes(minutes: Int) {
+        val clamped = if (minutes <= 0) 0 else minutes.coerceIn(1, 60)
+        viewModelScope.launch {
+            localPrefs.setVaultAutoLockMinutes(clamped)
+            if (_vaultKey.value != null) {
+                restartVaultAutoLockTimer(overrideMinutes = clamped)
+            }
+            val label = if (clamped == 0) "disabled" else "set to $clamped min"
+            showTransientBanner("Vault auto-lock timer $label.")
         }
+    }
+
+    fun setVaultLockOnBackground(enabled: Boolean) {
+        viewModelScope.launch {
+            localPrefs.setVaultLockOnBackground(enabled)
+        }
+    }
+
+    fun touchVaultActivity() {
+        if (_vaultKey.value != null) {
+            restartVaultAutoLockTimer()
+        }
+    }
+
+    fun onAppMovedToBackground() {
+        lockSecretMediaVault()
+        if (vaultLockOnBackground.value && _vaultKey.value != null) {
+            lockVault(reasonBanner = "Password Vault auto-locked on app switch.")
+        }
+    }
+
+    private fun restartVaultAutoLockTimer(overrideMinutes: Int? = null) {
+        vaultAutoLockJob?.cancel()
+        vaultAutoLockJob = null
+        if (_vaultKey.value == null) {
+            _vaultAutoLockRemainingSec.value = 0
+            return
+        }
+        val minutes = overrideMinutes ?: vaultAutoLockMinutes.value
+        if (minutes <= 0) {
+            _vaultAutoLockRemainingSec.value = 0
+            return
+        }
+        val totalSeconds = minutes * 60
+        _vaultAutoLockRemainingSec.value = totalSeconds
+        vaultAutoLockJob = viewModelScope.launch {
+            var remaining = totalSeconds
+            while (isActive && remaining > 0 && _vaultKey.value != null) {
+                delay(1000L)
+                remaining -= 1
+                _vaultAutoLockRemainingSec.value = remaining.coerceAtLeast(0)
+            }
+            if (isActive && remaining <= 0 && _vaultKey.value != null) {
+                lockVault(reasonBanner = "Password Vault auto-locked after $minutes min of inactivity.")
+            }
+        }
+    }
+
+    // --- IN-BROWSER COUNTRY VPN & RANDOM LOCATION ROTATION BUFFER ---
+
+    fun refreshVpnDirectory() {
+        if (_vpnState.value.isRefreshingDirectory) return
+        viewModelScope.launch {
+            _vpnState.update { cur ->
+                cur.copy(
+                    isRefreshingDirectory = true,
+                    status = if (cur.status == VpnConnectionStatus.DISCONNECTED || cur.status == VpnConnectionStatus.ERROR) {
+                        VpnConnectionStatus.FETCHING_SERVERS
+                    } else {
+                        cur.status
+                    },
+                    statusDetail = if (cur.activeServer == null) "Fetching live global country servers..." else cur.statusDetail,
+                    errorMessage = null
+                )
+            }
+            val result = vpnProxyManager.fetchLiveDirectoryServers()
+            result.onSuccess { servers ->
+                val countries = servers.map { it.countryCode }.distinct().size
+                _vpnState.update { cur ->
+                    val nextStatus = if (cur.status == VpnConnectionStatus.FETCHING_SERVERS) {
+                        VpnConnectionStatus.DISCONNECTED
+                    } else {
+                        cur.status
+                    }
+                    cur.copy(
+                        status = nextStatus,
+                        directoryServers = servers,
+                        isRefreshingDirectory = false,
+                        lastUpdatedMillis = System.currentTimeMillis(),
+                        statusDetail = if (cur.activeServer == null) {
+                            "Loaded ${servers.size} live servers across $countries countries"
+                        } else {
+                            cur.statusDetail
+                        },
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _vpnState.update { cur ->
+                    val nextStatus = if (cur.status == VpnConnectionStatus.FETCHING_SERVERS) {
+                        VpnConnectionStatus.DISCONNECTED
+                    } else {
+                        cur.status
+                    }
+                    cur.copy(
+                        status = nextStatus,
+                        isRefreshingDirectory = false,
+                        errorMessage = err.localizedMessage ?: "Failed to refresh live country servers."
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectToVpnServer(server: VpnServerEndpoint, isRotationHop: Boolean = false) {
+        vpnConnectJob?.cancel()
+        vpnConnectJob = viewModelScope.launch {
+            val validationError = VpnProxyManager.validateServerEndpoint(server.protocol, server.host, server.port)
+            if (validationError != null) {
+                _vpnState.update { it.copy(errorMessage = validationError) }
+                return@launch
+            }
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = if (isRotationHop) VpnConnectionStatus.ROTATING else VpnConnectionStatus.PROBING,
+                    statusDetail = "Probing ${server.countryName} (${server.protocol.label})...",
+                    errorMessage = null
+                )
+            }
+            val measuredLatency = vpnProxyManager.probeTcpLatencyMs(server.host, server.port)
+            if (measuredLatency == null) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = if (cur.activeServer != null) VpnConnectionStatus.CONNECTED else VpnConnectionStatus.ERROR,
+                        statusDetail = if (cur.activeServer != null) {
+                            "Still connected to ${cur.activeServer.countryName}"
+                        } else {
+                            "Relay unreachable"
+                        },
+                        errorMessage = "${server.countryName} relay (${server.host}:${server.port}) did not respond. Try another server or Refresh."
+                    )
+                }
+                return@launch
+            }
+
+            val liveServer = server.copy(latencyMs = measuredLatency)
+            val applyResult = vpnProxyManager.applyProxyOverride(liveServer)
+            applyResult.onFailure { err ->
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = VpnConnectionStatus.ERROR,
+                        errorMessage = err.localizedMessage ?: "Could not apply WebView proxy override."
+                    )
+                }
+                return@launch
+            }
+
+            val bufferMins = _vpnState.value.rotationBufferMinutes
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = VpnConnectionStatus.CONNECTED,
+                    activeServer = liveServer,
+                    verifiedPublicIp = null,
+                    verifiedCountry = null,
+                    rotationRemainingSec = if (bufferMins > 0) bufferMins * 60 else 0,
+                    statusDetail = "Connected • ${liveServer.countryName} (${liveServer.protocol.label}, ${measuredLatency}ms)",
+                    errorMessage = null
+                )
+            }
+            restartVpnRotationTimer(bufferMins)
+            showTransientBanner(
+                if (isRotationHop) {
+                    "VPN rotated to ${liveServer.countryName} (${liveServer.countryCode})."
+                } else {
+                    "VPN connected to ${liveServer.countryName} (${liveServer.countryCode})."
+                }
+            )
+
+            // Verify real routed public IP & exit country asynchronously
+            val verified = vpnProxyManager.verifyPublicIpAndCountry(liveServer)
+            if (verified != null && _vpnState.value.activeServer?.id == liveServer.id) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        verifiedPublicIp = verified.first,
+                        verifiedCountry = verified.second
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectToVpnCountry(countryCode: String, isRotationHop: Boolean = false) {
+        val targetCode = countryCode.trim().uppercase(Locale.US)
+        val combined = _vpnState.value.customServers + _vpnState.value.directoryServers
+        val candidates = combined.filter { it.countryCode.equals(targetCode, ignoreCase = true) }
+        if (candidates.isEmpty()) {
+            _vpnState.update { it.copy(errorMessage = "No servers available for $targetCode. Refresh live directory first.") }
+            return
+        }
+
+        vpnConnectJob?.cancel()
+        vpnConnectJob = viewModelScope.launch {
+            val countryName = candidates.first().countryName
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = if (isRotationHop) VpnConnectionStatus.ROTATING else VpnConnectionStatus.PROBING,
+                    statusDetail = "Finding fastest reachable $countryName server...",
+                    errorMessage = null
+                )
+            }
+
+            var liveMatch: VpnServerEndpoint? = null
+            for (candidate in candidates.take(6)) {
+                val ms = vpnProxyManager.probeTcpLatencyMs(candidate.host, candidate.port)
+                if (ms != null) {
+                    liveMatch = candidate.copy(latencyMs = ms)
+                    break
+                }
+            }
+
+            if (liveMatch == null) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = if (cur.activeServer != null) VpnConnectionStatus.CONNECTED else VpnConnectionStatus.ERROR,
+                        errorMessage = "No $countryName relay responded in time. Try refreshing live servers or another country."
+                    )
+                }
+                return@launch
+            }
+
+            val applyResult = vpnProxyManager.applyProxyOverride(liveMatch)
+            applyResult.onFailure { err ->
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = VpnConnectionStatus.ERROR,
+                        errorMessage = err.localizedMessage ?: "Failed to apply proxy rule."
+                    )
+                }
+                return@launch
+            }
+
+            val bufferMins = _vpnState.value.rotationBufferMinutes
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = VpnConnectionStatus.CONNECTED,
+                    activeServer = liveMatch,
+                    verifiedPublicIp = null,
+                    verifiedCountry = null,
+                    rotationRemainingSec = if (bufferMins > 0) bufferMins * 60 else 0,
+                    statusDetail = "Connected • ${liveMatch.countryName} (${liveMatch.protocol.label}, ${liveMatch.latencyMs}ms)",
+                    errorMessage = null
+                )
+            }
+            restartVpnRotationTimer(bufferMins)
+            showTransientBanner(
+                if (isRotationHop) {
+                    "VPN rotated to ${liveMatch.countryName} (${liveMatch.countryCode})."
+                } else {
+                    "VPN connected to ${liveMatch.countryName} (${liveMatch.countryCode})."
+                }
+            )
+
+            val verified = vpnProxyManager.verifyPublicIpAndCountry(liveMatch)
+            if (verified != null && _vpnState.value.activeServer?.id == liveMatch.id) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        verifiedPublicIp = verified.first,
+                        verifiedCountry = verified.second
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectVpn() {
+        vpnConnectJob?.cancel()
+        vpnRotationJob?.cancel()
+        vpnRotationJob = null
+        viewModelScope.launch {
+            vpnProxyManager.clearProxyOverride()
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = VpnConnectionStatus.DISCONNECTED,
+                    activeServer = null,
+                    verifiedPublicIp = null,
+                    verifiedCountry = null,
+                    rotationRemainingSec = 0,
+                    statusDetail = "Direct connection (VPN Off)",
+                    errorMessage = null
+                )
+            }
+            showTransientBanner("VPN disconnected — direct browser connection restored.")
+        }
+    }
+
+    fun hopToRandomDifferentCountry() {
+        val state = _vpnState.value
+        val combined = state.customServers + state.directoryServers
+        if (combined.isEmpty()) {
+            refreshVpnDirectory()
+            showTransientBanner("Loading live country servers first...")
+            return
+        }
+        val currentCode = state.activeServer?.countryCode
+        vpnConnectJob?.cancel()
+        vpnConnectJob = viewModelScope.launch {
+            val triedCountries = mutableSetOf<String>()
+            if (!currentCode.isNullOrBlank()) triedCountries += currentCode.uppercase(Locale.US)
+
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = VpnConnectionStatus.ROTATING,
+                    statusDetail = "Hopping to a random different country...",
+                    errorMessage = null
+                )
+            }
+
+            // Try up to 6 distinct random countries to guarantee a live reachable hop
+            var connectedServer: VpnServerEndpoint? = null
+            repeat(6) {
+                if (connectedServer != null) return@repeat
+                val pool = combined.filterNot { it.countryCode.uppercase(Locale.US) in triedCountries }
+                val nextCode = vpnProxyManager.pickRandomDifferentCountry(
+                    servers = pool.ifEmpty { combined },
+                    currentCountryCode = currentCode
+                ) ?: return@repeat
+                triedCountries += nextCode
+
+                val candidates = combined.filter { it.countryCode.equals(nextCode, ignoreCase = true) }.take(3)
+                for (cand in candidates) {
+                    val ms = vpnProxyManager.probeTcpLatencyMs(cand.host, cand.port)
+                    if (ms != null) {
+                        connectedServer = cand.copy(latencyMs = ms)
+                        break
+                    }
+                }
+            }
+
+            val chosen = connectedServer
+            if (chosen == null) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = if (cur.activeServer != null) VpnConnectionStatus.CONNECTED else VpnConnectionStatus.ERROR,
+                        errorMessage = "No reachable alternate country relay found. Refresh live directory and retry."
+                    )
+                }
+                if (_vpnState.value.status == VpnConnectionStatus.CONNECTED) {
+                    restartVpnRotationTimer(_vpnState.value.rotationBufferMinutes)
+                }
+                return@launch
+            }
+
+            val applyResult = vpnProxyManager.applyProxyOverride(chosen)
+            applyResult.onFailure { err ->
+                _vpnState.update { cur ->
+                    cur.copy(
+                        status = if (cur.activeServer != null) VpnConnectionStatus.CONNECTED else VpnConnectionStatus.ERROR,
+                        errorMessage = err.localizedMessage ?: "Could not rotate proxy rule."
+                    )
+                }
+                return@launch
+            }
+
+            val bufferMins = _vpnState.value.rotationBufferMinutes
+            _vpnState.update { cur ->
+                cur.copy(
+                    status = VpnConnectionStatus.CONNECTED,
+                    activeServer = chosen,
+                    verifiedPublicIp = null,
+                    verifiedCountry = null,
+                    rotationRemainingSec = if (bufferMins > 0) bufferMins * 60 else 0,
+                    statusDetail = "Rotated • ${chosen.countryName} (${chosen.protocol.label}, ${chosen.latencyMs}ms)",
+                    errorMessage = null
+                )
+            }
+            restartVpnRotationTimer(bufferMins)
+            showTransientBanner("VPN hopped to ${chosen.countryName} (${chosen.countryCode}).")
+
+            val verified = vpnProxyManager.verifyPublicIpAndCountry(chosen)
+            if (verified != null && _vpnState.value.activeServer?.id == chosen.id) {
+                _vpnState.update { cur ->
+                    cur.copy(
+                        verifiedPublicIp = verified.first,
+                        verifiedCountry = verified.second
+                    )
+                }
+            }
+        }
+    }
+
+    fun setVpnRotationBufferMinutes(minutes: Int) {
+        val clamped = if (minutes <= 0) 0 else minutes.coerceIn(1, 60)
+        viewModelScope.launch {
+            localPrefs.setVpnRotationBufferMinutes(clamped)
+            showTransientBanner(
+                if (clamped == 0) "VPN location rotation buffer turned off."
+                else "VPN will hop to a random country every $clamped min."
+            )
+        }
+    }
+
+    fun addCustomVpnServer(
+        countryCode: String,
+        label: String,
+        protocol: VpnProtocol,
+        host: String,
+        port: Int,
+        username: String,
+        password: String
+    ): String? {
+        val cleanCode = countryCode.trim().uppercase(Locale.US)
+        if (cleanCode.length != 2 || !cleanCode.all { it in 'A'..'Z' }) {
+            return "Enter a valid 2-letter ISO country code (e.g. US, DE, JP)."
+        }
+        val endpointErr = VpnProxyManager.validateServerEndpoint(protocol, host, port)
+        if (endpointErr != null) return endpointErr
+
+        val countryName = VpnProxyManager.countryNameForCode(cleanCode)
+        val cleanLabel = label.trim().ifBlank { "$countryName Custom" }.take(60)
+        val newServer = VpnServerEndpoint(
+            id = "custom_${UUID.randomUUID().toString().take(10)}",
+            countryCode = cleanCode,
+            countryName = countryName,
+            label = cleanLabel,
+            protocol = protocol,
+            host = host.trim(),
+            port = port,
+            username = username.trim().take(120),
+            password = password.take(200),
+            isCustom = true
+        )
+        val updated = (_vpnState.value.customServers.filterNot {
+            it.host == newServer.host && it.port == newServer.port && it.protocol == newServer.protocol
+        } + newServer)
+        _vpnState.update { it.copy(customServers = updated, errorMessage = null) }
+        viewModelScope.launch {
+            localPrefs.saveVpnCustomServersJson(VpnProxyManager.serializeCustomServers(updated))
+        }
+        showTransientBanner("Saved custom $countryName (${protocol.label}) relay.")
+        return null
+    }
+
+    fun deleteCustomVpnServer(serverId: String) {
+        val currentActive = _vpnState.value.activeServer
+        val updated = _vpnState.value.customServers.filterNot { it.id == serverId }
+        _vpnState.update { it.copy(customServers = updated) }
+        viewModelScope.launch {
+            localPrefs.saveVpnCustomServersJson(VpnProxyManager.serializeCustomServers(updated))
+        }
+        if (currentActive?.id == serverId) {
+            disconnectVpn()
+        }
+        showTransientBanner("Custom VPN server removed.")
+    }
+
+    private fun restartVpnRotationTimer(minutes: Int) {
+        vpnRotationJob?.cancel()
+        vpnRotationJob = null
+        if (minutes <= 0 || _vpnState.value.status != VpnConnectionStatus.CONNECTED) {
+            _vpnState.update { it.copy(rotationRemainingSec = 0) }
+            return
+        }
+        val totalSeconds = minutes * 60
+        _vpnState.update { it.copy(rotationRemainingSec = totalSeconds) }
+        vpnRotationJob = viewModelScope.launch {
+            var remaining = totalSeconds
+            while (isActive && remaining > 0 && _vpnState.value.status == VpnConnectionStatus.CONNECTED) {
+                delay(1000L)
+                remaining -= 1
+                _vpnState.update { it.copy(rotationRemainingSec = remaining.coerceAtLeast(0)) }
+            }
+            if (isActive && remaining <= 0 && _vpnState.value.status == VpnConnectionStatus.CONNECTED) {
+                hopToRandomDifferentCountry()
+            }
+        }
+    }
+
+    // --- GEMINI AI INLINE WEBPAGE TRANSLATION ---
+
+    fun setPreferredTranslateLanguage(code: String) {
+        val valid = GeminiPageTranslator.findLanguage(code).code
+        viewModelScope.launch {
+            localPrefs.setPreferredTranslateLanguage(valid)
+        }
+    }
+
+    fun openTranslationBar(tabId: String) {
+        val pref = preferredTranslateLanguage.value
+        _translationByTab.update { map ->
+            val existing = map[tabId] ?: TabTranslationState(targetLanguageCode = pref)
+            map + (tabId to existing.copy(isBarOpen = true))
+        }
+    }
+
+    fun closeTranslationBar(tabId: String) {
+        translationJobs.remove(tabId)?.cancel()
+        _translationByTab.update { map ->
+            val existing = map[tabId] ?: return@update map
+            map + (tabId to existing.copy(isBarOpen = false))
+        }
+    }
+
+    fun markTabTranslationExtracting(tabId: String, targetLanguageCode: String) {
+        translationJobs.remove(tabId)?.cancel()
+        val normalized = GeminiPageTranslator.findLanguage(targetLanguageCode).code
+        _translationByTab.update { map ->
+            val prev = map[tabId] ?: TabTranslationState(targetLanguageCode = normalized)
+            map + (tabId to prev.copy(
+                isBarOpen = true,
+                status = PageTranslationStatus.EXTRACTING,
+                targetLanguageCode = normalized,
+                translatedBlocks = 0,
+                totalBlocks = 0,
+                errorMessage = null
+            ))
+        }
+    }
+
+    fun translateExtractedSegments(
+        tabId: String,
+        segmentsJson: String,
+        pageTitle: String,
+        targetLanguageCode: String,
+        onApplyTranslations: (translationsJson: String) -> Unit
+    ) {
+        translationJobs.remove(tabId)?.cancel()
+        val targetLang = GeminiPageTranslator.findLanguage(targetLanguageCode)
+        viewModelScope.launch {
+            localPrefs.setPreferredTranslateLanguage(targetLang.code)
+        }
+
+        val parsedSegments = try {
+            val arr = JSONArray(segmentsJson)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optInt("id", -1)
+                    val text = obj.optString("text", "")
+                    if (id >= 0 && text.isNotBlank()) {
+                        add(PageTextSegment(id = id, text = text))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        if (parsedSegments.isEmpty()) {
+            _translationByTab.update { map ->
+                map + (tabId to TabTranslationState(
+                    isBarOpen = true,
+                    status = PageTranslationStatus.ERROR,
+                    targetLanguageCode = targetLang.code,
+                    errorMessage = "No translatable text found on this page."
+                ))
+            }
+            return
+        }
+
+        val total = parsedSegments.size
+        _translationByTab.update { map ->
+            map + (tabId to TabTranslationState(
+                isBarOpen = true,
+                status = PageTranslationStatus.TRANSLATING,
+                targetLanguageCode = targetLang.code,
+                translatedBlocks = 0,
+                totalBlocks = total,
+                errorMessage = null
+            ))
+        }
+
+        translationJobs[tabId] = viewModelScope.launch {
+            try {
+                val chunks = parsedSegments.chunked(32)
+                var translatedSoFar = 0
+                var detectedSource = ""
+
+                for (chunk in chunks) {
+                    val batch = geminiTranslator.translateBatch(
+                        segments = chunk,
+                        targetLanguage = targetLang,
+                        pageTitle = pageTitle
+                    )
+                    if (detectedSource.isBlank() && batch.detectedSourceLanguage.isNotBlank()) {
+                        detectedSource = batch.detectedSourceLanguage
+                    }
+                    if (batch.translations.isNotEmpty()) {
+                        val outObj = JSONObject()
+                        batch.translations.forEach { (id, txt) ->
+                            outObj.put(id.toString(), txt)
+                        }
+                        onApplyTranslations(outObj.toString())
+                    }
+                    translatedSoFar = (translatedSoFar + chunk.size).coerceAtMost(total)
+                    _translationByTab.update { map ->
+                        val cur = map[tabId] ?: return@update map
+                        map + (tabId to cur.copy(
+                            detectedSourceLanguage = detectedSource.ifBlank { cur.detectedSourceLanguage },
+                            translatedBlocks = translatedSoFar,
+                            totalBlocks = total,
+                            hasCachedTranslation = true
+                        ))
+                    }
+                }
+
+                _translationByTab.update { map ->
+                    val cur = map[tabId] ?: return@update map
+                    map + (tabId to cur.copy(
+                        status = PageTranslationStatus.TRANSLATED,
+                        detectedSourceLanguage = detectedSource.ifBlank { "Auto" },
+                        translatedBlocks = total,
+                        totalBlocks = total,
+                        errorMessage = null,
+                        hasCachedTranslation = true
+                    ))
+                }
+            } catch (e: TimeoutCancellationException) {
+                _translationByTab.update { map ->
+                    val cur = map[tabId] ?: return@update map
+                    map + (tabId to cur.copy(
+                        status = PageTranslationStatus.ERROR,
+                        errorMessage = "Gemini translation timed out. Please retry."
+                    ))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini webpage translation failed", e)
+                _translationByTab.update { map ->
+                    val cur = map[tabId] ?: return@update map
+                    map + (tabId to cur.copy(
+                        status = PageTranslationStatus.ERROR,
+                        errorMessage = e.localizedMessage?.take(140) ?: "Translation failed. Check your connection and retry."
+                    ))
+                }
+            }
+        }
+    }
+
+    fun setTabTranslationDisplayMode(tabId: String, showTranslated: Boolean) {
+        _translationByTab.update { map ->
+            val cur = map[tabId] ?: return@update map
+            if (!cur.hasCachedTranslation) return@update map
+            map + (tabId to cur.copy(
+                status = if (showTranslated) PageTranslationStatus.TRANSLATED else PageTranslationStatus.SHOWING_ORIGINAL
+            ))
+        }
+    }
+
+    fun resetTabTranslation(tabId: String) {
+        translationJobs.remove(tabId)?.cancel()
+        _translationByTab.update { it - tabId }
     }
 
     // --- NAVIGATION, TABS & SPLIT-SCREEN ---
@@ -868,6 +1586,7 @@ class BrowserViewModel(
             }
         }
         _detectedVideosByTab.update { it - tabId }
+        resetTabTranslation(tabId)
     }
 
     fun duplicateTab(tabId: String, onLoadUrlInNewTab: (BrowserTab, String) -> Unit) {
@@ -1153,6 +1872,7 @@ class BrowserViewModel(
             }
         }
         _detectedVideosByTab.update { it - tabId }
+        resetTabTranslation(tabId)
     }
 
     fun updateTabProgress(tabId: String, progress: Int) {
@@ -1302,9 +2022,6 @@ class BrowserViewModel(
         pendingTrackerSyncCount = 0L
         viewModelScope.launch {
             localPrefs.incrementTrackersBlocked(delta)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.incrementTrackersBlocked(currentUserId, delta)
-            }
         }
     }
 
@@ -1470,7 +2187,7 @@ class BrowserViewModel(
         }
     }
 
-    // --- CUSTOMIZABLE HOMEPAGE SHORTCUTS (LOCAL-FIRST + OPTIONAL E2EE CLOUD SYNC) ---
+    // --- CUSTOMIZABLE HOMEPAGE SHORTCUTS (ON-DEVICE ROOM) ---
 
     fun addShortcut(title: String, rawUrl: String, accentHex: String = "#2DD4BF") {
         val cleanTitle = title.trim().take(48)
@@ -1481,51 +2198,26 @@ class BrowserViewModel(
         }
         viewModelScope.launch {
             val nextIndex = (shortcuts.value.maxOfOrNull { it.orderIndex } ?: -1) + 1
-            val uid = currentUserId
-            val repo = syncRepository
-            val key = _vaultKey.value
-
-            if (uid != null && repo != null && key != null) {
-                val payloadJson = JSONObject().apply {
-                    put("title", cleanTitle)
-                    put("url", normalizedUrl)
-                    put("accentHex", accentHex)
-                }.toString()
-                val env = withContext(Dispatchers.Default) {
-                    E2EECryptoEngine.encrypt(payloadJson, key)
-                }
-                val res = repo.addShortcut(uid, env.ciphertextBase64, env.ivBase64, nextIndex)
-                if (res.isSuccess) {
-                    showTransientBanner("Shortcut \"$cleanTitle\" encrypted & synced.")
-                } else {
-                    showTransientBanner("Failed to sync shortcut.")
-                }
-            } else {
-                localShortcutDao.upsert(
-                    LocalShortcutEntity(
-                        id = "local_${UUID.randomUUID().toString().take(10)}",
-                        title = cleanTitle,
-                        url = normalizedUrl,
-                        accentHex = accentHex,
-                        orderIndex = nextIndex
-                    )
+            localShortcutDao.upsert(
+                LocalShortcutEntity(
+                    id = "local_${UUID.randomUUID().toString().take(10)}",
+                    title = cleanTitle,
+                    url = normalizedUrl,
+                    accentHex = accentHex,
+                    orderIndex = nextIndex
                 )
-                showTransientBanner("Shortcut \"$cleanTitle\" saved on device.")
-            }
+            )
+            showTransientBanner("Shortcut \"$cleanTitle\" saved on device.")
         }
     }
 
     fun deleteShortcut(shortcutId: String) {
         viewModelScope.launch {
-            if (currentUserId != null && syncRepository != null && _vaultKey.value != null && !shortcutId.startsWith("local_")) {
-                syncRepository.deleteShortcut(currentUserId, shortcutId)
-            } else {
-                localShortcutDao.deleteById(shortcutId)
-            }
+            localShortcutDao.deleteById(shortcutId)
         }
     }
 
-    // --- E2EE PASSWORD VAULT (REQUIRES SIGNED-IN & UNLOCKED VAULT) ---
+    // --- LOCAL 3-LAYER E2EE PASSWORD VAULT (ON-DEVICE ROOM SQLITE) ---
 
     fun saveVaultCredential(
         existingId: String?,
@@ -1535,9 +2227,8 @@ class BrowserViewModel(
         password: String,
         notes: String
     ) {
-        val uid = currentUserId ?: return
-        val repo = syncRepository ?: return
         val key = _vaultKey.value ?: return
+        touchVaultActivity()
         if (siteName.isBlank() || username.isBlank() || password.isBlank()) {
             showTransientBanner("Site name, username, and password are required.")
             return
@@ -1553,28 +2244,27 @@ class BrowserViewModel(
             val env = withContext(Dispatchers.Default) {
                 E2EECryptoEngine.encryptMultiLayer(payloadJson, key)
             }
-            val result = if (existingId.isNullOrBlank()) {
-                repo.addVaultItem(uid, env.ciphertextBase64, env.ivBase64)
-            } else {
-                repo.updateVaultItem(uid, existingId, env.ciphertextBase64, env.ivBase64)
-            }
-            if (result.isSuccess) {
-                showTransientBanner("Password sealed with 3-Layer E2EE (AES-GCM + HKDF + HMAC).")
-                if (settings.value.notificationsEnabled) {
-                    notificationManager.notifySyncUpdate("3-Layer encrypted vault synced for ${siteName.trim()}")
-                }
-            } else {
-                showTransientBanner("Could not sync vault entry.")
+            val id = existingId?.takeIf { it.isNotBlank() } ?: "vault_${UUID.randomUUID().toString().take(12)}"
+            localVaultRepository.upsertCredential(
+                LocalVaultCredentialEntity(
+                    id = id,
+                    encryptedPayload = env.ciphertextBase64,
+                    iv = env.ivBase64,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
+            )
+            showTransientBanner("Password sealed locally with 3-Layer E2EE (AES-GCM + HKDF + HMAC).")
+            if (settings.value.notificationsEnabled) {
+                notificationManager.notifySyncUpdate("3-Layer encrypted password saved locally for ${siteName.trim()}")
             }
         }
     }
 
     fun deleteVaultCredential(itemId: String) {
-        val uid = currentUserId ?: return
-        val repo = syncRepository ?: return
+        touchVaultActivity()
         viewModelScope.launch {
-            val res = repo.deleteVaultItem(uid, itemId)
-            if (res.isSuccess) showTransientBanner("Credential removed from vault.")
+            localVaultRepository.deleteCredentialById(itemId)
+            showTransientBanner("Credential removed from local vault.")
         }
     }
 
@@ -1596,7 +2286,7 @@ class BrowserViewModel(
         }
     }
 
-    // --- OFFLINE READING & CACHED PAGES (WORKS LOCALLY + OPTIONAL E2EE CLOUD SYNC) ---
+    // --- OFFLINE READING & CACHED PAGES (ON-DEVICE ROOM) ---
 
     fun saveCurrentPageForOffline(url: String, fallbackTitle: String) {
         if (url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
@@ -1614,67 +2304,23 @@ class BrowserViewModel(
 
                 val urlHash = E2EECryptoEngine.sha256Hex(archived.normalizedUrl.lowercase())
                 val kb = (archived.byteSize / 1024L).coerceAtLeast(1L)
-                val uid = currentUserId
-                val repo = syncRepository
-                val key = _vaultKey.value
 
-                if (uid != null && repo != null && key != null) {
-                    val (htmlEnv, metaEnv) = withContext(Dispatchers.Default) {
-                        val hEnv = E2EECryptoEngine.encrypt(archived.htmlContent, key)
-                        val metaJson = JSONObject().apply {
-                            put("title", archived.title)
-                            put("url", archived.normalizedUrl)
-                            put("excerpt", archived.excerpt)
-                            put("cachedByteSize", archived.byteSize)
-                        }.toString()
-                        val mEnv = E2EECryptoEngine.encrypt(metaJson, key)
-                        hEnv to mEnv
-                    }
-                    cachedPageDao.upsert(
-                        CachedPageEntity(
-                            urlHash = urlHash,
-                            userId = uid,
-                            title = archived.title,
-                            url = archived.normalizedUrl,
-                            excerpt = archived.excerpt,
-                            encryptedHtml = htmlEnv.ciphertextBase64,
-                            iv = htmlEnv.ivBase64,
-                            isEncrypted = true,
-                            byteSize = archived.byteSize
-                        )
-                    )
-                    val syncRes = repo.upsertReadingPage(
-                        userId = uid,
+                cachedPageDao.upsert(
+                    CachedPageEntity(
                         urlHash = urlHash,
-                        encryptedPayload = metaEnv.ciphertextBase64,
-                        iv = metaEnv.ivBase64
+                        userId = localOwnerId,
+                        title = archived.title,
+                        url = archived.normalizedUrl,
+                        excerpt = archived.excerpt,
+                        encryptedHtml = archived.htmlContent,
+                        iv = "",
+                        isEncrypted = false,
+                        byteSize = archived.byteSize
                     )
-                    if (syncRes.isSuccess) {
-                        showTransientBanner("Cached offline (${kb} KB) & synced across devices.")
-                        if (settings.value.notificationsEnabled) {
-                            notificationManager.notifyOfflinePageCached(archived.title, kb)
-                        }
-                    } else {
-                        showTransientBanner("Cached locally (${kb} KB). Cloud sync will retry online.")
-                    }
-                } else {
-                    cachedPageDao.upsert(
-                        CachedPageEntity(
-                            urlHash = urlHash,
-                            userId = localOwnerId,
-                            title = archived.title,
-                            url = archived.normalizedUrl,
-                            excerpt = archived.excerpt,
-                            encryptedHtml = archived.htmlContent,
-                            iv = "",
-                            isEncrypted = false,
-                            byteSize = archived.byteSize
-                        )
-                    )
-                    showTransientBanner("Saved offline on device (${kb} KB).")
-                    if (settings.value.notificationsEnabled) {
-                        notificationManager.notifyOfflinePageCached(archived.title, kb)
-                    }
+                )
+                showTransientBanner("Saved offline on device (${kb} KB).")
+                if (settings.value.notificationsEnabled) {
+                    notificationManager.notifyOfflinePageCached(archived.title, kb)
                 }
             } finally {
                 _isSavingOffline.value = false
@@ -1696,7 +2342,7 @@ class BrowserViewModel(
             val html = if (cached.isEncrypted) {
                 val key = _vaultKey.value
                 if (key == null) {
-                    showTransientBanner("Unlock your E2EE Vault in Settings to read encrypted snapshots.")
+                    showTransientBanner("Unlock your Local Vault to read encrypted snapshots.")
                     return@launch
                 }
                 withContext(Dispatchers.Default) {
@@ -1732,76 +2378,40 @@ class BrowserViewModel(
     fun toggleReadingArchived(item: ReadingListItem) {
         viewModelScope.launch {
             cachedPageDao.updateArchived(localOwnerId, item.urlHash, !item.archived)
-            if (currentUserId != null && syncRepository != null && item.id != item.urlHash) {
-                syncRepository.toggleReadingArchive(currentUserId, item.id, !item.archived)
-            }
         }
     }
 
     fun deleteReadingPage(item: ReadingListItem) {
         viewModelScope.launch {
             cachedPageDao.deleteByUrlHash(localOwnerId, item.urlHash)
-            if (currentUserId != null && syncRepository != null && item.id != item.urlHash) {
-                syncRepository.deleteReadingPage(currentUserId, item.id)
-            }
             showTransientBanner("Removed \"${item.title}\" from offline reading list.")
         }
     }
 
-    // --- PREFERENCES (LOCAL DATASTORE + OPTIONAL FIRESTORE SYNC) ---
+    // --- PREFERENCES (LOCAL DATASTORE) ---
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch {
-            localPrefs.setThemeMode(mode)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "themeMode", mode.name)
-            }
-        }
+        viewModelScope.launch { localPrefs.setThemeMode(mode) }
     }
 
     fun setAdBlockEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            localPrefs.setAdBlockEnabled(enabled)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "adBlockEnabled", enabled)
-            }
-        }
+        viewModelScope.launch { localPrefs.setAdBlockEnabled(enabled) }
     }
 
     fun setHttpsOnlyEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            localPrefs.setHttpsOnlyEnabled(enabled)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "httpsOnlyEnabled", enabled)
-            }
-        }
+        viewModelScope.launch { localPrefs.setHttpsOnlyEnabled(enabled) }
     }
 
     fun setDarkWebPagesEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            localPrefs.setDarkWebPagesEnabled(enabled)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "darkWebPagesEnabled", enabled)
-            }
-        }
+        viewModelScope.launch { localPrefs.setDarkWebPagesEnabled(enabled) }
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            localPrefs.setNotificationsEnabled(enabled)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "notificationsEnabled", enabled)
-            }
-        }
+        viewModelScope.launch { localPrefs.setNotificationsEnabled(enabled) }
     }
 
     fun setSearchEngine(engine: SearchEngine) {
-        viewModelScope.launch {
-            localPrefs.setSearchEngine(engine)
-            if (currentUserId != null && syncRepository != null) {
-                syncRepository.updatePreferenceField(currentUserId, "searchEngine", engine.name)
-            }
-        }
+        viewModelScope.launch { localPrefs.setSearchEngine(engine) }
     }
 
     fun sendTestSecurityNotification() {
@@ -1812,27 +2422,11 @@ class BrowserViewModel(
         showTransientBanner("Real-time security alert dispatched.")
     }
 
-    // --- DECRYPTION HELPERS ---
+    // --- LOCAL DECRYPTION HELPER ---
 
-    private fun decryptShortcut(doc: ShortcutDoc, key: SecretKey): ShortcutItem? {
-        return try {
-            val json = JSONObject(E2EECryptoEngine.decrypt(doc.encryptedPayload, doc.iv, key))
-            ShortcutItem(
-                id = doc.id,
-                title = json.optString("title", "Shortcut"),
-                url = json.optString("url", "https://duckduckgo.com"),
-                accentHex = json.optString("accentHex", "#2DD4BF"),
-                orderIndex = doc.orderIndex.toInt()
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun decryptVaultItem(doc: VaultItemDoc, key: SecretKey): VaultCredential? {
+    private fun decryptLocalVaultItem(doc: LocalVaultCredentialEntity, key: SecretKey): VaultCredential? {
         return try {
             val json = JSONObject(E2EECryptoEngine.decryptAuto(doc.encryptedPayload, doc.iv, key))
-            val ts = (doc.updatedAt ?: doc.createdAt ?: Timestamp.now()).toDate().time
             VaultCredential(
                 id = doc.id,
                 siteName = json.optString("siteName", "Account"),
@@ -1840,41 +2434,11 @@ class BrowserViewModel(
                 username = json.optString("username", ""),
                 password = json.optString("password", ""),
                 notes = json.optString("notes", ""),
-                updatedAtMillis = ts
+                updatedAtMillis = doc.updatedAtMillis
             )
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun decryptReadingPage(
-        doc: ReadingPageDoc,
-        key: SecretKey,
-        localCache: CachedPageEntity?
-    ): ReadingListItem? {
-        return try {
-            val json = JSONObject(E2EECryptoEngine.decrypt(doc.encryptedPayload, doc.iv, key))
-            val ts = (doc.updatedAt ?: doc.createdAt ?: Timestamp.now()).toDate().time
-            ReadingListItem(
-                id = doc.id,
-                urlHash = doc.urlHash,
-                title = json.optString("title", "Saved Page"),
-                url = json.optString("url", ""),
-                excerpt = json.optString("excerpt", ""),
-                cachedByteSize = localCache?.byteSize ?: json.optLong("cachedByteSize", 0L),
-                archived = doc.archived,
-                isCachedLocally = localCache != null,
-                savedAtMillis = ts
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun unwrapFirestoreError(error: Throwable): FirebaseFirestoreException? {
-        return generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
     }
 
     // --- VIDEO DETECTOR, DOWNLOADER & PLAYER ---
@@ -3730,7 +4294,12 @@ class BrowserViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        vaultAutoLockJob?.cancel()
+        vpnConnectJob?.cancel()
+        vpnRotationJob?.cancel()
         focusTimerJob?.cancel()
+        translationJobs.values.forEach { it.cancel() }
+        translationJobs.clear()
         inAppDownloadJobs.values.forEach { it.cancel() }
         inAppDownloadJobs.clear()
         systemDownloadPollJob?.cancel()

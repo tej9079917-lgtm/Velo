@@ -28,10 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Login
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.EnhancedEncryption
@@ -41,7 +38,7 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -65,6 +62,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.GeminiPageTranslator
 import com.example.browser.AdBlockerEngine
 import com.example.browser.BrowserSettings
 import com.example.browser.SearchEngine
@@ -76,10 +74,9 @@ import com.example.ui.theme.ShieldEmerald
 @Composable
 fun SettingsAndShieldSheet(
     settings: BrowserSettings,
-    isSignedIn: Boolean,
     isVaultUnlocked: Boolean,
-    userEmail: String?,
     keyFingerprint: String,
+    preferredTranslateLanguage: String,
     activePageHost: String,
     activeTabBlockedCount: Int,
     isDesktopMode: Boolean,
@@ -90,13 +87,12 @@ fun SettingsAndShieldSheet(
     onSetDarkWebPagesEnabled: (Boolean) -> Unit,
     onSetNotificationsEnabled: (Boolean) -> Unit,
     onSetSearchEngine: (SearchEngine) -> Unit,
+    onSetPreferredTranslateLanguage: (String) -> Unit,
     onToggleSiteAllowlist: (String) -> Unit,
     onToggleDesktopMode: () -> Unit,
     onSendTestNotification: () -> Unit,
-    onOpenSignIn: () -> Unit,
     onOpenVaultUnlock: () -> Unit,
     onLockVault: () -> Unit,
-    onSignOut: () -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -141,7 +137,7 @@ fun SettingsAndShieldSheet(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = if (isSignedIn) "Synced across your signed-in devices" else "Private local mode • Optional cloud sync below",
+                    text = "100% private on-device storage • No account required",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -236,7 +232,40 @@ fun SettingsAndShieldSheet(
                 }
             }
 
-            // 2. Appearance & Late-Night Dark Mode
+            // 2. Gemini AI Page Translator Preferred Language
+            SettingsCard(title = "GEMINI AI WEBPAGE TRANSLATOR") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Translate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Default target language for inline webpage translation",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GeminiPageTranslator.SUPPORTED_LANGUAGES.forEach { lang ->
+                        FilterChip(
+                            selected = preferredTranslateLanguage.equals(lang.code, ignoreCase = true),
+                            onClick = { onSetPreferredTranslateLanguage(lang.code) },
+                            label = { Text(lang.displayName) },
+                            modifier = Modifier.testTag("settings_translate_lang_${lang.code}")
+                        )
+                    }
+                }
+            }
+
+            // 3. Appearance & Late-Night Dark Mode
             SettingsCard(title = "DARK MODE & ACCESSIBILITY") {
                 Text(
                     text = "Browser Theme",
@@ -269,7 +298,7 @@ fun SettingsAndShieldSheet(
                 )
             }
 
-            // 3. Search Engine
+            // 4. Search Engine
             SettingsCard(title = "PRIVACY SEARCH ENGINE") {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -302,12 +331,12 @@ fun SettingsAndShieldSheet(
                 }
             }
 
-            // 4. Real-Time Push & Security Notifications
+            // 5. Real-Time Push & Security Notifications
             SettingsCard(title = "REAL-TIME ALERTS & NOTIFICATIONS") {
                 ToggleRow(
                     icon = Icons.Default.NotificationsActive,
                     title = stringResource(R.string.notifications_label),
-                    subtitle = "Notify on E2EE sync updates, cached offline pages, and HTTPS warnings",
+                    subtitle = "Notify on local vault updates, cached offline pages, and HTTPS warnings",
                     checked = settings.notificationsEnabled && hasNotificationPermission,
                     onCheckedChange = { enable ->
                         if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
@@ -342,102 +371,52 @@ fun SettingsAndShieldSheet(
                 }
             }
 
-            // 5. Account & Optional Zero-Knowledge E2EE Cloud Sync
-            SettingsCard(title = "E2EE VAULT & CLOUD SYNC") {
-                if (!isSignedIn) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudSync,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp)
+            // 6. Local On-Device 3-Layer E2EE Password Vault
+            SettingsCard(title = "LOCAL 3-LAYER E2EE PASSWORD VAULT") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.EnhancedEncryption,
+                        contentDescription = null,
+                        tint = ShieldEmerald,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Stored Strictly On This Device",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
-                        Column {
-                            Text(
-                                text = "Local Mode Active (No Login Required)",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Sign in optionally to sync encrypted passwords, shortcuts, and offline archives across devices.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = if (isVaultUnlocked) "Unlocked • 3-Layer AES-256-GCM KEY: $keyFingerprint"
+                            else "Locked • Encrypted locally with AES-GCM + HKDF + HMAC",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isVaultUnlocked) ShieldEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
+                }
 
-                    Button(
-                        onClick = onOpenSignIn,
+                if (isVaultUnlocked) {
+                    OutlinedButton(
+                        onClick = onLockVault,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_sign_in_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("lock_vault_button")
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.sign_in_google))
+                        Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Lock Local Vault")
                     }
                 } else {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    FilledTonalButton(
+                        onClick = onOpenVaultUnlock,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("unlock_vault_from_settings_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.EnhancedEncryption,
-                            contentDescription = null,
-                            tint = ShieldEmerald,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column {
-                            Text(
-                                text = userEmail ?: "Google Sync Active",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (isVaultUnlocked) "AES-256-GCM KEY: $keyFingerprint"
-                                else "E2EE Vault Locked • Tap Unlock to access passwords",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isVaultUnlocked) ShieldEmerald else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (isVaultUnlocked) {
-                            OutlinedButton(
-                                onClick = onLockVault,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("lock_vault_button")
-                            ) {
-                                Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Lock Vault")
-                            }
-                        } else {
-                            FilledTonalButton(
-                                onClick = onOpenVaultUnlock,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("unlock_vault_from_settings_button")
-                            ) {
-                                Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Unlock Vault")
-                            }
-                        }
-                        Button(
-                            onClick = onSignOut,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_sign_out_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.sign_out_action))
-                        }
+                        Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Open Local Password Vault")
                     }
                 }
             }

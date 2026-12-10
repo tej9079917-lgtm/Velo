@@ -84,6 +84,19 @@ function verifyAndUnlockVault(passphrase, config) {
   }
 }
 
+function verifyMasterKey(candidateKey, config) {
+  if (!Buffer.isBuffer(candidateKey) || candidateKey.length !== KEY_LENGTH) return false;
+  if (!config || !config.verifierCiphertext) return false;
+  try {
+    const decrypted = decryptMultiLayer(config.verifierCiphertext, config.verifierIv || '', candidateKey);
+    const expected = Buffer.from(VERIFIER_TEXT, 'utf8');
+    const actual = Buffer.from(decrypted, 'utf8');
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 3-Layer Defense-in-Depth Multi-Layer Encryption (MLV2:):
  *  - Layer 1: Random 32B record salt + Ephemeral 256-bit DEK + random 16..63B length padding + AES-256-GCM
@@ -310,12 +323,152 @@ function decryptVaultFileToPath(vaultDir, encryptedFileName, ivBase64, destPath,
   return destPath;
 }
 
+// --- CSPRNG Password & Memorable Passphrase Generator ---
+
+const UPPER_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const LOWER_CHARS = 'abcdefghijklmnopqrstuvwxyz';
+const DIGIT_CHARS = '0123456789';
+const SYMBOL_CHARS = '!@#$%^&*()-_=+[]{};:,.?';
+const AMBIGUOUS_SET = new Set(['0', 'O', '1', 'l', 'I']);
+
+// 256 distinct, easy-to-type English words (8 bits of entropy per word)
+const PASSPHRASE_WORDLIST = [
+  'acorn', 'admiral', 'alpine', 'amber', 'anchor', 'antler', 'apollo', 'apricot',
+  'arcade', 'archer', 'arctic', 'aspen', 'atlas', 'aurora', 'autumn', 'avocado',
+  'badger', 'bamboo', 'banjo', 'banyan', 'basalt', 'beacon', 'beaver', 'bison',
+  'blossom', 'boulder', 'breeze', 'bridge', 'bronze', 'brook', 'cactus', 'canyon',
+  'caravan', 'cardinal', 'cascade', 'castle', 'cedar', 'chalet', 'cinder', 'citrus',
+  'cliff', 'clover', 'cobalt', 'comet', 'compass', 'condor', 'copper', 'coral',
+  'cosmos', 'cougar', 'crater', 'crimson', 'crystal', 'cypress', 'dagger', 'dahlia',
+  'delta', 'desert', 'dolphin', 'dragon', 'drift', 'drizzle', 'dune', 'eagle',
+  'eclipse', 'ember', 'emerald', 'empire', 'falcon', 'fennel', 'ferret', 'fjord',
+  'flint', 'forest', 'fossil', 'foxglove', 'frost', 'galaxy', 'garnet', 'gazelle',
+  'geyser', 'ginger', 'glacier', 'granite', 'griffin', 'grove', 'harbor', 'harvest',
+  'hawk', 'hazel', 'heather', 'helium', 'heron', 'hickory', 'horizon', 'husky',
+  'iceberg', 'iguana', 'indigo', 'island', 'ivory', 'jackal', 'jaguar', 'jasmine',
+  'jasper', 'juniper', 'kayak', 'kestrel', 'kettle', 'kingdom', 'kiwi', 'lagoon',
+  'lantern', 'larch', 'laurel', 'lava', 'lemon', 'leopard', 'lichen', 'lilac',
+  'linden', 'lotus', 'lunar', 'lynx', 'magnet', 'magpie', 'mango', 'mantis',
+  'maple', 'marble', 'marigold', 'marmot', 'meadow', 'mercury', 'meteor', 'mimosa',
+  'mineral', 'mirage', 'monarch', 'monsoon', 'moose', 'mosaic', 'mulberry', 'mustang',
+  'myrtle', 'narwhal', 'nebula', 'nectar', 'nickel', 'nimbus', 'nomad', 'nutmeg',
+  'oasis', 'obsidian', 'ocelot', 'olive', 'omega', 'onyx', 'opal', 'orion',
+  'osprey', 'otter', 'panther', 'papaya', 'paradox', 'pebble', 'pelican', 'pepper',
+  'peregrine', 'phoenix', 'pinecone', 'pioneer', 'planet', 'plover', 'polar', 'poplar',
+  'prairie', 'prism', 'puffin', 'pulsar', 'puma', 'quartz', 'quasar', 'quiver',
+  'radar', 'raven', 'redwood', 'reef', 'ridge', 'ripple', 'river', 'robin',
+  'rocket', 'rosemary', 'ruby', 'saffron', 'saguaro', 'salmon', 'sapphire', 'saturn',
+  'savanna', 'scarlet', 'schooner', 'sequoia', 'shadow', 'sherpa', 'sierra', 'silver',
+  'skylark', 'slate', 'solstice', 'sparrow', 'spruce', 'starling', 'summit', 'sundial',
+  'sunrise', 'sycamore', 'tangerine', 'tempest', 'thistle', 'thunder', 'timber', 'titanium',
+  'topaz', 'torrent', 'toucan', 'trident', 'tundra', 'turbine', 'twilight', 'umbra',
+  'valkyrie', 'valley', 'velvet', 'verbena', 'vertex', 'vesper', 'viking', 'violet',
+  'voyager', 'walnut', 'walrus', 'whisper', 'willow', 'wombat', 'yarrow', 'zenith'
+];
+
+function filterAmbiguous(chars, excludeAmbiguous) {
+  if (!excludeAmbiguous) return chars;
+  return [...chars].filter((ch) => !AMBIGUOUS_SET.has(ch)).join('');
+}
+
+function classifyEntropy(bits) {
+  const rounded = Math.round(bits);
+  if (rounded < 50) return { entropyBits: rounded, strengthLabel: 'Fair', strengthLevel: 'fair', strengthFraction: 0.35 };
+  if (rounded < 75) return { entropyBits: rounded, strengthLabel: 'Strong', strengthLevel: 'strong', strengthFraction: 0.68 };
+  if (rounded < 100) return { entropyBits: rounded, strengthLabel: 'Very Strong', strengthLevel: 'very-strong', strengthFraction: 0.88 };
+  return { entropyBits: rounded, strengthLabel: 'Unbreakable', strengthLevel: 'unbreakable', strengthFraction: 1.0 };
+}
+
+function generateStrongPassword(options = {}) {
+  const length = Math.max(12, Math.min(64, Number(options.length) || 20));
+  const excludeAmbiguous = Boolean(options.excludeAmbiguous);
+  const pools = [];
+  if (options.includeUpper !== false) pools.push(filterAmbiguous(UPPER_CHARS, excludeAmbiguous));
+  if (options.includeLower !== false) pools.push(filterAmbiguous(LOWER_CHARS, excludeAmbiguous));
+  if (options.includeDigits !== false) pools.push(filterAmbiguous(DIGIT_CHARS, excludeAmbiguous));
+  if (options.includeSymbols !== false) pools.push(filterAmbiguous(SYMBOL_CHARS, excludeAmbiguous));
+
+  if (pools.length === 0) {
+    pools.push(filterAmbiguous(LOWER_CHARS, excludeAmbiguous));
+    pools.push(filterAmbiguous(DIGIT_CHARS, excludeAmbiguous));
+  }
+
+  const combined = pools.join('');
+  const chars = [];
+
+  for (const pool of pools) {
+    if (pool.length > 0 && chars.length < length) {
+      chars.push(pool[crypto.randomInt(0, pool.length)]);
+    }
+  }
+  while (chars.length < length) {
+    chars.push(combined[crypto.randomInt(0, combined.length)]);
+  }
+
+  // Cryptographic Fisher-Yates shuffle
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+
+  const entropyBits = length * Math.log2(Math.max(2, combined.length));
+  return {
+    mode: 'random',
+    value: chars.join(''),
+    ...classifyEntropy(entropyBits)
+  };
+}
+
+function generateMemorablePassphrase(options = {}) {
+  const wordCount = Math.max(4, Math.min(8, Number(options.wordCount) || 5));
+  const allowedSeps = ['-', '_', '.', ' '];
+  const separator = allowedSeps.includes(options.separator) ? options.separator : '-';
+  const capitalize = options.capitalize !== false;
+  const includeNumber = options.includeNumber !== false;
+
+  const words = [];
+  for (let i = 0; i < wordCount; i++) {
+    let w = PASSPHRASE_WORDLIST[crypto.randomInt(0, PASSPHRASE_WORDLIST.length)];
+    if (capitalize) {
+      w = w.charAt(0).toUpperCase() + w.slice(1);
+    }
+    words.push(w);
+  }
+
+  if (includeNumber) {
+    const num = crypto.randomInt(10, 100);
+    const targetIdx = crypto.randomInt(0, words.length);
+    words[targetIdx] = `${words[targetIdx]}${num}`;
+  }
+
+  const baseBits = wordCount * Math.log2(PASSPHRASE_WORDLIST.length);
+  const numBits = includeNumber ? Math.log2(90) + Math.log2(wordCount) : 0;
+  return {
+    mode: 'passphrase',
+    value: words.join(separator),
+    ...classifyEntropy(baseBits + numBits)
+  };
+}
+
+function generateSecret(options = {}) {
+  if (options && options.mode === 'passphrase') {
+    return generateMemorablePassphrase(options);
+  }
+  return generateStrongPassword(options);
+}
+
 module.exports = {
   KDF_ITERATIONS,
   createVaultConfig,
   verifyAndUnlockVault,
+  verifyMasterKey,
   encryptMultiLayer,
   decryptMultiLayer,
   encryptFileToVault,
-  decryptVaultFileToPath
+  decryptVaultFileToPath,
+  generateStrongPassword,
+  generateMemorablePassphrase,
+  generateSecret
 };

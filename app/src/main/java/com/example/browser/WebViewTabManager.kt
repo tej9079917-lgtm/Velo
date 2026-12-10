@@ -1213,6 +1213,131 @@ class WebViewTabManager(
         wv.evaluateJavascript(js, null)
     }
 
+    // --- GEMINI AI INLINE WEBPAGE TRANSLATION DOM BRIDGE ---
+
+    fun extractTranslatableSegments(tabId: String, onResult: (segmentsJson: String) -> Unit) {
+        val wv = webViews[tabId]
+        if (wv == null) {
+            onResult("[]")
+            return
+        }
+        val js = """
+            (function() {
+                try {
+                    if (window.__veloTrNodes && window.__veloTrOrig) {
+                        for (var r = 0; r < window.__veloTrNodes.length; r++) {
+                            var prevNode = window.__veloTrNodes[r];
+                            if (prevNode && prevNode.isConnected && typeof window.__veloTrOrig[r] === 'string') {
+                                prevNode.nodeValue = window.__veloTrOrig[r];
+                            }
+                        }
+                    }
+                    var skipTags = {
+                        SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, CODE: 1, PRE: 1,
+                        TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1, SVG: 1,
+                        CANVAS: 1, IFRAME: 1, KBD: 1, SAMP: 1, VAR: 1
+                    };
+                    var nodes = [];
+                    var orig = [];
+                    var lead = [];
+                    var trail = [];
+                    var payload = [];
+                    var root = document.body || document.documentElement;
+                    if (!root) return '[]';
+                    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+                    var n;
+                    while ((n = walker.nextNode()) && payload.length < 120) {
+                        var parent = n.parentElement;
+                        if (!parent) continue;
+                        if (skipTags[parent.tagName]) continue;
+                        if (parent.closest && parent.closest('[translate="no"], .notranslate, code, pre, svg')) continue;
+                        var raw = n.nodeValue || '';
+                        var trimmed = raw.replace(/\s+/g, ' ').trim();
+                        if (trimmed.length < 2 || trimmed.length > 600) continue;
+                        if (/^[\d\s.,:%+\-\/${'$'}€£¥•·|()\[\]{}]+$/.test(trimmed)) continue;
+                        try {
+                            var style = window.getComputedStyle(parent);
+                            if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+                        } catch (e) {}
+                        var mLead = raw.match(/^\s*/);
+                        var mTrail = raw.match(/\s*$/);
+                        var idx = nodes.length;
+                        nodes.push(n);
+                        orig.push(raw);
+                        lead.push(mLead ? mLead[0] : '');
+                        trail.push(mTrail ? mTrail[0] : '');
+                        payload.push({ id: idx, text: trimmed });
+                    }
+                    window.__veloTrNodes = nodes;
+                    window.__veloTrOrig = orig;
+                    window.__veloTrLead = lead;
+                    window.__veloTrTrail = trail;
+                    window.__veloTrTrans = {};
+                    return JSON.stringify(payload);
+                } catch (err) {
+                    return '[]';
+                }
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js) { raw ->
+            val unwrapped = JSONTokenerUnwrap(raw)
+            onResult(if (unwrapped.startsWith("[")) unwrapped else "[]")
+        }
+    }
+
+    fun applyTranslatedSegments(tabId: String, translationsJson: String) {
+        val wv = webViews[tabId] ?: return
+        val quoted = JSONObject.quote(translationsJson)
+        val js = """
+            (function() {
+                try {
+                    var map = JSON.parse($quoted);
+                    var nodes = window.__veloTrNodes || [];
+                    var lead = window.__veloTrLead || [];
+                    var trail = window.__veloTrTrail || [];
+                    window.__veloTrTrans = window.__veloTrTrans || {};
+                    Object.keys(map).forEach(function(k) {
+                        var idx = parseInt(k, 10);
+                        var translated = map[k];
+                        if (!isNaN(idx) && nodes[idx] && typeof translated === 'string' && translated.length > 0) {
+                            var full = (lead[idx] || '') + translated + (trail[idx] || '');
+                            window.__veloTrTrans[idx] = full;
+                            if (nodes[idx].isConnected) {
+                                nodes[idx].nodeValue = full;
+                            }
+                        }
+                    });
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+    }
+
+    fun setInlineTranslationDisplay(tabId: String, showTranslated: Boolean) {
+        val wv = webViews[tabId] ?: return
+        val flag = if (showTranslated) "true" else "false"
+        val js = """
+            (function() {
+                try {
+                    var nodes = window.__veloTrNodes || [];
+                    var orig = window.__veloTrOrig || [];
+                    var trans = window.__veloTrTrans || {};
+                    var showTr = $flag;
+                    for (var i = 0; i < nodes.length; i++) {
+                        var node = nodes[i];
+                        if (!node || !node.isConnected) continue;
+                        if (showTr && typeof trans[i] === 'string') {
+                            node.nodeValue = trans[i];
+                        } else if (!showTr && typeof orig[i] === 'string') {
+                            node.nodeValue = orig[i];
+                        }
+                    }
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+    }
+
     fun destroyTab(tabId: String, wasPrivate: Boolean) {
         webViews.remove(tabId)?.let { wv ->
             (wv.parent as? ViewGroup)?.removeView(wv)

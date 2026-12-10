@@ -72,3 +72,22 @@ data class SpeedTestHistoryEntity(
     val connectionType: String,
     val testedAtMillis: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "local_vault_config")
+data class LocalVaultConfigEntity(
+    @PrimaryKey val id: String = "primary_vault",
+    val saltBase64: String,
+    val verifierCiphertext: String,
+    val verifierIv: String,
+    val kdfIterations: Int,
+    val keyFingerprint: String,
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "local_vault_credentials")
+data class LocalVaultCredentialEntity(
+    @PrimaryKey val id: String,
+    val encryptedPayload: String,
+    val iv: String,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)

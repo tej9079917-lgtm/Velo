@@ -95,3 +95,21 @@ interface SpeedTestHistoryDao {
     @Query("DELETE FROM speed_test_history")
     suspend fun clearAll()
 }
+
+@Dao
+interface LocalVaultDao {
+    @Query("SELECT * FROM local_vault_config WHERE id = 'primary_vault' LIMIT 1")
+    fun observeVaultConfig(): Flow<LocalVaultConfigEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveVaultConfig(config: LocalVaultConfigEntity)
+
+    @Query("SELECT * FROM local_vault_credentials ORDER BY updatedAtMillis DESC")
+    fun observeCredentials(): Flow<List<LocalVaultCredentialEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCredential(entity: LocalVaultCredentialEntity)
+
+    @Query("DELETE FROM local_vault_credentials WHERE id = :id")
+    suspend fun deleteCredentialById(id: String)
+}

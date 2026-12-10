@@ -11,21 +11,41 @@ const {
   nativeImage,
   webContents,
   Notification,
-  screen
+  screen,
+  powerMonitor
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const https = require('https');
 const { pathToFileURL } = require('url');
 const cryptoEngine = require('./crypto-engine');
 const mediaInterceptorLib = require('./media-interceptor');
+const windowsHello = require('./windows-hello');
+const { createVpnManager } = require('./vpn-manager');
 
 // Ensure single instance on Windows so double-clicking PDFs/MP4s/Images opens in existing Velo window
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 }
+
+// Present a genuine modern Google Chrome Desktop identity so WhatsApp Web, Google, Spotify, etc. never reject Electron
+function buildChromeIdentity() {
+  const rawVer = (process.versions && process.versions.chrome) ? String(process.versions.chrome) : '131.0.0.0';
+  const major = rawVer.split('.')[0] || '131';
+  const ua = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${rawVer} Safari/537.36`;
+  return {
+    ua,
+    chromeVersion: rawVer,
+    majorVersion: major,
+    secChUa: `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not?A_Brand";v="99"`,
+    secChUaFullVersionList: `"Chromium";v="${rawVer}", "Google Chrome";v="${rawVer}", "Not?A_Brand";v="99.0.0.0"`
+  };
+}
+const CHROME_IDENTITY = buildChromeIdentity();
+app.userAgentFallback = CHROME_IDENTITY.ua;
 
 const AD_BLOCK_HOSTS = [
   'doubleclick.net',
@@ -63,11 +83,17 @@ const DEFAULT_VAULT_TRIGGER = '#0000';
 
 let mainWindow = null;
 let pipWindow = null;
+let isAppQuitting = false;
+let isMainWindowClosing = false;
 let pendingPipPayload = null;
 let pendingLaunchTargets = [];
 let adBlockEnabled = true;
 let notificationsEnabled = true;
 let totalBlockedCount = 0;
+let vaultAutoLockMinutes = 5;
+let vaultLockOnBackground = true;
+let pwAutoLockRemainingSec = 0;
+let pwAutoLockTimer = null;
 
 // In-memory cryptographic session keys (never written to disk)
 let passwordMasterKey = null;
@@ -129,10 +155,25 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function sendToRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
+function safeSendToWindow(win, channel, payload) {
+  if (!win || win.isDestroyed()) return false;
+  try {
+    const wc = win.webContents;
+    if (!wc || wc.isDestroyed()) return false;
+    wc.send(channel, payload);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+function sendToRenderer(channel, payload) {
+  if (isAppQuitting || isMainWindowClosing) return;
+  safeSendToWindow(mainWindow, channel, payload);
+}
+
+function getDialogParent() {
+  return (mainWindow && !mainWindow.isDestroyed()) ? mainWindow : undefined;
 }
 
 function sanitizeFilename(name, fallback = 'download') {
@@ -296,18 +337,91 @@ function showDownloadCompleteNotification(record) {
 }
 
 // --- Session Ad-Blocker, Media Stream Interceptor & Download Hook ---
+function normalizeChromeRequestHeaders(_details, headers) {
+  if (!headers || typeof headers !== 'object') return null;
+  let uaKey = 'User-Agent';
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === 'user-agent') {
+      uaKey = k;
+      break;
+    }
+  }
+  let ua = String(headers[uaKey] || '');
+  if (!ua || /electron\/|velo-browser/i.test(ua)) {
+    ua = CHROME_IDENTITY.ua;
+    headers[uaKey] = ua;
+  }
+
+  const isDesktopChrome = /Chrome\/\d+/i.test(ua) && !/Mobile|Android|iPhone|iPad|Firefox\//i.test(ua);
+  const isNonChromium = /Firefox\/|iPhone|iPad/i.test(ua) && !/Chrome\//i.test(ua);
+
+  // Strip case-insensitive duplicates of Client Hint headers before setting clean Chrome brands
+  if (isDesktopChrome || isNonChromium) {
+    for (const k of Object.keys(headers)) {
+      const lk = k.toLowerCase();
+      if (
+        lk === 'sec-ch-ua' ||
+        lk === 'sec-ch-ua-full-version-list' ||
+        lk === 'sec-ch-ua-mobile' ||
+        lk === 'sec-ch-ua-platform'
+      ) {
+        delete headers[k];
+      }
+    }
+  }
+
+  if (isDesktopChrome) {
+    headers['Sec-CH-UA'] = CHROME_IDENTITY.secChUa;
+    headers['Sec-CH-UA-Full-Version-List'] = CHROME_IDENTITY.secChUaFullVersionList;
+    headers['Sec-CH-UA-Mobile'] = '?0';
+    headers['Sec-CH-UA-Platform'] = '"Windows"';
+  }
+  return headers;
+}
+
 const hookedSessions = new WeakSet();
+const trackedSessions = new Set();
+let vpnManager = null;
 const mediaInterceptor = mediaInterceptorLib.createMediaInterceptor({
   onStreamsChanged: (wcId, streams) => {
     sendToRenderer('velo:streams-updated', { webContentsId: wcId, streams });
-  }
+  },
+  transformRequestHeaders: normalizeChromeRequestHeaders
 });
+
+const ALLOWED_WEB_PERMISSIONS = new Set([
+  'notifications',
+  'media',
+  'mediaKeySystem',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'pointerLock'
+]);
 
 function attachSessionHooks(ses) {
   if (!ses || hookedSessions.has(ses)) return;
   hookedSessions.add(ses);
+  trackedSessions.add(ses);
+  if (vpnManager) {
+    vpnManager.applyCurrentProxyToSession(ses);
+  }
 
-  // Network-level M3U8/MP4/Audio stream interceptor
+  // Enforce clean Google Chrome UA on the session (eliminates Electron/x.x rejection on WhatsApp Web)
+  try {
+    ses.setUserAgent(CHROME_IDENTITY.ua);
+  } catch {}
+
+  // Allow modern web-app permissions (WhatsApp Web notifications, mic/camera calls, clipboard) on HTTPS
+  try {
+    ses.setPermissionRequestHandler((wc, permission, callback) => {
+      const url = (wc && !wc.isDestroyed()) ? String(wc.getURL() || '') : '';
+      const isHttps = url.startsWith('https://') || url.startsWith('file://');
+      callback(isHttps && ALLOWED_WEB_PERMISSIONS.has(permission));
+    });
+  } catch {}
+
+  // Network-level M3U8/MP4/Audio stream interceptor (+ clean Chrome User-Agent & Client Hints)
   mediaInterceptor.attachToSession(ses);
 
   // Ad & Tracker Blocker
@@ -437,6 +551,7 @@ function createMainWindow() {
     winOpts.icon = iconCandidate;
   }
 
+  isMainWindowClosing = false;
   mainWindow = new BrowserWindow(winOpts);
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
@@ -444,6 +559,13 @@ function createMainWindow() {
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://')) {
       event.preventDefault();
+    }
+  });
+
+  // Ensure every attached <webview> starts with a genuine Chrome User-Agent
+  mainWindow.webContents.on('will-attach-webview', (_event, _webPreferences, params) => {
+    if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
+      params.useragent = CHROME_IDENTITY.ua;
     }
   });
 
@@ -458,12 +580,17 @@ function createMainWindow() {
 
   // Auto-lock sensitive vaults & trigger auto-PiP when main window is minimized
   mainWindow.on('minimize', () => {
-    lockAllSensitiveVaults();
+    lockSensitiveVaultsOnBackground('minimize');
     sendToRenderer('velo:window-minimized', {});
   });
 
+  mainWindow.on('close', () => {
+    isMainWindowClosing = true;
+  });
+
   mainWindow.on('closed', () => {
-    lockAllSensitiveVaults();
+    isMainWindowClosing = true;
+    lockAllSensitiveVaults('window-closed');
     if (pipWindow && !pipWindow.isDestroyed()) {
       try { pipWindow.close(); } catch {}
     }
@@ -478,7 +605,7 @@ function openFloatingPipWindow(payload) {
   if (pipWindow && !pipWindow.isDestroyed()) {
     pipWindow.show();
     pipWindow.setAlwaysOnTop(true, 'floating');
-    pipWindow.webContents.send('velo-pip:load', payload);
+    safeSendToWindow(pipWindow, 'velo-pip:load', payload);
     return;
   }
 
@@ -516,8 +643,8 @@ function openFloatingPipWindow(payload) {
   pipWindow.loadFile(path.join(__dirname, 'renderer', 'pip.html'));
 
   pipWindow.webContents.once('did-finish-load', () => {
-    if (pipWindow && !pipWindow.isDestroyed() && pendingPipPayload) {
-      pipWindow.webContents.send('velo-pip:load', pendingPipPayload);
+    if (pendingPipPayload) {
+      safeSendToWindow(pipWindow, 'velo-pip:load', pendingPipPayload);
     }
   });
 
@@ -528,11 +655,98 @@ function openFloatingPipWindow(payload) {
   });
 }
 
-function lockAllSensitiveVaults() {
+function stopPwAutoLockTimer() {
+  if (pwAutoLockTimer) {
+    clearInterval(pwAutoLockTimer);
+    pwAutoLockTimer = null;
+  }
+  pwAutoLockRemainingSec = 0;
+  sendToRenderer('velo:pw-autolock-tick', {
+    remainingSec: 0,
+    minutes: vaultAutoLockMinutes,
+    lockOnBackground: vaultLockOnBackground
+  });
+}
+
+function restartPwAutoLockTimer() {
+  if (pwAutoLockTimer) {
+    clearInterval(pwAutoLockTimer);
+    pwAutoLockTimer = null;
+  }
+  if (!passwordMasterKey || vaultAutoLockMinutes <= 0) {
+    pwAutoLockRemainingSec = 0;
+    sendToRenderer('velo:pw-autolock-tick', {
+      remainingSec: 0,
+      minutes: vaultAutoLockMinutes,
+      lockOnBackground: vaultLockOnBackground
+    });
+    return;
+  }
+  pwAutoLockRemainingSec = vaultAutoLockMinutes * 60;
+  sendToRenderer('velo:pw-autolock-tick', {
+    remainingSec: pwAutoLockRemainingSec,
+    minutes: vaultAutoLockMinutes,
+    lockOnBackground: vaultLockOnBackground
+  });
+  pwAutoLockTimer = setInterval(() => {
+    if (!passwordMasterKey || vaultAutoLockMinutes <= 0) {
+      stopPwAutoLockTimer();
+      return;
+    }
+    pwAutoLockRemainingSec = Math.max(0, pwAutoLockRemainingSec - 1);
+    sendToRenderer('velo:pw-autolock-tick', {
+      remainingSec: pwAutoLockRemainingSec,
+      minutes: vaultAutoLockMinutes,
+      lockOnBackground: vaultLockOnBackground
+    });
+    if (pwAutoLockRemainingSec <= 0) {
+      lockPasswordVaultOnly('inactivity');
+    }
+  }, 1000);
+}
+
+function lockPasswordVaultOnly(reason = 'manual') {
+  const wasUnlocked = Boolean(passwordMasterKey);
   if (passwordMasterKey) {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  stopPwAutoLockTimer();
+  if (wasUnlocked && mainWindow && !mainWindow.isDestroyed()) {
+    if (!mediaVaultMasterKey) {
+      try { mainWindow.setContentProtection(false); } catch {}
+    }
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordOnly: true });
+  }
+}
+
+function lockSensitiveVaultsOnBackground(reason = 'background') {
+  if (mediaVaultMasterKey) {
+    mediaVaultMasterKey.fill(0);
+    mediaVaultMasterKey = null;
+  }
+  wipeVaultPreviews();
+  let lockedPassword = false;
+  if (vaultLockOnBackground && passwordMasterKey) {
+    passwordMasterKey.fill(0);
+    passwordMasterKey = null;
+    stopPwAutoLockTimer();
+    lockedPassword = true;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!passwordMasterKey && !mediaVaultMasterKey) {
+      try { mainWindow.setContentProtection(false); } catch {}
+    }
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: lockedPassword });
+  }
+}
+
+function lockAllSensitiveVaults(reason = 'system') {
+  if (passwordMasterKey) {
+    passwordMasterKey.fill(0);
+    passwordMasterKey = null;
+  }
+  stopPwAutoLockTimer();
   if (mediaVaultMasterKey) {
     mediaVaultMasterKey.fill(0);
     mediaVaultMasterKey = null;
@@ -540,7 +754,7 @@ function lockAllSensitiveVaults() {
   wipeVaultPreviews();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.setContentProtection(false); } catch {}
-    sendToRenderer('velo:vaults-auto-locked', {});
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: true });
   }
 }
 
@@ -643,19 +857,28 @@ app.on('session-created', (ses) => {
 });
 
 app.on('web-contents-created', (_event, wc) => {
+  const wcId = wc.id;
+  try {
+    if (wc.getType() === 'webview') {
+      const currentUa = String(wc.getUserAgent() || '');
+      if (!currentUa || /electron\/|velo-browser/i.test(currentUa)) {
+        wc.setUserAgent(CHROME_IDENTITY.ua);
+      }
+    }
+  } catch {}
   wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
-      mediaInterceptor.clearStreams(wc.id);
+      mediaInterceptor.clearStreams(wcId);
     }
   });
   wc.on('destroyed', () => {
-    mediaInterceptor.clearStreams(wc.id);
+    mediaInterceptor.clearStreams(wcId);
   });
 });
 
 app.on('second-instance', (_event, argv) => {
   const targets = extractTargetsFromArgv(argv);
-  if (mainWindow) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
     for (const target of targets) {
@@ -664,7 +887,21 @@ app.on('second-instance', (_event, argv) => {
   }
 });
 
-app.whenReady().then(() => {
+app.on('login', (event, _webContents, _request, authInfo, callback) => {
+  if (authInfo && authInfo.isProxy && vpnManager) {
+    const auth = vpnManager.getActiveProxyAuth();
+    if (
+      auth &&
+      String(authInfo.host || '').toLowerCase() === String(auth.host || '').toLowerCase() &&
+      Number(authInfo.port) === Number(auth.port)
+    ) {
+      event.preventDefault();
+      callback(auth.username, auth.password);
+    }
+  }
+});
+
+app.whenReady().then(async () => {
   const savedState = readJsonSafe(STATE_DB_PATH(), {});
   if (typeof savedState.adBlockEnabled === 'boolean') {
     adBlockEnabled = savedState.adBlockEnabled;
@@ -672,9 +909,46 @@ app.whenReady().then(() => {
   if (typeof savedState.notificationsEnabled === 'boolean') {
     notificationsEnabled = savedState.notificationsEnabled;
   }
+  if (Number.isInteger(savedState.vaultAutoLockMinutes)) {
+    vaultAutoLockMinutes = Math.max(0, Math.min(60, savedState.vaultAutoLockMinutes));
+  }
+  if (typeof savedState.vaultLockOnBackground === 'boolean') {
+    vaultLockOnBackground = savedState.vaultLockOnBackground;
+  }
+
+  const mainSession = session.fromPartition('persist:velo-main');
+  vpnManager = createVpnManager({
+    getSessions: () => Array.from(trackedSessions),
+    getMainSession: () => mainSession,
+    loadPersistedConfig: () => readJsonSafe(STATE_DB_PATH(), {}),
+    savePersistedConfig: (partial) => {
+      const cur = readJsonSafe(STATE_DB_PATH(), {});
+      writeJsonAtomic(STATE_DB_PATH(), { ...cur, ...partial });
+    },
+    onStateChanged: (vpnState) => {
+      sendToRenderer('velo:vpn-state-updated', vpnState);
+    },
+    userAgent: CHROME_IDENTITY.ua
+  });
 
   attachSessionHooks(session.defaultSession);
-  attachSessionHooks(session.fromPartition('persist:velo-main'));
+  attachSessionHooks(mainSession);
+
+  try {
+    powerMonitor.on('lock-screen', () => lockSensitiveVaultsOnBackground('lock-screen'));
+    powerMonitor.on('suspend', () => lockSensitiveVaultsOnBackground('suspend'));
+  } catch {}
+
+  // One-time cleanup of any stale WhatsApp Web Service Worker cached under an older Electron UA
+  if (!savedState.whatsappSwMigratedV1) {
+    try {
+      await mainSession.clearStorageData({
+        origin: 'https://web.whatsapp.com',
+        storages: ['serviceworkers', 'cachestorage']
+      });
+      writeJsonAtomic(STATE_DB_PATH(), { ...savedState, whatsappSwMigratedV1: true });
+    } catch {}
+  }
 
   pendingLaunchTargets = extractTargetsFromArgv(process.argv);
   wipeVaultPreviews();
@@ -682,7 +956,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
-  lockAllSensitiveVaults();
+  isAppQuitting = true;
+  if (vpnManager) vpnManager.shutdown();
+  lockAllSensitiveVaults('quit');
 });
 
 app.on('window-all-closed', () => {
@@ -712,7 +988,8 @@ ipcMain.handle('state:load', () => {
     history: []
   };
   const saved = readJsonSafe(STATE_DB_PATH(), {});
-  return { ...defaults, ...saved, totalBlockedCount };
+  const { geminiApiKey: _omitApiKey, ...safeSaved } = saved;
+  return { ...defaults, ...safeSaved, totalBlockedCount };
 });
 
 ipcMain.handle('state:save', (_event, partial) => {
@@ -812,7 +1089,7 @@ ipcMain.handle('media:save-snapshot', (_event, { dataUrl, title } = {}) => {
 });
 
 ipcMain.handle('media:pick-subtitle', async () => {
-  const res = await dialog.showOpenDialog(mainWindow, {
+  const res = await dialog.showOpenDialog(getDialogParent(), {
     title: 'Select Subtitle File (.SRT or .VTT)',
     properties: ['openFile'],
     filters: [{ name: 'Subtitles (SRT, VTT)', extensions: ['srt', 'vtt'] }]
@@ -1270,7 +1547,7 @@ ipcMain.handle('downloads:delete', (_event, id) => {
 // --- PDF Viewer & Converter ---
 ipcMain.handle('pdf:print-webview', async (_event, { webContentsId, title }) => {
   const targetWc = webContents.fromId(Number(webContentsId));
-  if (!targetWc) throw new Error('Active webpage is not ready to export as PDF.');
+  if (!targetWc || targetWc.isDestroyed()) throw new Error('Active webpage is not ready to export as PDF.');
   const pdfBuf = await targetWc.printToPDF({
     printBackground: true,
     pageSize: 'A4',
@@ -1312,7 +1589,7 @@ ipcMain.handle('files:pick', async (_event, { kind, multiple }) => {
   const properties = ['openFile'];
   if (multiple) properties.push('multiSelections');
 
-  const res = await dialog.showOpenDialog(mainWindow, {
+  const res = await dialog.showOpenDialog(getDialogParent(), {
     title: 'Select Files',
     properties,
     filters: filtersByKind[kind] || filtersByKind.media
@@ -1998,7 +2275,8 @@ ipcMain.handle('pw:status', () => {
     unlocked: Boolean(passwordMasterKey),
     count: Array.isArray(store.items) ? store.items.length : 0,
     keyFingerprint: store.config ? store.config.keyFingerprint : null,
-    iterations: store.config ? store.config.iterations : cryptoEngine.KDF_ITERATIONS
+    iterations: store.config ? store.config.iterations : cryptoEngine.KDF_ITERATIONS,
+    windowsHelloEnabled: Boolean(store.windowsHello && store.windowsHello.enabled && store.windowsHello.protectedKeyBase64)
   };
 });
 
@@ -2010,6 +2288,7 @@ ipcMain.handle('pw:setup', (_event, passphrase) => {
   if (passwordMasterKey) passwordMasterKey.fill(0);
   passwordMasterKey = masterKey;
   writeJsonAtomic(PW_VAULT_PATH(), { config, items: [] });
+  restartPwAutoLockTimer();
   return { ok: true, keyFingerprint: config.keyFingerprint };
 });
 
@@ -2022,6 +2301,7 @@ ipcMain.handle('pw:unlock', (_event, passphrase) => {
   }
   if (passwordMasterKey) passwordMasterKey.fill(0);
   passwordMasterKey = masterKey;
+  restartPwAutoLockTimer();
   return { ok: true, keyFingerprint: store.config.keyFingerprint };
 });
 
@@ -2030,11 +2310,52 @@ ipcMain.handle('pw:lock', () => {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  stopPwAutoLockTimer();
   return { ok: true };
+});
+
+ipcMain.handle('pw:get-autolock', () => {
+  return {
+    minutes: vaultAutoLockMinutes,
+    lockOnBackground: vaultLockOnBackground,
+    remainingSec: passwordMasterKey ? pwAutoLockRemainingSec : 0
+  };
+});
+
+ipcMain.handle('pw:set-autolock', (_event, payload) => {
+  const cur = readJsonSafe(STATE_DB_PATH(), {});
+  if (payload && payload.minutes !== undefined) {
+    const m = Number(payload.minutes);
+    vaultAutoLockMinutes = !Number.isFinite(m) || m <= 0 ? 0 : Math.min(60, Math.max(1, Math.round(m)));
+  }
+  if (payload && typeof payload.lockOnBackground === 'boolean') {
+    vaultLockOnBackground = payload.lockOnBackground;
+  }
+  writeJsonAtomic(STATE_DB_PATH(), {
+    ...cur,
+    vaultAutoLockMinutes,
+    vaultLockOnBackground
+  });
+  if (passwordMasterKey) {
+    restartPwAutoLockTimer();
+  }
+  return {
+    minutes: vaultAutoLockMinutes,
+    lockOnBackground: vaultLockOnBackground,
+    remainingSec: passwordMasterKey ? pwAutoLockRemainingSec : 0
+  };
+});
+
+ipcMain.handle('pw:touch-activity', () => {
+  if (passwordMasterKey) {
+    restartPwAutoLockTimer();
+  }
+  return { remainingSec: passwordMasterKey ? pwAutoLockRemainingSec : 0 };
 });
 
 ipcMain.handle('pw:list', () => {
   if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   return (store.items || []).map((entry) => {
     const jsonStr = cryptoEngine.decryptMultiLayer(entry.ciphertext, entry.iv, passwordMasterKey);
@@ -2053,6 +2374,7 @@ ipcMain.handle('pw:list', () => {
 
 ipcMain.handle('pw:save', (_event, item) => {
   if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   const id = item.id || crypto.randomUUID();
   const payload = JSON.stringify({
@@ -2079,6 +2401,7 @@ ipcMain.handle('pw:save', (_event, item) => {
 
 ipcMain.handle('pw:delete', (_event, id) => {
   if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   const items = (store.items || []).filter((x) => x.id !== id);
   writeJsonAtomic(PW_VAULT_PATH(), { ...store, items });
@@ -2086,6 +2409,7 @@ ipcMain.handle('pw:delete', (_event, id) => {
 });
 
 ipcMain.handle('pw:copy-secret', (_event, secret) => {
+  if (passwordMasterKey) restartPwAutoLockTimer();
   const str = String(secret || '');
   clipboard.writeText(str);
   lastCopiedSecret = str;
@@ -2099,6 +2423,370 @@ ipcMain.handle('pw:copy-secret', (_event, secret) => {
     lastCopiedSecret = null;
   }, 30000);
   return { ok: true, clearSeconds: 30 };
+});
+
+ipcMain.handle('pw:generate', (_event, options) => {
+  if (passwordMasterKey) restartPwAutoLockTimer();
+  return cryptoEngine.generateSecret(options || {});
+});
+
+ipcMain.handle('pw:bio-status', async () => {
+  const store = readPasswordVaultStore();
+  const avail = await windowsHello.checkWindowsHelloAvailability();
+  return {
+    ...avail,
+    enabled: Boolean(store.windowsHello && store.windowsHello.enabled && store.windowsHello.protectedKeyBase64)
+  };
+});
+
+ipcMain.handle('pw:bio-enable', async () => {
+  if (!passwordMasterKey) {
+    throw new Error('Unlock the Password Vault with your Master Passphrase first.');
+  }
+  const avail = await windowsHello.checkWindowsHelloAvailability();
+  if (!avail.available) {
+    return { ok: false, canceled: false, error: avail.reason };
+  }
+  const verify = await windowsHello.requestWindowsHelloVerification('enable');
+  if (!verify.verified) {
+    return { ok: false, canceled: Boolean(verify.canceled), error: verify.error };
+  }
+  const protectedKeyBase64 = windowsHello.protectMasterKeyWithDpapi(passwordMasterKey);
+  const store = readPasswordVaultStore();
+  writeJsonAtomic(PW_VAULT_PATH(), {
+    ...store,
+    windowsHello: {
+      enabled: true,
+      protectedKeyBase64,
+      enabledAt: Date.now()
+    }
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('pw:bio-disable', () => {
+  const store = readPasswordVaultStore();
+  const next = { ...store };
+  delete next.windowsHello;
+  writeJsonAtomic(PW_VAULT_PATH(), next);
+  return { ok: true };
+});
+
+ipcMain.handle('pw:bio-unlock', async () => {
+  const store = readPasswordVaultStore();
+  if (!store.config) {
+    return { ok: false, canceled: false, error: 'Password vault is not set up yet.' };
+  }
+  if (!store.windowsHello || !store.windowsHello.enabled || !store.windowsHello.protectedKeyBase64) {
+    return { ok: false, canceled: false, error: 'Windows Hello unlock is not enabled for this vault.' };
+  }
+  const verify = await windowsHello.requestWindowsHelloVerification('unlock');
+  if (!verify.verified) {
+    return { ok: false, canceled: Boolean(verify.canceled), error: verify.error };
+  }
+  let candidateKey = null;
+  try {
+    candidateKey = windowsHello.unprotectMasterKeyWithDpapi(store.windowsHello.protectedKeyBase64);
+    if (!cryptoEngine.verifyMasterKey(candidateKey, store.config)) {
+      if (candidateKey) candidateKey.fill(0);
+      const next = { ...store };
+      delete next.windowsHello;
+      writeJsonAtomic(PW_VAULT_PATH(), next);
+      return {
+        ok: false,
+        canceled: false,
+        error: 'Stored Windows Hello key could not verify this vault. Unlock with your Master Passphrase.'
+      };
+    }
+    if (passwordMasterKey) passwordMasterKey.fill(0);
+    passwordMasterKey = candidateKey;
+    restartPwAutoLockTimer();
+    return { ok: true, keyFingerprint: store.config.keyFingerprint };
+  } catch (err) {
+    if (candidateKey) candidateKey.fill(0);
+    return {
+      ok: false,
+      canceled: false,
+      error: err.message || 'Windows Hello decryption failed. Unlock with your Master Passphrase.'
+    };
+  }
+});
+
+// --- In-Browser Country VPN & Random Location Rotation Buffer ---
+ipcMain.handle('vpn:get-state', () => {
+  return vpnManager ? vpnManager.getPublicState() : null;
+});
+
+ipcMain.handle('vpn:refresh-servers', async () => {
+  if (!vpnManager) return null;
+  return vpnManager.refreshDirectory();
+});
+
+ipcMain.handle('vpn:connect-country', async (_event, countryCode) => {
+  if (!vpnManager) return null;
+  return vpnManager.connectCountry(countryCode);
+});
+
+ipcMain.handle('vpn:connect-server', async (_event, serverId) => {
+  if (!vpnManager) return null;
+  return vpnManager.connectServerById(serverId);
+});
+
+ipcMain.handle('vpn:disconnect', async () => {
+  if (!vpnManager) return null;
+  return vpnManager.disconnect();
+});
+
+ipcMain.handle('vpn:hop-now', async () => {
+  if (!vpnManager) return null;
+  return vpnManager.hopToRandomDifferentCountry();
+});
+
+ipcMain.handle('vpn:set-buffer', (_event, minutes) => {
+  if (!vpnManager) return null;
+  return vpnManager.setRotationBufferMinutes(minutes);
+});
+
+ipcMain.handle('vpn:add-custom', (_event, payload) => {
+  if (!vpnManager) return { ok: false, error: 'VPN manager not initialized.' };
+  return vpnManager.addCustomServer(payload);
+});
+
+ipcMain.handle('vpn:delete-custom', async (_event, serverId) => {
+  if (!vpnManager) return null;
+  return vpnManager.deleteCustomServer(serverId);
+});
+
+// --- Gemini AI Inline Page Translator ---
+const TRANSLATE_PRIMARY_MODEL = 'gemini-4-hydrogen';
+const TRANSLATE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+
+function getTranslateConfigInternal() {
+  const saved = readJsonSafe(STATE_DB_PATH(), {});
+  const savedKey = typeof saved.geminiApiKey === 'string' ? saved.geminiApiKey.trim() : '';
+  const envKey = typeof process.env.GEMINI_API_KEY === 'string' ? process.env.GEMINI_API_KEY.trim() : '';
+  const preferredLanguage = typeof saved.preferredTranslateLanguage === 'string' && saved.preferredTranslateLanguage
+    ? saved.preferredTranslateLanguage
+    : 'en';
+  return {
+    preferredLanguage,
+    apiKey: savedKey || envKey,
+    hasApiKey: Boolean(savedKey || envKey),
+    keySource: savedKey ? 'settings' : (envKey ? 'env' : 'none')
+  };
+}
+
+function callGeminiTranslateModel({ apiKey, model, thinkingLevel, timeoutMs, targetLanguageName, targetLanguageCode, segments }) {
+  return new Promise((resolve, reject) => {
+    const promptLines = [
+      `Translate the following webpage UI and article text segments into ${targetLanguageName} (ISO code: ${targetLanguageCode}).`,
+      'Rules:',
+      '1. Preserve every numeric id exactly.',
+      '2. Keep brand names, URLs, code snippets, numbers, and symbols accurate.',
+      '3. Return ONLY valid JSON matching the schema with "detectedLanguage" (short English name like "Spanish", "Japanese", "English") and "translations" array of { "id": number, "text": string }.',
+      '4. If a segment is already in the target language, keep it natural in the target language.',
+      '',
+      'Segments JSON:',
+      JSON.stringify(segments)
+    ];
+
+    const bodyObj = {
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: promptLines.join('\n') }]
+        }
+      ],
+      generationConfig: {
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            detectedLanguage: { type: 'STRING' },
+            translations: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  id: { type: 'INTEGER' },
+                  text: { type: 'STRING' }
+                },
+                required: ['id', 'text']
+              }
+            }
+          },
+          required: ['detectedLanguage', 'translations']
+        }
+      }
+    };
+    if (thinkingLevel) {
+      bodyObj.generationConfig.thinkingConfig = { thinkingLevel };
+    }
+
+    const payloadBuf = Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const req = https.request(
+      {
+        hostname: 'generativelanguage.googleapis.com',
+        port: 443,
+        path: `/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': payloadBuf.length,
+          'x-goog-api-key': apiKey
+        }
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode || 0;
+          if (status < 200 || status >= 300) {
+            let errMsg = `Gemini API HTTP ${status}`;
+            try {
+              const parsedErr = JSON.parse(rawBody);
+              if (parsedErr && parsedErr.error && parsedErr.error.message) {
+                errMsg = parsedErr.error.message;
+              }
+            } catch {}
+            const err = new Error(errMsg);
+            err.statusCode = status;
+            reject(err);
+            return;
+          }
+          try {
+            const responseJson = JSON.parse(rawBody);
+            const parts = responseJson?.candidates?.[0]?.content?.parts || [];
+            const textPart = parts.map((p) => p.text || '').join('').trim();
+            if (!textPart) {
+              reject(new Error('Gemini returned an empty translation response.'));
+              return;
+            }
+            const cleaned = textPart
+              .replace(/^```(?:json)?\s*/i, '')
+              .replace(/\s*```$/i, '')
+              .trim();
+            const parsed = JSON.parse(cleaned);
+            const list = Array.isArray(parsed.translations) ? parsed.translations : [];
+            resolve({
+              modelUsed: model,
+              detectedLanguage: String(parsed.detectedLanguage || 'Detected'),
+              translations: list
+                .filter((item) => item && typeof item.id === 'number' && typeof item.text === 'string')
+                .map((item) => ({ id: item.id, text: item.text }))
+            });
+          } catch (parseErr) {
+            reject(new Error(`Failed to parse translation JSON: ${parseErr.message}`));
+          }
+        });
+      }
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error('Translation request timed out.');
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+    });
+    req.on('error', (err) => reject(err));
+    req.write(payloadBuf);
+    req.end();
+  });
+}
+
+ipcMain.handle('translate:get-config', () => {
+  const cfg = getTranslateConfigInternal();
+  return {
+    preferredLanguage: cfg.preferredLanguage,
+    hasApiKey: cfg.hasApiKey,
+    keySource: cfg.keySource
+  };
+});
+
+ipcMain.handle('translate:set-config', (_event, payload = {}) => {
+  const current = readJsonSafe(STATE_DB_PATH(), {});
+  const next = { ...current };
+  if (typeof payload.preferredLanguage === 'string' && payload.preferredLanguage.trim()) {
+    next.preferredTranslateLanguage = payload.preferredLanguage.trim();
+  }
+  if (payload.clearApiKey === true) {
+    delete next.geminiApiKey;
+  } else if (typeof payload.geminiApiKey === 'string' && payload.geminiApiKey.trim()) {
+    next.geminiApiKey = payload.geminiApiKey.trim();
+  }
+  writeJsonAtomic(STATE_DB_PATH(), next);
+  const cfg = getTranslateConfigInternal();
+  return {
+    ok: true,
+    preferredLanguage: cfg.preferredLanguage,
+    hasApiKey: cfg.hasApiKey,
+    keySource: cfg.keySource
+  };
+});
+
+ipcMain.handle('translate:batch', async (_event, payload = {}) => {
+  const cfg = getTranslateConfigInternal();
+  if (!cfg.apiKey) {
+    return {
+      ok: false,
+      needsApiKey: true,
+      error: 'Gemini API key required. Open Settings to save your Gemini API key.'
+    };
+  }
+  const targetLanguageCode = String(payload.targetLanguageCode || cfg.preferredLanguage || 'en');
+  const targetLanguageName = String(payload.targetLanguageName || 'English');
+  const segments = Array.isArray(payload.segments)
+    ? payload.segments
+        .filter((s) => s && typeof s.id === 'number' && typeof s.text === 'string' && s.text.trim())
+        .slice(0, 60)
+    : [];
+
+  if (segments.length === 0) {
+    return { ok: true, detectedLanguage: targetLanguageName, translations: [] };
+  }
+
+  try {
+    const primaryRes = await callGeminiTranslateModel({
+      apiKey: cfg.apiKey,
+      model: TRANSLATE_PRIMARY_MODEL,
+      thinkingLevel: 'LOW',
+      timeoutMs: 25000,
+      targetLanguageName,
+      targetLanguageCode,
+      segments
+    });
+    return { ok: true, ...primaryRes };
+  } catch (primaryErr) {
+    const status = primaryErr && primaryErr.statusCode;
+    const shouldFailover =
+      primaryErr.code === 'ETIMEDOUT' ||
+      status === 429 ||
+      status === 503 ||
+      status === 504 ||
+      status === 404 ||
+      status === 400;
+    if (!shouldFailover) {
+      return { ok: false, error: primaryErr.message || 'Translation failed.' };
+    }
+    try {
+      const fallbackRes = await callGeminiTranslateModel({
+        apiKey: cfg.apiKey,
+        model: TRANSLATE_FALLBACK_MODEL,
+        thinkingLevel: 'MINIMAL',
+        timeoutMs: 35000,
+        targetLanguageName,
+        targetLanguageCode,
+        segments
+      });
+      return { ok: true, ...fallbackRes };
+    } catch (fallbackErr) {
+      return {
+        ok: false,
+        error: fallbackErr.message || primaryErr.message || 'Translation failed on both Gemini models.'
+      };
+    }
+  }
 });
 
 // --- Stealth Secret Media Vault (Chunked AES-256-GCM + Deletes Originals) ---
@@ -2264,7 +2952,7 @@ function hidePathsIntoVault(filePaths) {
 
 ipcMain.handle('vault:hide-dialog', async () => {
   if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const res = await dialog.showOpenDialog(mainWindow, {
+  const res = await dialog.showOpenDialog(getDialogParent(), {
     title: 'Select Files to Encrypt & Hide in Velo Secret Vault',
     buttonLabel: 'Encrypt & Hide',
     properties: ['openFile', 'multiSelections'],
@@ -2320,7 +3008,7 @@ ipcMain.handle('vault:export-item', async (_event, id) => {
   const meta = JSON.parse(
     cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey)
   );
-  const res = await dialog.showSaveDialog(mainWindow, {
+  const res = await dialog.showSaveDialog(getDialogParent(), {
     title: 'Restore File From Secret Vault',
     defaultPath: path.join(getDownloadsDir(), sanitizeFilename(meta.displayName))
   });

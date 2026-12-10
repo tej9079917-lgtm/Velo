@@ -37,12 +37,14 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Splitscreen
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
@@ -80,6 +82,8 @@ fun PowerToolsSheet(
     activeTabMuted: Boolean,
     activeAutoRefreshSec: Int,
     isSecretVaultConfigured: Boolean,
+    vpnConnected: Boolean = false,
+    vpnActiveCountryCode: String? = null,
     onToggleSplitView: () -> Unit,
     onOpenReaderMode: () -> Unit,
     onOpenScratchpad: () -> Unit,
@@ -101,6 +105,8 @@ fun PowerToolsSheet(
     onOpenSiteDataCleaner: () -> Unit,
     onOpenTabSearch: () -> Unit,
     onReopenClosedTab: () -> Unit,
+    onTranslatePage: () -> Unit,
+    onOpenVpnProxy: () -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -146,6 +152,34 @@ fun PowerToolsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f)
         ) {
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.Public,
+                    title = "Country VPN",
+                    subtitle = if (vpnConnected && !vpnActiveCountryCode.isNullOrBlank()) {
+                        "Routing via $vpnActiveCountryCode • Auto-rotate ready"
+                    } else {
+                        "Live global servers & random hop buffer"
+                    },
+                    badge = if (vpnConnected && !vpnActiveCountryCode.isNullOrBlank()) vpnActiveCountryCode else "VPN",
+                    accent = if (vpnConnected) ShieldEmerald else MaterialTheme.colorScheme.primary,
+                    enabled = true,
+                    onClick = onOpenVpnProxy,
+                    tag = "tool_vpn_proxy"
+                )
+            }
+            item {
+                PowerToolCard(
+                    icon = Icons.Default.Translate,
+                    title = "AI Translate Page",
+                    subtitle = if (hasActiveWebPage) "Instant inline Gemini translation" else "Open a webpage first",
+                    badge = "GEMINI",
+                    accent = MaterialTheme.colorScheme.primary,
+                    enabled = hasActiveWebPage,
+                    onClick = onTranslatePage,
+                    tag = "tool_translate_page"
+                )
+            }
             item {
                 PowerToolCard(
                     icon = Icons.Default.Download,
@@ -399,8 +433,8 @@ fun PowerToolsSheet(
                 PowerToolCard(
                     icon = Icons.Default.Key,
                     title = "Password Vault",
-                    subtitle = "AES-256-GCM cloud autofill",
-                    badge = "E2EE",
+                    subtitle = "Local 3-Layer E2EE & Generator",
+                    badge = "LOCAL",
                     accent = MaterialTheme.colorScheme.primary,
                     enabled = true,
                     onClick = onOpenVault,

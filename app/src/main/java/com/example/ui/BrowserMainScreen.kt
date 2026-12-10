@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
 import android.speech.RecognizerIntent
@@ -14,6 +15,16 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +32,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.fragment.app.FragmentActivity
+import com.example.crypto.BiometricVaultManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,6 +80,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -73,6 +88,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
@@ -135,6 +151,7 @@ import com.example.browser.SecretMediaType
 import com.example.browser.SplitPane
 import com.example.browser.TabWebCallbacks
 import com.example.browser.VideoPlayerRequest
+import com.example.browser.VpnConnectionStatus
 import com.example.browser.WebAppIntegrationMode
 import com.example.browser.WebAppService
 import com.example.browser.WebViewTabManager
@@ -150,7 +167,6 @@ import kotlinx.coroutines.flow.SharedFlow
 @Composable
 fun BrowserMainScreen(
     viewModel: BrowserViewModel,
-    userEmail: String?,
     isInPipMode: Boolean,
     pipCommandFlow: SharedFlow<PipRemoteCommand>,
     initialExternalUrl: String?,
@@ -158,8 +174,7 @@ fun BrowserMainScreen(
     onConsumeExternalUrl: () -> Unit,
     onConsumeExternalFile: () -> Unit,
     onUpdatePipPlaybackState: (isPlaying: Boolean, aspectWidth: Int, aspectHeight: Int) -> Unit,
-    onEnterPipMode: () -> Unit,
-    onSignOut: () -> Unit
+    onEnterPipMode: () -> Unit
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -224,12 +239,19 @@ fun BrowserMainScreen(
     val speedTestHistory by viewModel.speedTestHistory.collectAsStateWithLifecycle()
     val secretVaultConfig by viewModel.secretVaultConfig.collectAsStateWithLifecycle()
     val isSecretVaultUnlocked by viewModel.isSecretVaultUnlocked.collectAsStateWithLifecycle()
+    val isVaultBiometricEnabled by viewModel.isVaultBiometricEnabled.collectAsStateWithLifecycle()
     val secretVaultBusy by viewModel.secretVaultBusy.collectAsStateWithLifecycle()
     val secretVaultError by viewModel.secretVaultError.collectAsStateWithLifecycle()
     val secretMediaItems by viewModel.secretMediaItems.collectAsStateWithLifecycle()
     val secretImagePreview by viewModel.secretImagePreview.collectAsStateWithLifecycle()
     val pendingDeleteOriginalUris by viewModel.pendingDeleteOriginalUris.collectAsStateWithLifecycle()
     val backgroundAudioActive by viewModel.backgroundAudioActive.collectAsStateWithLifecycle()
+    val preferredTranslateLanguage by viewModel.preferredTranslateLanguage.collectAsStateWithLifecycle()
+    val activeTabTranslationState by viewModel.activeTabTranslationState.collectAsStateWithLifecycle()
+    val vaultAutoLockMinutes by viewModel.vaultAutoLockMinutes.collectAsStateWithLifecycle()
+    val vaultAutoLockRemainingSec by viewModel.vaultAutoLockRemainingSec.collectAsStateWithLifecycle()
+    val vaultLockOnBackground by viewModel.vaultLockOnBackground.collectAsStateWithLifecycle()
+    val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
 
     var showNavBarContextMenu by remember { mutableStateOf(false) }
     var justCopiedUrl by remember { mutableStateOf(false) }
@@ -344,19 +366,17 @@ fun BrowserMainScreen(
         }
     }
 
-    // Automatically lock Password Vault & Secret Media Vault whenever app leaves foreground
+    // Automatically lock Password Vault (if enabled) & Secret Media Vault whenever app leaves foreground
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.lockVault()
-                viewModel.lockSecretMediaVault()
+                viewModel.onAppMovedToBackground()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val isSignedIn = viewModel.currentUserId != null
     val unlockedFingerprint = (vaultGateState as? VaultGateState.Unlocked)?.keyFingerprint.orEmpty()
     val isVaultUnlocked = vaultGateState is VaultGateState.Unlocked
 
@@ -406,6 +426,27 @@ fun BrowserMainScreen(
                 }
             )
         )
+    }
+
+    fun startInlinePageTranslation(targetLangCode: String = preferredTranslateLanguage) {
+        val tab = viewModel.activeTab.value
+        if (!tab.url.startsWith("http://", ignoreCase = true) && !tab.url.startsWith("https://", ignoreCase = true)) {
+            viewModel.showTransientBanner("Open a webpage first to translate it with Gemini AI.")
+            return
+        }
+        viewModel.setOverlay(ActiveOverlay.NONE)
+        viewModel.markTabTranslationExtracting(tab.id, targetLangCode)
+        webViewManager.extractTranslatableSegments(tab.id) { segmentsJson ->
+            viewModel.translateExtractedSegments(
+                tabId = tab.id,
+                segmentsJson = segmentsJson,
+                pageTitle = tab.title,
+                targetLanguageCode = targetLangCode,
+                onApplyTranslations = { translationsJson ->
+                    webViewManager.applyTranslatedSegments(tab.id, translationsJson)
+                }
+            )
+        }
     }
 
     LaunchedEffect(settings.adBlockEnabled, settings.httpsOnlyEnabled) {
@@ -725,7 +766,31 @@ fun BrowserMainScreen(
                                                     modifier = Modifier.size(18.dp)
                                                 )
                                             }
-                                            // Copy Current URL Button right next to Bookmark Star
+                                            // Gemini AI Translate Page Button
+                                            IconButton(
+                                                onClick = {
+                                                    if (activeTabTranslationState.isBarOpen) {
+                                                        viewModel.closeTranslationBar(activeTab.id)
+                                                    } else if (activeTabTranslationState.hasCachedTranslation) {
+                                                        viewModel.openTranslationBar(activeTab.id)
+                                                    } else {
+                                                        startInlinePageTranslation(preferredTranslateLanguage)
+                                                    }
+                                                },
+                                                modifier = Modifier.size(32.dp).testTag("omnibox_translate_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Translate,
+                                                    contentDescription = stringResource(R.string.translate_page_cd),
+                                                    tint = if (activeTabTranslationState.isBarOpen || activeTabTranslationState.hasCachedTranslation) {
+                                                        ShieldEmerald
+                                                    } else {
+                                                        MaterialTheme.colorScheme.primary
+                                                    },
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            // Copy Current URL Button right next to Translate
                                             IconButton(
                                                 onClick = { copyUrlToClipboard(activeTab.url) },
                                                 modifier = Modifier.size(32.dp).testTag("omnibox_copy_url_button")
@@ -773,6 +838,22 @@ fun BrowserMainScreen(
                                     expanded = showNavBarContextMenu,
                                     onDismissRequest = { showNavBarContextMenu = false }
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Translate Page (Gemini AI)") },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.Translate,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showNavBarContextMenu = false
+                                            startInlinePageTranslation(preferredTranslateLanguage)
+                                        },
+                                        modifier = Modifier.testTag("navbar_ctx_translate_page")
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("Copy Current URL") },
                                         leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp)) },
@@ -889,6 +970,53 @@ fun BrowserMainScreen(
                                             color = ShieldEmerald
                                         )
                                     }
+                                }
+                            }
+
+                            // Live Country VPN & Rotation Buffer Pill
+                            val vpnConnected = vpnState.status == VpnConnectionStatus.CONNECTED && vpnState.activeServer != null
+                            val vpnConnecting = vpnState.status == VpnConnectionStatus.PROBING || vpnState.status == VpnConnectionStatus.ROTATING
+                            val vpnPillAccent = when {
+                                vpnConnected -> ShieldEmerald
+                                vpnConnecting -> WarningAmber
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Surface(
+                                color = if (vpnConnected || vpnConnecting) vpnPillAccent.copy(alpha = 0.16f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clickable { viewModel.setOverlay(ActiveOverlay.VPN_PROXY) }
+                                    .testTag("top_vpn_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Public,
+                                        contentDescription = stringResource(R.string.vpn_button_cd),
+                                        tint = vpnPillAccent,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    val vpnText = when {
+                                        vpnConnected && vpnState.rotationRemainingSec > 0 -> {
+                                            val rm = vpnState.rotationRemainingSec / 60
+                                            val rs = vpnState.rotationRemainingSec % 60
+                                            "${vpnState.activeServer!!.countryCode} %02d:%02d".format(rm, rs)
+                                        }
+                                        vpnConnected -> vpnState.activeServer!!.countryCode
+                                        vpnConnecting -> "..."
+                                        else -> "VPN"
+                                    }
+                                    Text(
+                                        text = vpnText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = vpnPillAccent
+                                    )
                                 }
                             }
 
@@ -1067,6 +1195,25 @@ fun BrowserMainScreen(
                                 }
                             }
                         }
+
+                        // Inline Gemini AI Webpage Translation Bar
+                        TranslationBar(
+                            state = activeTabTranslationState,
+                            onSelectTargetLanguage = { langCode ->
+                                viewModel.setPreferredTranslateLanguage(langCode)
+                            },
+                            onTranslateNow = { langCode ->
+                                startInlinePageTranslation(langCode)
+                            },
+                            onToggleDisplayMode = { showTranslated ->
+                                webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated)
+                                viewModel.setTabTranslationDisplayMode(activeTab.id, showTranslated)
+                            },
+                            onClose = {
+                                webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated = false)
+                                viewModel.closeTranslationBar(activeTab.id)
+                            }
+                        )
 
                         if (activeTab.isLoading && activeTab.progress in 1..99) {
                             LinearProgressIndicator(
@@ -1914,6 +2061,8 @@ fun BrowserMainScreen(
                     activeTabMuted = activeTab.isMuted,
                     activeAutoRefreshSec = activeTab.autoRefreshSec,
                     isSecretVaultConfigured = secretVaultConfig != null,
+                    vpnConnected = vpnState.status == VpnConnectionStatus.CONNECTED && vpnState.activeServer != null,
+                    vpnActiveCountryCode = vpnState.activeServer?.countryCode,
                     onToggleSplitView = { viewModel.toggleSplitView() },
                     onOpenReaderMode = {
                         webViewManager.extractReadableArticle(
@@ -2003,6 +2152,25 @@ fun BrowserMainScreen(
                             navigateTab(reopened, url)
                         }
                     },
+                    onTranslatePage = {
+                        startInlinePageTranslation(preferredTranslateLanguage)
+                    },
+                    onOpenVpnProxy = { viewModel.setOverlay(ActiveOverlay.VPN_PROXY) },
+                    onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                )
+
+                ActiveOverlay.VPN_PROXY -> VpnProxySheet(
+                    vpnState = vpnState,
+                    onRefreshDirectory = { viewModel.refreshVpnDirectory() },
+                    onConnectCountry = { viewModel.connectToVpnCountry(it) },
+                    onConnectServer = { viewModel.connectToVpnServer(it) },
+                    onDisconnect = { viewModel.disconnectVpn() },
+                    onHopRandomCountry = { viewModel.hopToRandomDifferentCountry() },
+                    onSelectRotationBufferMinutes = { viewModel.setVpnRotationBufferMinutes(it) },
+                    onAddCustomServer = { code, label, proto, host, port, user, pass ->
+                        viewModel.addCustomVpnServer(code, label, proto, host, port, user, pass)
+                    },
+                    onDeleteCustomServer = { viewModel.deleteCustomVpnServer(it) },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2064,117 +2232,7 @@ fun BrowserMainScreen(
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
-                ActiveOverlay.CLOUD_SIGN_IN -> AuthScreen(
-                    onAuthSuccess = {
-                        viewModel.setOverlay(ActiveOverlay.NONE)
-                        viewModel.showTransientBanner("Signed in! Cloud sync enabled.")
-                    },
-                    onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                )
-
-                ActiveOverlay.PASSWORD_VAULT -> {
-                    when (val gate = vaultGateState) {
-                        is VaultGateState.SignedOut -> AuthScreen(
-                            onAuthSuccess = {
-                                // Auth state update recreates VM as signed-in; close sign-in sheet smoothly
-                            },
-                            onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                        )
-
-                        is VaultGateState.Loading -> {
-                            BackHandler { viewModel.setOverlay(ActiveOverlay.NONE) }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                                    Text("Syncing encrypted vault...", style = MaterialTheme.typography.bodyMedium)
-                                    TextButton(onClick = { viewModel.setOverlay(ActiveOverlay.NONE) }) {
-                                        Text("Back to Browser")
-                                    }
-                                }
-                            }
-                        }
-
-                        is VaultGateState.NeedsSetup -> VaultUnlockScreen(
-                            isSetupMode = true,
-                            vaultConfig = null,
-                            userEmail = userEmail,
-                            isBusy = vaultBusy,
-                            errorMessage = vaultError,
-                            onCreateVault = { p1, p2 -> viewModel.setupNewVault(p1, p2) },
-                            onUnlockVault = { _, _ -> },
-                            onClearError = { viewModel.clearVaultError() },
-                            onSignOut = {
-                                viewModel.setOverlay(ActiveOverlay.NONE)
-                                onSignOut()
-                            },
-                            onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                        )
-
-                        is VaultGateState.Locked -> VaultUnlockScreen(
-                            isSetupMode = false,
-                            vaultConfig = gate.config,
-                            userEmail = userEmail,
-                            isBusy = vaultBusy,
-                            errorMessage = vaultError,
-                            onCreateVault = { _, _ -> },
-                            onUnlockVault = { passphrase, cfg -> viewModel.unlockExistingVault(passphrase, cfg) },
-                            onClearError = { viewModel.clearVaultError() },
-                            onSignOut = {
-                                viewModel.setOverlay(ActiveOverlay.NONE)
-                                onSignOut()
-                            },
-                            onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                        )
-
-                        is VaultGateState.Error -> {
-                            BackHandler { viewModel.setOverlay(ActiveOverlay.NONE) }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Text("Vault Sync Issue", style = MaterialTheme.typography.headlineSmall)
-                                    Text(gate.message, style = MaterialTheme.typography.bodyMedium)
-                                    Button(onClick = { viewModel.setOverlay(ActiveOverlay.NONE) }) {
-                                        Text("Return to Browser")
-                                    }
-                                }
-                            }
-                        }
-
-                        is VaultGateState.Unlocked -> PasswordVaultSheet(
-                            credentials = vaultCredentials,
-                            keyFingerprint = gate.keyFingerprint,
-                            activePageUrl = activeTab.url,
-                            onSaveCredential = { id, siteName, siteUrl, username, password, notes ->
-                                viewModel.saveVaultCredential(id, siteName, siteUrl, username, password, notes)
-                            },
-                            onDeleteCredential = { viewModel.deleteVaultCredential(it) },
-                            onAutofillCredential = { cred ->
-                                webViewManager.autofillCredentials(activeTab.id, cred.username, cred.password)
-                                viewModel.setOverlay(ActiveOverlay.NONE)
-                                viewModel.showTransientBanner("Autofilled ${cred.siteName} into current page.")
-                            },
-                            onCopiedNotice = { viewModel.showTransientBanner(it) },
-                            onLockVault = { viewModel.lockVault() },
-                            onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                        )
-                    }
-                }
+                ActiveOverlay.PASSWORD_VAULT -> Unit
 
                 ActiveOverlay.OFFLINE_READING -> OfflineReadingSheet(
                     items = readingList,
@@ -2199,10 +2257,9 @@ fun BrowserMainScreen(
 
                 ActiveOverlay.SETTINGS_SHIELD -> SettingsAndShieldSheet(
                     settings = settings,
-                    isSignedIn = isSignedIn,
                     isVaultUnlocked = isVaultUnlocked,
-                    userEmail = userEmail,
                     keyFingerprint = unlockedFingerprint,
+                    preferredTranslateLanguage = preferredTranslateLanguage,
                     activePageHost = currentHost,
                     activeTabBlockedCount = activeTab.blockedCount,
                     isDesktopMode = activeTab.isDesktopMode,
@@ -2213,6 +2270,7 @@ fun BrowserMainScreen(
                     onSetDarkWebPagesEnabled = { viewModel.setDarkWebPagesEnabled(it) },
                     onSetNotificationsEnabled = { viewModel.setNotificationsEnabled(it) },
                     onSetSearchEngine = { viewModel.setSearchEngine(it) },
+                    onSetPreferredTranslateLanguage = { viewModel.setPreferredTranslateLanguage(it) },
                     onToggleSiteAllowlist = { host ->
                         viewModel.toggleAllowlistForHost(host)
                         webViewManager.reload(activeTab.id)
@@ -2222,14 +2280,8 @@ fun BrowserMainScreen(
                         webViewManager.applyDesktopMode(activeTab.id, nowDesktop)
                     },
                     onSendTestNotification = { viewModel.sendTestSecurityNotification() },
-                    onOpenSignIn = { viewModel.setOverlay(ActiveOverlay.CLOUD_SIGN_IN) },
                     onOpenVaultUnlock = { viewModel.setOverlay(ActiveOverlay.PASSWORD_VAULT) },
                     onLockVault = { viewModel.lockVault() },
-                    onSignOut = {
-                        viewModel.lockVault()
-                        viewModel.setOverlay(ActiveOverlay.NONE)
-                        onSignOut()
-                    },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2464,6 +2516,212 @@ fun BrowserMainScreen(
                         )
                     } else {
                         viewModel.setOverlay(ActiveOverlay.NONE)
+                    }
+                }
+            }
+        }
+
+        // Animated 3-Layer Password Vault Modal (Backdrop Fade + Smooth Spring Scale-Up + Biometric Unlock)
+        val biometricAvailability = remember(activeOverlay, isVaultBiometricEnabled) {
+            viewModel.checkBiometricAvailability()
+        }
+        val biometricPromptTitle = stringResource(R.string.vault_biometric_prompt_title)
+        val biometricPromptSubtitle = stringResource(R.string.vault_biometric_prompt_subtitle)
+        val biometricEnableTitle = stringResource(R.string.vault_biometric_enable_prompt_title)
+        val biometricEnableSubtitle = stringResource(R.string.vault_biometric_enable_prompt_subtitle)
+
+        AnimatedVisibility(
+            visible = activeOverlay == ActiveOverlay.PASSWORD_VAULT,
+            enter = fadeIn(animationSpec = tween(220)),
+            exit = fadeOut(animationSpec = tween(170)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.56f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .animateEnterExit(
+                            enter = scaleIn(
+                                initialScale = 0.90f,
+                                transformOrigin = TransformOrigin.Center,
+                                animationSpec = spring(
+                                    dampingRatio = 0.78f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            ) + fadeIn(animationSpec = tween(220)),
+                            exit = scaleOut(
+                                targetScale = 0.94f,
+                                transformOrigin = TransformOrigin.Center,
+                                animationSpec = tween(160)
+                            ) + fadeOut(animationSpec = tween(160))
+                        )
+                ) {
+                    AnimatedContent(
+                        targetState = vaultGateState,
+                        contentKey = { gate -> gate::class },
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = spring(
+                                    dampingRatio = 0.82f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )).togetherWith(
+                                fadeOut(tween(150)) + scaleOut(
+                                    targetScale = 0.98f,
+                                    animationSpec = tween(150)
+                                )
+                            )
+                        },
+                        label = "password_vault_gate_transition"
+                    ) { gate ->
+                        when (gate) {
+                            is VaultGateState.Loading -> {
+                                BackHandler { viewModel.setOverlay(ActiveOverlay.NONE) }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.background),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                        Text("Opening local encrypted vault...", style = MaterialTheme.typography.bodyMedium)
+                                        TextButton(onClick = { viewModel.setOverlay(ActiveOverlay.NONE) }) {
+                                            Text("Back to Browser")
+                                        }
+                                    }
+                                }
+                            }
+
+                            is VaultGateState.NeedsSetup -> VaultUnlockScreen(
+                                isSetupMode = true,
+                                vaultConfig = null,
+                                isBusy = vaultBusy,
+                                errorMessage = vaultError,
+                                onCreateVault = { p1, p2 -> viewModel.setupNewVault(p1, p2) },
+                                onUnlockVault = { _, _ -> },
+                                onClearError = { viewModel.clearVaultError() },
+                                onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                            )
+
+                            is VaultGateState.Locked -> VaultUnlockScreen(
+                                isSetupMode = false,
+                                vaultConfig = gate.config,
+                                isBusy = vaultBusy,
+                                errorMessage = vaultError,
+                                isBiometricEnabled = isVaultBiometricEnabled,
+                                onTriggerBiometricUnlock = {
+                                    val hostActivity = context.findFragmentActivity()
+                                    if (hostActivity == null) {
+                                        viewModel.reportVaultBiometricError(
+                                            "Biometric prompt unavailable in current window.",
+                                            isUserCanceled = false
+                                        )
+                                    } else {
+                                        BiometricVaultManager.authenticate(
+                                            activity = hostActivity,
+                                            title = biometricPromptTitle,
+                                            subtitle = biometricPromptSubtitle,
+                                            onSuccess = {
+                                                viewModel.unlockVaultWithBiometricsAfterAuth(gate.config)
+                                            },
+                                            onError = { msg, canceled ->
+                                                viewModel.reportVaultBiometricError(msg, canceled)
+                                            }
+                                        )
+                                    }
+                                },
+                                onCreateVault = { _, _ -> },
+                                onUnlockVault = { passphrase, cfg -> viewModel.unlockExistingVault(passphrase, cfg) },
+                                onClearError = { viewModel.clearVaultError() },
+                                onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                            )
+
+                            is VaultGateState.Error -> {
+                                BackHandler { viewModel.setOverlay(ActiveOverlay.NONE) }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.background)
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Text("Vault Sync Issue", style = MaterialTheme.typography.headlineSmall)
+                                        Text(gate.message, style = MaterialTheme.typography.bodyMedium)
+                                        Button(onClick = { viewModel.setOverlay(ActiveOverlay.NONE) }) {
+                                            Text("Return to Browser")
+                                        }
+                                    }
+                                }
+                            }
+
+                            is VaultGateState.Unlocked -> PasswordVaultSheet(
+                                credentials = vaultCredentials,
+                                keyFingerprint = gate.keyFingerprint,
+                                activePageUrl = activeTab.url,
+                                biometricAvailability = biometricAvailability,
+                                isBiometricEnabled = isVaultBiometricEnabled,
+                                autoLockMinutes = vaultAutoLockMinutes,
+                                autoLockRemainingSec = vaultAutoLockRemainingSec,
+                                lockOnBackground = vaultLockOnBackground,
+                                onSelectAutoLockMinutes = { viewModel.setVaultAutoLockMinutes(it) },
+                                onToggleLockOnBackground = { viewModel.setVaultLockOnBackground(it) },
+                                onVaultUserActivity = { viewModel.touchVaultActivity() },
+                                onToggleBiometricUnlock = { shouldEnable ->
+                                    viewModel.touchVaultActivity()
+                                    if (!shouldEnable) {
+                                        viewModel.disableVaultBiometricUnlock()
+                                    } else {
+                                        val hostActivity = context.findFragmentActivity()
+                                        if (hostActivity == null) {
+                                            viewModel.showTransientBanner("Biometric prompt unavailable in current window.")
+                                        } else {
+                                            BiometricVaultManager.authenticate(
+                                                activity = hostActivity,
+                                                title = biometricEnableTitle,
+                                                subtitle = biometricEnableSubtitle,
+                                                onSuccess = {
+                                                    viewModel.enableVaultBiometricUnlockAfterAuth()
+                                                },
+                                                onError = { msg, canceled ->
+                                                    if (!canceled && msg.isNotBlank()) {
+                                                        viewModel.showTransientBanner(msg)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                },
+                                onSaveCredential = { id, siteName, siteUrl, username, password, notes ->
+                                    viewModel.saveVaultCredential(id, siteName, siteUrl, username, password, notes)
+                                },
+                                onDeleteCredential = { viewModel.deleteVaultCredential(it) },
+                                onAutofillCredential = { cred ->
+                                    viewModel.touchVaultActivity()
+                                    webViewManager.autofillCredentials(activeTab.id, cred.username, cred.password)
+                                    viewModel.setOverlay(ActiveOverlay.NONE)
+                                    viewModel.showTransientBanner("Autofilled ${cred.siteName} into current page.")
+                                },
+                                onCopiedNotice = {
+                                    viewModel.touchVaultActivity()
+                                    viewModel.showTransientBanner(it)
+                                },
+                                onLockVault = { viewModel.lockVault() },
+                                onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                            )
+                        }
                     }
                 }
             }
@@ -2801,4 +3059,10 @@ private fun formatDisplayUrl(url: String): String {
         .removePrefix("http://")
         .removePrefix("www.")
         .trimEnd('/')
+}
+
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
 }

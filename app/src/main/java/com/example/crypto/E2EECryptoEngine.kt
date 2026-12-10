@@ -93,6 +93,21 @@ object E2EECryptoEngine {
         }
     }
 
+    fun verifyMasterKeyBytes(
+        rawKeyBytes: ByteArray,
+        verifierCiphertext: String,
+        verifierIv: String
+    ): SecretKey? {
+        if (rawKeyBytes.size != 32) return null
+        return try {
+            val candidateKey = SecretKeySpec(rawKeyBytes, "AES")
+            val decrypted = decryptAuto(verifierCiphertext, verifierIv, candidateKey)
+            if (decrypted == VERIFIER_PLAINTEXT) candidateKey else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int = DEFAULT_KDF_ITERATIONS): SecretKey {
         val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_LENGTH_BITS)
         return try {
@@ -379,17 +394,65 @@ object E2EECryptoEngine {
         return hex.chunked(4).joinToString("-")
     }
 
+    enum class PasswordGeneratorMode {
+        RANDOM_PASSWORD,
+        MEMORABLE_PASSPHRASE
+    }
+
+    data class GeneratedSecretResult(
+        val value: String,
+        val entropyBits: Double,
+        val strengthLabel: String,
+        val strengthFraction: Float
+    )
+
+    private val PASSPHRASE_WORDLIST: List<String> = listOf(
+        "acorn", "adobe", "agate", "alder", "alibi", "alloy", "almond", "alpha",
+        "amber", "amble", "amethyst", "anchor", "anise", "anvil", "apex", "apricot",
+        "arbor", "arch", "arctic", "arrow", "aspen", "atlas", "atoll", "aurora",
+        "autumn", "avocado", "azalea", "azure", "badge", "bamboo", "banjo", "banyan",
+        "basalt", "basil", "beacon", "beaver", "beech", "berry", "bison", "blaze",
+        "bliss", "bloom", "bluff", "bobcat", "bonfire", "bonsai", "boulder", "breeze",
+        "bridge", "briar", "brisk", "brook", "bronze", "buckeye", "cabin", "cactus",
+        "cadence", "cairn", "calico", "camel", "camper", "canary", "candle", "canyon",
+        "canvas", "caper", "caramel", "carbon", "caribou", "carve", "cascade", "cashew",
+        "castle", "cedar", "celery", "chalet", "chalk", "charm", "cherry", "chime",
+        "cider", "cinder", "cinema", "cipher", "citron", "citrus", "claret", "clarion",
+        "cliff", "cloud", "clover", "cobalt", "cobra", "cocoa", "comet", "compass",
+        "condor", "copper", "coral", "cornet", "cosmos", "cotton", "cougar", "coyote",
+        "crane", "crater", "creek", "crest", "cricket", "crimson", "crocus", "crown",
+        "crystal", "cumin", "curlew", "cypress", "dahlia", "daisy", "dapper", "dawn",
+        "delta", "denim", "desert", "dewdrop", "diadem", "diamond", "dinghy", "dolphin",
+        "domino", "dorado", "dragon", "drift", "drizzle", "drum", "dunes", "dusk",
+        "eagle", "earth", "ebony", "echo", "eclipse", "egret", "elder", "elm",
+        "ember", "emerald", "empire", "enigma", "epoch", "equinox", "ermine", "estuary",
+        "fable", "falcon", "fennel", "fern", "ferret", "festive", "fiddle", "fiesta",
+        "finch", "fjord", "flame", "flint", "flora", "flute", "foothill", "forest",
+        "fossil", "fountain", "foxglove", "fresco", "frost", "galaxy", "galley", "garden",
+        "garnet", "gazelle", "gecko", "geyser", "ginger", "glacier", "glade", "glider",
+        "glint", "gopher", "granite", "gravel", "griffin", "grotto", "grove", "gull",
+        "harbor", "harvest", "haven", "hazel", "heather", "helium", "hemlock", "heron",
+        "hickory", "highland", "horizon", "hornet", "husk", "hyacinth", "ibex", "icicle",
+        "iguana", "indigo", "inlet", "iris", "iron", "island", "ivory", "ivy",
+        "jacinth", "jackal", "jade", "jaguar", "jasmine", "jasper", "javelin", "juniper",
+        "kayak", "kelp", "kestrel", "kettle", "kiwifruit", "knoll", "koala", "krypton",
+        "lagoon", "lantern", "larch", "lark", "laser", "laurel", "lava", "lavender",
+        "lemon", "lemur", "leopard", "lichen", "lilac", "linden", "linnet", "lizard",
+        "locket", "locust", "lotus", "lumen", "lunar", "lupine", "lynx", "lyric"
+    )
+
     fun generateStrongPassword(
         length: Int = 20,
         includeUppercase: Boolean = true,
         includeLowercase: Boolean = true,
         includeDigits: Boolean = true,
-        includeSymbols: Boolean = true
+        includeSymbols: Boolean = true,
+        excludeAmbiguous: Boolean = true
     ): String {
-        val upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-        val lower = "abcdefghijkmnopqrstuvwxyz"
-        val digits = "23456789"
-        val symbols = "!@#$%^&*-_=+?"
+        val upper = if (excludeAmbiguous) "ABCDEFGHJKLMNPQRSTUVWXYZ" else "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        val lower = if (excludeAmbiguous) "abcdefghijkmnopqrstuvwxyz" else "abcdefghijklmnopqrstuvwxyz"
+        val digits = if (excludeAmbiguous) "23456789" else "0123456789"
+        val symbols = "!@#\$%^&*-_=+?"
 
         val pools = mutableListOf<String>()
         if (includeUppercase) pools.add(upper)
@@ -398,7 +461,7 @@ object E2EECryptoEngine {
         if (includeSymbols) pools.add(symbols)
         if (pools.isEmpty()) pools.add(lower + digits)
 
-        val safeLength = length.coerceIn(10, 48)
+        val safeLength = length.coerceIn(12, 64)
         val result = CharArray(safeLength)
         var idx = 0
         for (pool in pools) {
@@ -417,6 +480,112 @@ object E2EECryptoEngine {
             result[j] = tmp
         }
         return String(result)
+    }
+
+    fun generatePassphrase(
+        wordCount: Int = 5,
+        separator: String = "-",
+        capitalize: Boolean = true,
+        includeNumber: Boolean = true
+    ): String {
+        val safeCount = wordCount.coerceIn(4, 8)
+        val words = ArrayList<String>(safeCount)
+        repeat(safeCount) {
+            val raw = PASSPHRASE_WORDLIST[secureRandom.nextInt(PASSPHRASE_WORDLIST.size)]
+            words.add(
+                if (capitalize) raw.replaceFirstChar { ch -> ch.uppercaseChar() } else raw
+            )
+        }
+        if (includeNumber) {
+            val targetIdx = secureRandom.nextInt(words.size)
+            val number = 10 + secureRandom.nextInt(90)
+            words[targetIdx] = words[targetIdx] + number.toString()
+        }
+        return words.joinToString(separator)
+    }
+
+    fun computePasswordEntropyBits(
+        length: Int,
+        includeUppercase: Boolean,
+        includeLowercase: Boolean,
+        includeDigits: Boolean,
+        includeSymbols: Boolean,
+        excludeAmbiguous: Boolean
+    ): Double {
+        var poolSize = 0
+        if (includeUppercase) poolSize += if (excludeAmbiguous) 24 else 26
+        if (includeLowercase) poolSize += if (excludeAmbiguous) 25 else 26
+        if (includeDigits) poolSize += if (excludeAmbiguous) 8 else 10
+        if (includeSymbols) poolSize += 13
+        if (poolSize <= 1) poolSize = 33
+        return length.coerceIn(12, 64) * kotlin.math.log2(poolSize.toDouble())
+    }
+
+    fun computePassphraseEntropyBits(
+        wordCount: Int,
+        includeNumber: Boolean
+    ): Double {
+        val safeCount = wordCount.coerceIn(4, 8)
+        val base = safeCount * kotlin.math.log2(PASSPHRASE_WORDLIST.size.toDouble())
+        val bonus = if (includeNumber) kotlin.math.log2(90.0 * safeCount) else 0.0
+        return base + bonus
+    }
+
+    fun classifyEntropy(entropyBits: Double): Pair<String, Float> {
+        val label = when {
+            entropyBits >= 100.0 -> "Cryptographic"
+            entropyBits >= 75.0 -> "Very Strong"
+            entropyBits >= 55.0 -> "Strong"
+            entropyBits >= 40.0 -> "Moderate"
+            else -> "Fair"
+        }
+        val fraction = (entropyBits / 128.0).toFloat().coerceIn(0.15f, 1f)
+        return label to fraction
+    }
+
+    fun generateRandomPasswordResult(
+        length: Int = 20,
+        includeUppercase: Boolean = true,
+        includeLowercase: Boolean = true,
+        includeDigits: Boolean = true,
+        includeSymbols: Boolean = true,
+        excludeAmbiguous: Boolean = true
+    ): GeneratedSecretResult {
+        val value = generateStrongPassword(
+            length = length,
+            includeUppercase = includeUppercase,
+            includeLowercase = includeLowercase,
+            includeDigits = includeDigits,
+            includeSymbols = includeSymbols,
+            excludeAmbiguous = excludeAmbiguous
+        )
+        val bits = computePasswordEntropyBits(
+            length = value.length,
+            includeUppercase = includeUppercase,
+            includeLowercase = includeLowercase,
+            includeDigits = includeDigits,
+            includeSymbols = includeSymbols,
+            excludeAmbiguous = excludeAmbiguous
+        )
+        val (label, fraction) = classifyEntropy(bits)
+        return GeneratedSecretResult(value, bits, label, fraction)
+    }
+
+    fun generatePassphraseResult(
+        wordCount: Int = 5,
+        separator: String = "-",
+        capitalize: Boolean = true,
+        includeNumber: Boolean = true
+    ): GeneratedSecretResult {
+        val value = generatePassphrase(
+            wordCount = wordCount,
+            separator = separator,
+            capitalize = capitalize,
+            includeNumber = includeNumber
+        )
+        val bits = computePassphraseEntropyBits(wordCount = wordCount, includeNumber = includeNumber)
+        val (label, fraction) = classifyEntropy(bits)
+        return GeneratedSecretResult(value, bits, label, fraction)
     }
 
     fun evaluatePassphraseStrength(passphrase: String): Pair<Int, String> {

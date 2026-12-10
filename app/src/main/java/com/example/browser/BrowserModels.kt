@@ -360,10 +360,92 @@ data class ImageViewerRequest(
     val isContentUri: Boolean = false
 )
 
+enum class PageTranslationStatus {
+    IDLE,
+    EXTRACTING,
+    TRANSLATING,
+    TRANSLATED,
+    SHOWING_ORIGINAL,
+    ERROR
+}
+
+data class TabTranslationState(
+    val isBarOpen: Boolean = false,
+    val status: PageTranslationStatus = PageTranslationStatus.IDLE,
+    val detectedSourceLanguage: String = "",
+    val targetLanguageCode: String = "en",
+    val translatedBlocks: Int = 0,
+    val totalBlocks: Int = 0,
+    val errorMessage: String? = null,
+    val hasCachedTranslation: Boolean = false
+)
+
+enum class VpnProtocol(val scheme: String, val label: String) {
+    HTTP("http", "HTTP"),
+    HTTPS("https", "HTTPS"),
+    SOCKS5("socks5", "SOCKS5");
+
+    companion object {
+        fun fromWire(raw: String?): VpnProtocol =
+            entries.firstOrNull { it.scheme.equals(raw?.trim(), ignoreCase = true) || it.name.equals(raw?.trim(), ignoreCase = true) }
+                ?: HTTP
+    }
+}
+
+data class VpnServerEndpoint(
+    val id: String = UUID.randomUUID().toString(),
+    val countryCode: String,
+    val countryName: String,
+    val city: String = "",
+    val label: String = "",
+    val protocol: VpnProtocol = VpnProtocol.HTTP,
+    val host: String,
+    val port: Int,
+    val latencyMs: Int? = null,
+    val isCustom: Boolean = false,
+    val username: String = "",
+    val password: String = ""
+) {
+    fun toProxyRuleUrl(): String {
+        val schemePrefix = when (protocol) {
+            VpnProtocol.HTTP -> "http"
+            VpnProtocol.HTTPS -> "https"
+            VpnProtocol.SOCKS5 -> "socks5"
+        }
+        return "$schemePrefix://$host:$port"
+    }
+}
+
+enum class VpnConnectionStatus {
+    DISCONNECTED,
+    FETCHING_SERVERS,
+    PROBING,
+    CONNECTED,
+    ROTATING,
+    ERROR
+}
+
+data class VpnUiState(
+    val status: VpnConnectionStatus = VpnConnectionStatus.DISCONNECTED,
+    val isSupportedOnDevice: Boolean = true,
+    val activeServer: VpnServerEndpoint? = null,
+    val verifiedPublicIp: String? = null,
+    val verifiedCountry: String? = null,
+    val rotationBufferMinutes: Int = 0,
+    val rotationRemainingSec: Int = 0,
+    val directoryServers: List<VpnServerEndpoint> = emptyList(),
+    val customServers: List<VpnServerEndpoint> = emptyList(),
+    val isRefreshingDirectory: Boolean = false,
+    val lastUpdatedMillis: Long = 0L,
+    val statusDetail: String = "Direct connection (VPN Off)",
+    val errorMessage: String? = null
+)
+
 enum class ActiveOverlay {
     NONE,
     TAB_SWITCHER,
     PASSWORD_VAULT,
+    VPN_PROXY,
     OFFLINE_READING,
     SETTINGS_SHIELD,
     POWER_TOOLS,
@@ -371,7 +453,6 @@ enum class ActiveOverlay {
     SCRATCHPAD,
     NETWORK_INSPECTOR,
     FOCUS_TIMER,
-    CLOUD_SIGN_IN,
     VIDEO_DOWNLOADER,
     VIDEO_PLAYER,
     PDF_TOOLS,

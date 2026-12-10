@@ -64,6 +64,8 @@
         </button>
         <button id="btn-pdf-tools" class="pill-btn" title="PDF Viewer & Converter">PDF</button>
         <button id="btn-speedtest" class="pill-btn" title="Built-in Internet Speed Test">Speed</button>
+        <button id="btn-translate-page" class="pill-btn accent-btn" title="Translate Current Page with Gemini AI">Translate</button>
+        <button id="btn-vpn-proxy" class="pill-btn" title="In-Browser Country VPN &amp; Random Location Rotator">VPN</button>
         <button id="btn-pw-vault" class="pill-btn" title="3-Layer Encrypted Password Vault">Passwords</button>
         <button id="btn-browser-tools" class="pill-btn accent-btn" title="Reader, Zoom, Find, QR, Screenshot, Notes, Dark Web &amp; More">Tools</button>
         <button id="btn-settings" class="icon-btn" title="Settings & History">&#9881;</button>
@@ -103,6 +105,8 @@
         </div>
       </div>
       <div class="tools-grid">
+        <button id="btn-tool-vpn" class="tool-pop-btn">Country VPN &amp; Rotator</button>
+        <button id="btn-tool-translate" class="tool-pop-btn">AI Translate Page</button>
         <button id="btn-tool-reader" class="tool-pop-btn">Reader + TTS</button>
         <button id="btn-tool-find" class="tool-pop-btn">Find in Page</button>
         <button id="btn-tool-qr" class="tool-pop-btn">QR Code Share</button>
@@ -152,6 +156,25 @@
       <button id="btn-open-local-audio" class="app-chip subtle-chip">Local Music</button>
       <button id="btn-open-local-image" class="app-chip subtle-chip">View Image</button>
       <button id="btn-open-local-pdf" class="app-chip subtle-chip">Open PDF</button>
+    </div>
+
+    <!-- Inline Gemini AI Webpage Translation Bar -->
+    <div id="translate-bar" class="translate-bar hidden">
+      <div class="translate-bar-left">
+        <span class="translate-badge">Gemini AI Translate</span>
+        <span id="translate-source-badge" class="translate-lang-pill">Auto &rarr;</span>
+        <select id="translate-target-lang" class="select-input translate-lang-select" aria-label="Target translation language"></select>
+        <span id="translate-status-text" class="translate-status-text">Ready to translate</span>
+      </div>
+      <div class="translate-bar-actions">
+        <button id="btn-translate-toggle-orig" class="small-btn hidden">Show Original</button>
+        <button id="btn-translate-retry" class="small-btn hidden">Retry</button>
+        <button id="btn-translate-open-settings" class="primary-btn hidden">Add API Key</button>
+        <button id="btn-translate-close" class="icon-btn" title="Close Translation Bar">&times;</button>
+      </div>
+      <div id="translate-progress-track" class="translate-progress-track hidden">
+        <div id="translate-progress-fill" class="translate-progress-fill"></div>
+      </div>
     </div>
 
     <!-- Main Browser Workspace -->
@@ -684,12 +707,116 @@
             <form id="pw-auth-form" class="stacked-form" autocomplete="off">
               <input id="pw-master-input" type="password" class="text-input" placeholder="Enter Master Passphrase (min 6 chars)" required />
               <input id="pw-master-confirm" type="password" class="text-input hidden" placeholder="Confirm Master Passphrase" />
+              <button type="button" id="btn-pw-gen-master" class="small-btn hidden">Generate Strong Master Passphrase</button>
               <button type="submit" id="pw-auth-submit" class="primary-btn">Unlock</button>
+              <button type="button" id="btn-pw-hello-unlock" class="hello-unlock-btn hidden">Unlock with Windows Hello (Fingerprint / Face / PIN)</button>
+              <p id="pw-hello-auth-hint" class="modal-sub hidden" style="text-align:center; margin-top:4px;"></p>
             </form>
           </div>
 
           <!-- Unlocked State -->
           <div id="pw-unlocked-view" class="hidden">
+            <!-- Windows Hello Quick Unlock Control -->
+            <div id="pw-hello-bar" class="pw-hello-bar">
+              <div>
+                <strong>Windows Hello Quick Unlock</strong>
+                <p id="pw-hello-status-text" class="modal-sub" style="margin:2px 0 0;">Checking Windows Hello availability...</p>
+              </div>
+              <button type="button" id="btn-pw-hello-toggle" class="small-btn">Enable Windows Hello</button>
+            </div>
+
+            <!-- Password Vault Auto-Lock Settings -->
+            <div id="pw-autolock-bar" class="pw-autolock-bar">
+              <div class="pw-autolock-top">
+                <div>
+                  <strong>Vault Auto-Lock</strong>
+                  <span class="modal-sub" style="margin:0 0 0 8px;">Clears active AES-256 key from RAM</span>
+                </div>
+                <span id="pw-autolock-countdown" class="vpn-mono-pill">Locks in 05:00</span>
+              </div>
+              <div class="pw-autolock-controls">
+                <div class="filter-pills" id="pw-autolock-chips">
+                  <button type="button" class="filter-chip" data-autolock-min="1">1m</button>
+                  <button type="button" class="filter-chip active" data-autolock-min="5">5m</button>
+                  <button type="button" class="filter-chip" data-autolock-min="15">15m</button>
+                  <button type="button" class="filter-chip" data-autolock-min="30">30m</button>
+                  <button type="button" class="filter-chip" data-autolock-min="0">Off</button>
+                </div>
+                <label class="pw-check-chip">
+                  <input id="pw-lock-on-bg" type="checkbox" checked />
+                  Lock on Minimize / Sleep / Lock Screen
+                </label>
+              </div>
+            </div>
+
+            <!-- Secure Random Password & Memorable Passphrase Generator Studio -->
+            <div class="pw-gen-studio">
+              <div class="pw-gen-header">
+                <div>
+                  <strong>Password &amp; Passphrase Generator Studio</strong>
+                  <span class="modal-sub" style="margin:0 0 0 8px;">CSPRNG &bull; Local Only</span>
+                </div>
+                <div class="inline-row">
+                  <div class="filter-pills">
+                    <button type="button" id="btn-pw-mode-random" class="filter-chip active">Random Password</button>
+                    <button type="button" id="btn-pw-mode-passphrase" class="filter-chip">Memorable Passphrase</button>
+                  </div>
+                  <button type="button" id="btn-pw-gen-toggle" class="small-btn">Hide Generator</button>
+                </div>
+              </div>
+
+              <div id="pw-gen-body" class="pw-gen-body">
+                <div class="pw-gen-output-row">
+                  <code id="pw-gen-output" class="pw-gen-output">Generating...</code>
+                  <button type="button" id="btn-pw-gen-regen" class="small-btn" title="Regenerate">Regenerate</button>
+                  <button type="button" id="btn-pw-gen-copy" class="small-btn" title="Copy with 30s auto-clear">Copy (30s)</button>
+                  <button type="button" id="btn-pw-gen-use" class="primary-btn" title="Fill into login form below">Use Password</button>
+                </div>
+
+                <div class="pw-gen-strength-row">
+                  <div class="pw-gen-strength-track">
+                    <div id="pw-gen-strength-fill" class="pw-gen-strength-fill" data-level="strong"></div>
+                  </div>
+                  <span id="pw-gen-entropy-label" class="pw-gen-entropy-label" data-level="strong">Strong</span>
+                </div>
+
+                <!-- Random Password Options -->
+                <div id="pw-gen-random-opts" class="pw-gen-opts">
+                  <div class="pw-gen-slider-row">
+                    <label for="pw-gen-length">Length: <strong id="pw-gen-length-val">20</strong> chars</label>
+                    <input id="pw-gen-length" type="range" min="12" max="64" value="20" class="pw-gen-slider" />
+                  </div>
+                  <div class="pw-gen-checks">
+                    <label class="pw-check-chip"><input id="pw-opt-upper" type="checkbox" checked /> A-Z</label>
+                    <label class="pw-check-chip"><input id="pw-opt-lower" type="checkbox" checked /> a-z</label>
+                    <label class="pw-check-chip"><input id="pw-opt-digits" type="checkbox" checked /> 0-9</label>
+                    <label class="pw-check-chip"><input id="pw-opt-symbols" type="checkbox" checked /> !@#$</label>
+                    <label class="pw-check-chip"><input id="pw-opt-no-ambig" type="checkbox" /> Exclude 0O1lI</label>
+                  </div>
+                </div>
+
+                <!-- Memorable Passphrase Options -->
+                <div id="pw-gen-passphrase-opts" class="pw-gen-opts hidden">
+                  <div class="pw-gen-slider-row">
+                    <label for="pw-gen-words">Words: <strong id="pw-gen-words-val">5</strong></label>
+                    <input id="pw-gen-words" type="range" min="4" max="8" value="5" class="pw-gen-slider" />
+                  </div>
+                  <div class="pw-gen-checks">
+                    <label class="pw-check-chip">Separator:
+                      <select id="pw-opt-separator" class="select-input">
+                        <option value="-">Hyphen (-)</option>
+                        <option value="_">Underscore (_)</option>
+                        <option value=".">Dot (.)</option>
+                        <option value=" ">Space</option>
+                      </select>
+                    </label>
+                    <label class="pw-check-chip"><input id="pw-opt-capitalize" type="checkbox" checked /> Capitalize</label>
+                    <label class="pw-check-chip"><input id="pw-opt-add-num" type="checkbox" checked /> Include Number</label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <form id="pw-add-form" class="pw-grid-form" autocomplete="off">
               <input id="pw-site-name" type="text" class="text-input" placeholder="Site Name (e.g. GitHub)" required />
               <input id="pw-site-url" type="text" class="text-input" placeholder="Website URL" />
@@ -778,6 +905,24 @@
               <option value="duckduckgo">DuckDuckGo</option>
               <option value="bing">Bing</option>
             </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Gemini AI Webpage Translator Language</strong>
+              <p class="modal-sub">Default target language for inline webpage translation</p>
+            </div>
+            <select id="setting-translate-lang" class="select-input"></select>
+          </div>
+          <div class="setting-row setting-row-col">
+            <div>
+              <strong>Gemini API Key (Windows Desktop)</strong>
+              <p id="setting-gemini-key-status" class="modal-sub">Saved locally on this PC for Gemini AI inline translation.</p>
+            </div>
+            <div class="inline-row" style="width: 100%; margin-top: 6px;">
+              <input id="setting-gemini-key" type="password" class="text-input flex-1" placeholder="Enter Gemini API key (AIza...)" autocomplete="off" />
+              <button type="button" id="btn-save-gemini-key" class="primary-btn">Save Key</button>
+              <button type="button" id="btn-clear-gemini-key" class="small-btn danger-btn">Clear</button>
+            </div>
           </div>
           <div class="setting-row">
             <div>
@@ -938,11 +1083,119 @@
         </div>
       </div>
     </div>
+
+    <!-- Modal: In-Browser Country VPN & Random Location Rotator -->
+    <div id="modal-vpn" class="modal-backdrop hidden">
+      <div class="modal-window modal-wide">
+        <div class="modal-header">
+          <div>
+            <h2>Country VPN &amp; Location Rotator</h2>
+            <p class="modal-sub">Live global proxy routing across browser sessions with random country rotation buffer</p>
+          </div>
+          <div class="inline-row">
+            <button type="button" id="btn-vpn-refresh" class="small-btn">Refresh Live Servers</button>
+            <button class="icon-btn modal-close" data-close="modal-vpn">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <!-- Connection Hero Card -->
+          <div id="vpn-hero-card" class="vpn-hero-card">
+            <div class="vpn-hero-top">
+              <div class="vpn-hero-title-row">
+                <span id="vpn-status-dot" class="vpn-status-dot"></span>
+                <div>
+                  <strong id="vpn-status-title">Direct Connection</strong>
+                  <p id="vpn-status-detail" class="modal-sub" style="margin:2px 0 0;">Direct connection (VPN Off)</p>
+                </div>
+              </div>
+              <span id="vpn-proto-pill" class="vpn-mono-pill hidden">HTTPS</span>
+            </div>
+
+            <div id="vpn-exit-ip-bar" class="vpn-exit-ip-bar hidden">
+              <span id="vpn-exit-ip-text">Verifying exit IP...</span>
+            </div>
+
+            <div id="vpn-error-box" class="vpn-error-box hidden"></div>
+
+            <div class="inline-row" style="margin-top:10px;">
+              <button type="button" id="btn-vpn-power" class="primary-btn flex-1">Quick Connect</button>
+              <button type="button" id="btn-vpn-hop-now" class="small-btn flex-1">Hop Random Country</button>
+            </div>
+          </div>
+
+          <!-- Location Rotation Buffer Card -->
+          <div class="vpn-buffer-card">
+            <div class="pw-autolock-top">
+              <div>
+                <strong>Location Rotation Buffer</strong>
+                <p class="modal-sub" style="margin:2px 0 0;">Automatically pick a random different country every set interval</p>
+              </div>
+              <span id="vpn-buffer-countdown" class="vpn-mono-pill hidden">05:00</span>
+            </div>
+            <div id="vpn-buffer-progress-track" class="vpn-progress-track hidden">
+              <div id="vpn-buffer-progress-fill" class="vpn-progress-fill"></div>
+            </div>
+            <div class="filter-pills" id="vpn-buffer-chips" style="margin-top:8px;">
+              <button type="button" class="filter-chip active" data-vpn-buffer="0">Off</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="1">1m</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="3">3m</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="5">5m</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="10">10m</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="15">15m</button>
+              <button type="button" class="filter-chip" data-vpn-buffer="30">30m</button>
+            </div>
+          </div>
+
+          <!-- Add Custom Country Server -->
+          <div class="vpn-custom-card">
+            <div class="pw-autolock-top">
+              <strong>Custom Country Servers</strong>
+              <button type="button" id="btn-vpn-toggle-custom" class="small-btn">+ Add Custom Server</button>
+            </div>
+            <form id="vpn-custom-form" class="vpn-custom-form hidden">
+              <div class="form-grid-2">
+                <input id="vpn-custom-country" type="text" class="text-input" maxlength="2" placeholder="ISO Code (e.g. US, DE, JP)" required />
+                <input id="vpn-custom-label" type="text" class="text-input" maxlength="60" placeholder="Label (optional)" />
+              </div>
+              <div class="form-grid-3" style="margin-top:8px;">
+                <select id="vpn-custom-protocol" class="select-input">
+                  <option value="https">HTTPS</option>
+                  <option value="http">HTTP</option>
+                  <option value="socks5">SOCKS5</option>
+                </select>
+                <input id="vpn-custom-host" type="text" class="text-input" placeholder="Proxy Host or Public IP" required />
+                <input id="vpn-custom-port" type="number" min="1" max="65535" class="text-input" placeholder="Port" value="8080" required />
+              </div>
+              <div class="form-grid-2" style="margin-top:8px;">
+                <input id="vpn-custom-user" type="text" class="text-input" placeholder="Username (optional)" autocomplete="off" />
+                <input id="vpn-custom-pass" type="password" class="text-input" placeholder="Password (optional)" autocomplete="new-password" />
+              </div>
+              <div id="vpn-custom-error" class="vpn-error-box hidden" style="margin-top:8px;"></div>
+              <div class="inline-row" style="margin-top:8px;">
+                <button type="submit" class="primary-btn">Save Custom Server</button>
+              </div>
+            </form>
+            <div id="vpn-custom-list" class="vpn-list"></div>
+          </div>
+
+          <!-- Live Country Directory -->
+          <div style="margin-top:12px;">
+            <div class="pw-autolock-top" style="margin-bottom:8px;">
+              <strong id="vpn-dir-heading">Live Country Servers</strong>
+              <input id="vpn-search-input" type="text" class="text-input" style="max-width:260px;" placeholder="Search country, code, or host..." />
+            </div>
+            <div id="vpn-country-list" class="vpn-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="./rust-bridge.js"></script>
   <script src="./pro-player.js"></script>
   <script src="./browser-tools.js"></script>
+  <script src="./translator-and-generator.js"></script>
+  <script src="./vpn-and-autolock.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

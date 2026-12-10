@@ -135,7 +135,7 @@ function deriveStreamLabel(rawUrl, format, fileName) {
   }
 }
 
-function createMediaInterceptor({ onStreamsChanged }) {
+function createMediaInterceptor({ onStreamsChanged, transformRequestHeaders } = {}) {
   // webContentsId -> Map<normalizedKey, StreamEntry>
   const streamsByTab = new Map();
   // requestId -> { referer, origin, userAgent }
@@ -166,7 +166,9 @@ function createMediaInterceptor({ onStreamsChanged }) {
     const id = Number(wcId);
     if (streamsByTab.has(id)) {
       streamsByTab.delete(id);
-      if (onStreamsChanged) onStreamsChanged(id, []);
+      if (onStreamsChanged) {
+        try { onStreamsChanged(id, []); } catch {}
+      }
     }
   }
 
@@ -205,7 +207,7 @@ function createMediaInterceptor({ onStreamsChanged }) {
       map.delete(oldestKey);
     }
     if (onStreamsChanged) {
-      onStreamsChanged(wcId, listStreams(wcId));
+      try { onStreamsChanged(wcId, listStreams(wcId)); } catch {}
     }
   }
 
@@ -213,11 +215,11 @@ function createMediaInterceptor({ onStreamsChanged }) {
     if (!ses || hookedSessions.has(ses)) return;
     hookedSessions.add(ses);
 
-    // 1. Capture Referer/Origin headers for media requests
+    // 1. Capture Referer/Origin headers for media requests & normalize browser identity headers
     ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      const headers = details.requestHeaders || {};
       if (details.webContentsId && details.webContentsId > 0) {
         const url = details.url || '';
-        const headers = details.requestHeaders || {};
         const ref = headers.Referer || headers.referer || '';
         const origin = headers.Origin || headers.origin || '';
 
@@ -240,6 +242,14 @@ function createMediaInterceptor({ onStreamsChanged }) {
             origin
           });
         }
+      }
+      if (typeof transformRequestHeaders === 'function') {
+        try {
+          const updatedHeaders = transformRequestHeaders(details, headers);
+          if (updatedHeaders) {
+            return callback({ cancel: false, requestHeaders: updatedHeaders });
+          }
+        } catch {}
       }
       callback({ cancel: false });
     });

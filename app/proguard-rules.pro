@@ -4,27 +4,14 @@
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault
 -renamesourcefileattribute SourceFile
 
-# Keep Firestore document POJOs & serialization models used via reflection
--keep class com.example.data.remote.** { *; }
--keepclassmembers class com.example.data.remote.** {
-    public <init>(...);
-    public *;
-}
-
 # Keep Room entities, DAOs, and generated database classes
 -keep class com.example.data.local.** { *; }
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *
 -dontwarn androidx.room.paging.**
 
-# Keep Jetpack Credential Manager & Google Identity Services
--keep class androidx.credentials.** { *; }
--keep class com.google.android.libraries.identity.googleid.** { *; }
-
-# Keep Firebase Auth & Firestore classes accessed reflectively
+# Preserve annotations for Firebase AI Logic & Kotlin serialization
 -keepattributes *Annotation*
--keep class com.google.firebase.firestore.** { *; }
--keep class com.google.firebase.auth.** { *; }
 
 # OkHttp & Okio safe R8 rules
 -dontwarn okhttp3.**

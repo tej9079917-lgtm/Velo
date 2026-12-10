@@ -27,13 +27,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.EnhancedEncryption
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,10 +46,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,21 +66,21 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.crypto.E2EECryptoEngine
-import com.example.data.remote.VaultConfigDoc
+import com.example.data.local.LocalVaultConfigEntity
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
 
 @Composable
 fun VaultUnlockScreen(
     isSetupMode: Boolean,
-    vaultConfig: VaultConfigDoc?,
-    userEmail: String?,
+    vaultConfig: LocalVaultConfigEntity?,
     isBusy: Boolean,
     errorMessage: String?,
+    isBiometricEnabled: Boolean = false,
+    onTriggerBiometricUnlock: (() -> Unit)? = null,
     onCreateVault: (String, String) -> Unit,
-    onUnlockVault: (String, VaultConfigDoc) -> Unit,
+    onUnlockVault: (String, LocalVaultConfigEntity) -> Unit,
     onClearError: () -> Unit,
-    onSignOut: () -> Unit,
     onClose: (() -> Unit)? = null
 ) {
     if (onClose != null) {
@@ -85,6 +90,15 @@ fun VaultUnlockScreen(
     var passphrase by remember { mutableStateOf("") }
     var confirmPassphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
+    var hasAutoPromptedBiometrics by remember(vaultConfig?.keyFingerprint) { mutableStateOf(false) }
+
+    LaunchedEffect(isSetupMode, isBiometricEnabled, vaultConfig?.keyFingerprint) {
+        if (!isSetupMode && isBiometricEnabled && onTriggerBiometricUnlock != null && !hasAutoPromptedBiometrics) {
+            hasAutoPromptedBiometrics = true
+            delay(180L)
+            onTriggerBiometricUnlock()
+        }
+    }
 
     val (strengthScore, strengthLabel) = remember(passphrase) {
         E2EECryptoEngine.evaluatePassphraseStrength(passphrase)
@@ -105,7 +119,7 @@ fun VaultUnlockScreen(
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Top Account Row
+            // Top Row (Back to Browser + Local On-Device Pill)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -125,23 +139,29 @@ fun VaultUnlockScreen(
                         Text("Browser")
                     }
                 } else {
-                    Text(
-                        text = userEmail ?: "Signed-in account",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Spacer(modifier = Modifier.width(1.dp))
                 }
-                TextButton(
-                    onClick = onSignOut,
-                    modifier = Modifier.testTag("vault_sign_out_button")
+                Surface(
+                    color = ShieldEmerald.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(99.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = stringResource(R.string.sign_out_action),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.sign_out_action))
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.EnhancedEncryption,
+                            contentDescription = null,
+                            tint = ShieldEmerald,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "ON-DEVICE 3-LAYER E2EE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ShieldEmerald
+                        )
+                    }
                 }
             }
 
@@ -180,7 +200,7 @@ fun VaultUnlockScreen(
                 )
                 if (!isSetupMode && vaultConfig != null) {
                     Text(
-                        text = "KEY ID: ${vaultConfig.keyFingerprint}  •  PBKDF2 ${vaultConfig.kdfIterations / 1000}K",
+                        text = "LOCAL KEY ID: ${vaultConfig.keyFingerprint}  •  PBKDF2 ${vaultConfig.kdfIterations / 1000}K",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -222,6 +242,30 @@ fun VaultUnlockScreen(
             )
 
             if (isSetupMode) {
+                FilledTonalButton(
+                    onClick = {
+                        val generated = E2EECryptoEngine.generatePassphrase(
+                            wordCount = 5,
+                            separator = "-",
+                            capitalize = true,
+                            includeNumber = true
+                        )
+                        passphrase = generated
+                        confirmPassphrase = generated
+                        showPassphrase = true
+                        onClearError()
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("vault_generate_master_passphrase_button")
+                ) {
+                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.generate_memorable_passphrase_action))
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     LinearProgressIndicator(
                         progress = { strengthScore / 100f },
@@ -314,6 +358,33 @@ fun VaultUnlockScreen(
                     Text(
                         text = if (isSetupMode) stringResource(R.string.create_vault_action)
                         else stringResource(R.string.unlock_vault_action),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            if (!isSetupMode && isBiometricEnabled && onTriggerBiometricUnlock != null) {
+                FilledTonalButton(
+                    onClick = {
+                        onClearError()
+                        onTriggerBiometricUnlock()
+                    },
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("vault_biometric_unlock_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Fingerprint,
+                        contentDescription = null,
+                        tint = ShieldEmerald,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.vault_biometric_unlock_action),
                         style = MaterialTheme.typography.labelLarge
                     )
                 }

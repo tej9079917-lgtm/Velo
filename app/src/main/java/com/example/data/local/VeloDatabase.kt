@@ -12,9 +12,11 @@ import androidx.room.RoomDatabase
         ScratchpadClipEntity::class,
         DownloadedMediaEntity::class,
         SecretMediaEntity::class,
-        SpeedTestHistoryEntity::class
+        SpeedTestHistoryEntity::class,
+        LocalVaultConfigEntity::class,
+        LocalVaultCredentialEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class VeloDatabase : RoomDatabase() {
@@ -24,6 +26,7 @@ abstract class VeloDatabase : RoomDatabase() {
     abstract fun downloadedMediaDao(): DownloadedMediaDao
     abstract fun secretMediaDao(): SecretMediaDao
     abstract fun speedTestHistoryDao(): SpeedTestHistoryDao
+    abstract fun localVaultDao(): LocalVaultDao
 
     companion object {
         @Volatile

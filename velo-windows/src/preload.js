@@ -62,6 +62,30 @@ contextBridge.exposeInMainWorld('velo', {
   pwSave: (item) => ipcRenderer.invoke('pw:save', item),
   pwDelete: (id) => ipcRenderer.invoke('pw:delete', id),
   pwCopySecret: (secret) => ipcRenderer.invoke('pw:copy-secret', secret),
+  pwGenerate: (options) => ipcRenderer.invoke('pw:generate', options),
+  pwBioStatus: () => ipcRenderer.invoke('pw:bio-status'),
+  pwBioEnable: () => ipcRenderer.invoke('pw:bio-enable'),
+  pwBioDisable: () => ipcRenderer.invoke('pw:bio-disable'),
+  pwBioUnlock: () => ipcRenderer.invoke('pw:bio-unlock'),
+  pwGetAutoLock: () => ipcRenderer.invoke('pw:get-autolock'),
+  pwSetAutoLock: (payload) => ipcRenderer.invoke('pw:set-autolock', payload),
+  pwTouchActivity: () => ipcRenderer.invoke('pw:touch-activity'),
+
+  // In-Browser Country VPN & Random Location Rotation Buffer
+  vpnGetState: () => ipcRenderer.invoke('vpn:get-state'),
+  vpnRefreshServers: () => ipcRenderer.invoke('vpn:refresh-servers'),
+  vpnConnectCountry: (countryCode) => ipcRenderer.invoke('vpn:connect-country', countryCode),
+  vpnConnectServer: (serverId) => ipcRenderer.invoke('vpn:connect-server', serverId),
+  vpnDisconnect: () => ipcRenderer.invoke('vpn:disconnect'),
+  vpnHopNow: () => ipcRenderer.invoke('vpn:hop-now'),
+  vpnSetBuffer: (minutes) => ipcRenderer.invoke('vpn:set-buffer', minutes),
+  vpnAddCustom: (payload) => ipcRenderer.invoke('vpn:add-custom', payload),
+  vpnDeleteCustom: (serverId) => ipcRenderer.invoke('vpn:delete-custom', serverId),
+
+  // Gemini AI Inline Page Translator
+  translateGetConfig: () => ipcRenderer.invoke('translate:get-config'),
+  translateSetConfig: (config) => ipcRenderer.invoke('translate:set-config', config),
+  translateBatch: (payload) => ipcRenderer.invoke('translate:batch', payload),
 
   // Stealth Secret Media Vault
   vaultStatus: () => ipcRenderer.invoke('vault:status'),
@@ -82,6 +106,8 @@ contextBridge.exposeInMainWorld('velo', {
   onSpeedTestProgress: (cb) => onEvent('velo:speedtest-progress', cb),
   onOpenExternalTarget: (cb) => onEvent('velo:open-external-target', cb),
   onVaultsAutoLocked: (cb) => onEvent('velo:vaults-auto-locked', cb),
+  onPwAutoLockTick: (cb) => onEvent('velo:pw-autolock-tick', cb),
+  onVpnStateUpdated: (cb) => onEvent('velo:vpn-state-updated', cb),
   onWindowMinimized: (cb) => onEvent('velo:window-minimized', cb),
   onPipReturned: (cb) => onEvent('velo:pip-returned', cb),
   onPipClosed: (cb) => onEvent('velo:pip-closed', cb),
