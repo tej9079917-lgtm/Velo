@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -17,7 +18,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -36,6 +36,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.toArgb
 import androidx.fragment.app.FragmentActivity
 import com.example.crypto.BiometricVaultManager
 import androidx.compose.foundation.layout.Arrangement
@@ -615,8 +616,8 @@ fun BrowserMainScreen(
     val vaultBackdropBlur by animateDpAsState(
         targetValue = if (isVaultOverlayVisible) 18.dp else 0.dp,
         animationSpec = spring(
-            dampingRatio = 0.86f,
-            stiffness = Spring.StiffnessLow
+            dampingRatio = 0.85f,
+            stiffness = 520f
         ),
         label = "vault_backdrop_blur"
     )
@@ -1287,14 +1288,30 @@ fun BrowserMainScreen(
                                     ) {
                                         Text(stringResource(R.string.google_auth_retry_action))
                                     }
+                                    val customTabToolbarColor = MaterialTheme.colorScheme.surface.toArgb()
                                     TextButton(
                                         onClick = {
-                                            val safeUrl = activeTab.url.trim()
-                                            if (safeUrl.startsWith("https://", ignoreCase = true)) {
+                                            val targetUrl = webViewManager.getBestFallbackAuthUrl(
+                                                activeTab.id,
+                                                activeTab.url
+                                            )
+                                            if (targetUrl.startsWith("https://", ignoreCase = true)) {
+                                                val customTabIntent = Intent(Intent.ACTION_VIEW, targetUrl.toUri()).apply {
+                                                    val sessionExtras = Bundle().apply {
+                                                        putBinder("android.support.customtabs.extra.SESSION", null)
+                                                    }
+                                                    putExtras(sessionExtras)
+                                                    putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", customTabToolbarColor)
+                                                    putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+                                                }
                                                 try {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, safeUrl.toUri()))
+                                                    context.startActivity(customTabIntent)
                                                 } catch (_: Exception) {
-                                                    viewModel.showTransientBanner("No external browser available.")
+                                                    try {
+                                                        context.startActivity(Intent(Intent.ACTION_VIEW, targetUrl.toUri()))
+                                                    } catch (_: Exception) {
+                                                        viewModel.showTransientBanner("No external browser available.")
+                                                    }
                                                 }
                                             }
                                         },
@@ -2624,8 +2641,8 @@ fun BrowserMainScreen(
 
         AnimatedVisibility(
             visible = isVaultOverlayVisible,
-            enter = fadeIn(animationSpec = tween(260)),
-            exit = fadeOut(animationSpec = tween(190)),
+            enter = fadeIn(animationSpec = tween(180)),
+            exit = fadeOut(animationSpec = tween(140)),
             modifier = Modifier.fillMaxSize()
         ) {
             val scrimAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 0.44f else 0.72f
@@ -2654,27 +2671,27 @@ fun BrowserMainScreen(
                         .fillMaxSize()
                         .animateEnterExit(
                             enter = scaleIn(
-                                initialScale = 0.88f,
+                                initialScale = 0.94f,
                                 transformOrigin = TransformOrigin.Center,
                                 animationSpec = spring(
-                                    dampingRatio = 0.82f,
-                                    stiffness = 260f
+                                    dampingRatio = 0.74f,
+                                    stiffness = 560f
                                 )
                             ) + slideInVertically(
-                                initialOffsetY = { it / 16 },
+                                initialOffsetY = { it / 22 },
                                 animationSpec = spring(
-                                    dampingRatio = 0.82f,
-                                    stiffness = 260f
+                                    dampingRatio = 0.74f,
+                                    stiffness = 560f
                                 )
-                            ) + fadeIn(animationSpec = tween(240)),
+                            ) + fadeIn(animationSpec = tween(180)),
                             exit = scaleOut(
-                                targetScale = 0.93f,
+                                targetScale = 0.96f,
                                 transformOrigin = TransformOrigin.Center,
-                                animationSpec = tween(180)
+                                animationSpec = tween(140)
                             ) + slideOutVertically(
-                                targetOffsetY = { it / 24 },
-                                animationSpec = tween(180)
-                            ) + fadeOut(animationSpec = tween(170))
+                                targetOffsetY = { it / 28 },
+                                animationSpec = tween(140)
+                            ) + fadeOut(animationSpec = tween(130))
                         )
                         .border(
                             width = 1.dp,
@@ -2692,16 +2709,16 @@ fun BrowserMainScreen(
                         targetState = vaultGateState,
                         contentKey = { gate -> gate::class },
                         transitionSpec = {
-                            (fadeIn(tween(240)) + scaleIn(
-                                initialScale = 0.95f,
+                            (fadeIn(tween(180)) + scaleIn(
+                                initialScale = 0.96f,
                                 animationSpec = spring(
-                                    dampingRatio = 0.84f,
-                                    stiffness = 280f
+                                    dampingRatio = 0.78f,
+                                    stiffness = 520f
                                 )
                             )).togetherWith(
-                                fadeOut(tween(160)) + scaleOut(
-                                    targetScale = 0.97f,
-                                    animationSpec = tween(160)
+                                fadeOut(tween(120)) + scaleOut(
+                                    targetScale = 0.98f,
+                                    animationSpec = tween(120)
                                 )
                             )
                         },

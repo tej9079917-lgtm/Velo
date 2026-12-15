@@ -142,7 +142,9 @@
       h.startsWith('accounts.google.') ||
       h === 'accounts.youtube.com' ||
       h === 'oauth2.googleapis.com' ||
-      h === 'myaccount.google.com'
+      h === 'myaccount.google.com' ||
+      h === 'gsi.google.com' ||
+      h === 'apis.google.com'
     );
   }
 
@@ -153,30 +155,38 @@
       if (parsed.protocol !== 'https:') return false;
       if (!isGoogleAuthHostClient(parsed.hostname)) return false;
       const p = parsed.pathname.toLowerCase();
-      return p.includes('/signin/rejected') || p.endsWith('/rejected');
+      const q = parsed.search.toLowerCase();
+      return (
+        p.includes('/signin/rejected') ||
+        p.endsWith('/rejected') ||
+        p.includes('/disabled') ||
+        p.includes('disallowed_useragent') ||
+        q.includes('disallowed_useragent') ||
+        q.includes('error=disallowed_useragent')
+      );
     } catch {
       return false;
     }
   }
 
-  function isTrackableOAuthStartUrl(rawUrl) {
-    if (!rawUrl || typeof rawUrl !== 'string') return false;
+  function trackUniversalOAuthUrls(tab, rawUrl) {
+    if (!tab || !rawUrl || typeof rawUrl !== 'string') return;
     try {
       const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:') return false;
+      if (parsed.protocol !== 'https:') return;
+      if (isGoogleSignInRejectedUrlClient(rawUrl)) return;
       const h = parsed.hostname.toLowerCase();
       const p = parsed.pathname.toLowerCase();
-      if (isGoogleSignInRejectedUrlClient(rawUrl)) return false;
-      if (h === 'github.com' && (p.startsWith('/login') || p.startsWith('/session') || p.startsWith('/signup'))) {
-        return true;
+      if (isGoogleAuthHostClient(h)) {
+        if (p.includes('/oauth2') || p.includes('/signin') || p.includes('/accountchooser') || p.includes('/o/oauth2')) {
+          tab.lastOAuthStartUrl = rawUrl;
+        }
+      } else {
+        // Track ANY originating website (GitHub, Notion, Figma, Stack Overflow, Canva, etc.)
+        tab.lastNonGoogleUrl = rawUrl;
+        tab.lastOAuthOriginHost = h.replace(/^www\./, '');
       }
-      if (isGoogleAuthHostClient(h) && (p.includes('/oauth2') || p.includes('/signin') || p.includes('/accountchooser'))) {
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
+    } catch {}
   }
 
   function syncGoogleAuthRecoveryBar() {
@@ -185,6 +195,15 @@
     const tab = getActiveTab();
     const url = tab && tab.url ? String(tab.url) : '';
     const show = Boolean(url && isGoogleSignInRejectedUrlClient(url) && dismissedGoogleAuthUrl !== url);
+    if (show) {
+      const textEl = $('google-auth-recovery-text');
+      if (textEl) {
+        const originHost = tab && tab.lastOAuthOriginHost ? String(tab.lastOAuthOriginHost) : '';
+        textEl.textContent = originHost
+          ? `Google blocked embedded sign-in for ${originHost}. Continue in Velo's Auth Window or your system browser.`
+          : 'Google blocked embedded sign-in on this page. Continue in Velo\'s Auth Window or your system browser.';
+      }
+    }
     bar.classList.toggle('hidden', !show);
   }
 
@@ -197,7 +216,7 @@
         pwModalCloseTimer = null;
       }
       node.classList.remove('hidden', 'vault-closing', 'vault-open');
-      // Force starting frame before applying spring scale-up class
+      // Force starting frame before applying crisp ~260ms spring settle class
       void node.offsetWidth;
       requestAnimationFrame(() => {
         node.classList.add('vault-open');
@@ -220,7 +239,7 @@
         node.classList.remove('vault-closing');
         pwModalCloseTimer = null;
         velo.setContentProtection(false).catch(() => {});
-      }, 180);
+      }, 150);
       return;
     }
     node.classList.add('hidden');
@@ -258,6 +277,8 @@
       autoRefreshSec: 0,
       autoRefreshRemaining: 0,
       lastOAuthStartUrl: '',
+      lastNonGoogleUrl: '',
+      lastOAuthOriginHost: '',
       loading: false,
       canGoBack: false,
       canGoForward: false
@@ -329,9 +350,7 @@
       const onNavUpdate = (e) => {
         if (!e.url) return;
         tab.url = e.url;
-        if (isTrackableOAuthStartUrl(e.url)) {
-          tab.lastOAuthStartUrl = e.url;
-        }
+        trackUniversalOAuthUrls(tab, e.url);
         tab.canGoBack = wv.canGoBack();
         tab.canGoForward = wv.canGoForward();
         if (!tab.isPrivate && /^https?:\/\//i.test(e.url)) {
@@ -2286,7 +2305,7 @@
       });
     });
 
-    // Inline Google Sign-In Recovery Actions
+    // Inline Google Sign-In Recovery Actions (universal across all websites)
     if ($('btn-google-auth-window')) {
       $('btn-google-auth-window').addEventListener('click', async () => {
         const tab = getActiveTab();
@@ -2295,6 +2314,7 @@
           await velo.openGoogleAuthWindow({
             url: tab.url,
             fallbackUrl: tab.lastOAuthStartUrl || '',
+            originatingUrl: tab.lastNonGoogleUrl || '',
             webContentsId: getActiveWebContentsId(),
             isPrivate: tab.isPrivate
           });
@@ -2306,7 +2326,7 @@
     if ($('btn-google-auth-external')) {
       $('btn-google-auth-external').addEventListener('click', async () => {
         const tab = getActiveTab();
-        const target = (tab && (tab.lastOAuthStartUrl || tab.url)) || '';
+        const target = (tab && (tab.lastNonGoogleUrl || tab.lastOAuthStartUrl || tab.url)) || '';
         if (!target) return;
         try {
           await velo.openExternalHttps(target);

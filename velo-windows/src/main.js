@@ -32,7 +32,10 @@ if (!gotLock) {
   app.quit();
 }
 
-// Present a genuine modern Google Chrome Desktop identity so WhatsApp Web, Google, Spotify, etc. never reject Electron
+// Prevent Chromium from exposing navigator.webdriver / automation markers to Google BotGuard
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+
+// Present a genuine modern Google Chrome Desktop identity across all websites (including Google Sign-In)
 function buildChromeIdentity() {
   const rawVer = (process.versions && process.versions.chrome) ? String(process.versions.chrome) : '131.0.0.0';
   const major = rawVer.split('.')[0] || '131';
@@ -42,7 +45,8 @@ function buildChromeIdentity() {
     chromeVersion: rawVer,
     majorVersion: major,
     secChUa: `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not?A_Brand";v="99"`,
-    secChUaFullVersionList: `"Chromium";v="${rawVer}", "Google Chrome";v="${rawVer}", "Not?A_Brand";v="99.0.0.0"`
+    secChUaFullVersionList: `"Chromium";v="${rawVer}", "Google Chrome";v="${rawVer}", "Not?A_Brand";v="99.0.0.0"`,
+    secChUaPlatformVersion: '"15.0.0"'
   };
 }
 const CHROME_IDENTITY = buildChromeIdentity();
@@ -531,12 +535,9 @@ function createMainWindow() {
     }
   });
 
-  // Ensure every attached <webview> starts with Google Auth Firefox UA or clean Chrome UA
+  // Ensure every attached <webview> uses our authentic Chrome Desktop UA (no Electron/Firefox mismatch)
   mainWindow.webContents.on('will-attach-webview', (_event, _webPreferences, params) => {
-    const targetHost = googleAuthCompat.parseHostname(params.src || '');
-    if (googleAuthCompat.isGoogleAuthHost(targetHost)) {
-      params.useragent = googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA;
-    } else if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
+    if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
       params.useragent = CHROME_IDENTITY.ua;
     }
   });
@@ -576,8 +577,14 @@ function createMainWindow() {
 }
 
 // --- Dedicated Sandboxed Native OAuth Window (Shares Active Tab Session Cookies) ---
-function openGoogleAuthPopupWindow({ url, fallbackUrl = '', sourceWebContents = null, isPrivate = false } = {}) {
-  const startUrl = googleAuthCompat.resolveGoogleAuthStartUrl(url, fallbackUrl);
+function openGoogleAuthPopupWindow({
+  url,
+  fallbackUrl = '',
+  originatingUrl = '',
+  sourceWebContents = null,
+  isPrivate = false
+} = {}) {
+  const startUrl = googleAuthCompat.resolveGoogleAuthStartUrl(url, fallbackUrl, originatingUrl);
   if (!googleAuthCompat.isSafeExternalHttpsUrl(startUrl)) {
     throw new Error('Only secure HTTPS sign-in URLs are allowed.');
   }
@@ -615,18 +622,6 @@ function openGoogleAuthPopupWindow({ url, fallbackUrl = '', sourceWebContents = 
   let sawGoogleHost = googleAuthCompat.isGoogleAuthHost(googleAuthCompat.parseHostname(startUrl));
   let completed = false;
 
-  const syncAuthWindowUa = (targetUrl) => {
-    try {
-      const h = googleAuthCompat.parseHostname(targetUrl);
-      if (googleAuthCompat.isGoogleAuthHost(h)) {
-        sawGoogleHost = true;
-        authWin.webContents.setUserAgent(googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA);
-      } else {
-        authWin.webContents.setUserAgent(CHROME_IDENTITY.ua);
-      }
-    } catch {}
-  };
-
   const checkOAuthCompletion = (navUrl) => {
     if (completed || authWin.isDestroyed()) return;
     const h = googleAuthCompat.parseHostname(navUrl);
@@ -635,9 +630,10 @@ function openGoogleAuthPopupWindow({ url, fallbackUrl = '', sourceWebContents = 
       sawGoogleHost = true;
       return;
     }
-    // Once redirected away from Google Auth back to the originating app (e.g. github.com), sync parent tab
+    // Once redirected away from Google Auth back to the originating app (GitHub, Notion, Figma, etc.), sync parent tab
     if (sawGoogleHost && googleAuthCompat.isSafeExternalHttpsUrl(navUrl)) {
       completed = true;
+      try { targetSession.cookies.flushStore().catch(() => {}); } catch {}
       setTimeout(() => {
         sendToRenderer('velo:google-auth-completed', {
           webContentsId: sourceWcId,
@@ -650,17 +646,31 @@ function openGoogleAuthPopupWindow({ url, fallbackUrl = '', sourceWebContents = 
     }
   };
 
-  authWin.webContents.setUserAgent(
-    sawGoogleHost ? googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA : CHROME_IDENTITY.ua
-  );
-  authWin.webContents.on('will-navigate', (_e, navUrl) => syncAuthWindowUa(navUrl));
-  authWin.webContents.on('will-redirect', (_e, navUrl) => syncAuthWindowUa(navUrl));
+  authWin.webContents.setUserAgent(CHROME_IDENTITY.ua);
   authWin.webContents.on('did-navigate', (_e, navUrl) => checkOAuthCompletion(navUrl));
   authWin.webContents.on('did-navigate-in-page', (_e, navUrl) => checkOAuthCompletion(navUrl));
 
+  // Preserve window.opener for secondary OAuth popups launched from inside the auth window
   authWin.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
+    if (googleAuthCompat.isPopupOAuthUrl(popupUrl)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 680,
+          parent: authWin,
+          autoHideMenuBar: true,
+          backgroundColor: '#0f172a',
+          webPreferences: {
+            session: targetSession,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true
+          }
+        }
+      };
+    }
     if (googleAuthCompat.isSafeExternalHttpsUrl(popupUrl)) {
-      syncAuthWindowUa(popupUrl);
       authWin.loadURL(popupUrl).catch(() => {});
     }
     return { action: 'deny' };
@@ -954,31 +964,45 @@ app.on('web-contents-created', (_event, wc) => {
         wc.setUserAgent(CHROME_IDENTITY.ua);
       }
 
-      const syncWebviewAuthUa = (targetUrl) => {
-        try {
-          const h = googleAuthCompat.parseHostname(targetUrl);
-          const curUa = String(wc.getUserAgent() || '');
-          if (googleAuthCompat.isGoogleAuthHost(h)) {
-            if (curUa !== googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA) {
-              wc.setUserAgent(googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA);
+      // Preserve window.opener and shared cookies for Google Identity Services / OAuth popups on ALL websites
+      wc.setWindowOpenHandler(({ url: popupUrl, disposition }) => {
+        const isAuthPopup =
+          googleAuthCompat.isPopupOAuthUrl(popupUrl) ||
+          disposition === 'new-window';
+        if (isAuthPopup) {
+          return {
+            action: 'allow',
+            overrideBrowserWindowOptions: {
+              width: 540,
+              height: 700,
+              minWidth: 420,
+              minHeight: 540,
+              parent: getDialogParent(),
+              autoHideMenuBar: true,
+              backgroundColor: '#0f172a',
+              title: 'Sign in — Velo Browser',
+              webPreferences: {
+                session: wc.session,
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true
+              }
             }
-          } else if (curUa === googleAuthCompat.GOOGLE_AUTH_FIREFOX_UA) {
-            wc.setUserAgent(CHROME_IDENTITY.ua);
-          }
-        } catch {}
-      };
-
-      wc.on('will-navigate', (_e, navUrl) => syncWebviewAuthUa(navUrl));
-      wc.on('will-redirect', (_e, navUrl) => syncWebviewAuthUa(navUrl));
-
-      // Route Google Sign-In OAuth popups into Velo's dedicated session-sharing native auth window
-      wc.setWindowOpenHandler(({ url: popupUrl }) => {
-        const popupHost = googleAuthCompat.parseHostname(popupUrl);
-        if (googleAuthCompat.isSafeExternalHttpsUrl(popupUrl) && googleAuthCompat.isGoogleAuthHost(popupHost)) {
-          openGoogleAuthPopupWindow({ url: popupUrl, sourceWebContents: wc });
+          };
+        }
+        if (googleAuthCompat.isSafeExternalHttpsUrl(popupUrl) || /^http:\/\//i.test(String(popupUrl || ''))) {
+          sendToRenderer('velo:open-external-target', { kind: 'url', value: popupUrl });
           return { action: 'deny' };
         }
-        return { action: 'allow' };
+        return { action: 'deny' };
+      });
+
+      wc.on('did-create-window', (childWindow) => {
+        try {
+          childWindow.setMenuBarVisibility(false);
+          childWindow.webContents.setUserAgent(CHROME_IDENTITY.ua);
+          attachSessionHooks(childWindow.webContents.session);
+        } catch {}
       });
     }
   } catch {}
@@ -3158,13 +3182,20 @@ ipcMain.handle('vault:delete-item', (_event, id) => {
   return { ok: true };
 });
 
-// --- Google / GitHub OAuth Compatibility IPC ---
+// --- Universal Google Sign-In & OAuth Compatibility IPC ---
 ipcMain.handle('auth:open-google-window', (_event, payload = {}) => {
-  const { url = '', fallbackUrl = '', webContentsId = null, isPrivate = false } = payload || {};
+  const {
+    url = '',
+    fallbackUrl = '',
+    originatingUrl = '',
+    webContentsId = null,
+    isPrivate = false
+  } = payload || {};
   const sourceWc = webContentsId ? webContents.fromId(Number(webContentsId)) : null;
   return openGoogleAuthPopupWindow({
     url,
     fallbackUrl,
+    originatingUrl,
     sourceWebContents: sourceWc,
     isPrivate: Boolean(isPrivate)
   });

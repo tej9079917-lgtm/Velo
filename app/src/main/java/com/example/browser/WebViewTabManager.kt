@@ -77,6 +77,8 @@ class WebViewTabManager(
     private val mutedTabIds = ConcurrentHashMap.newKeySet<String>()
     private val tabZoomLevels = ConcurrentHashMap<String, Int>()
     private val tabUserAgents = ConcurrentHashMap<String, UserAgentMode>()
+    private val lastNonGoogleUrls = ConcurrentHashMap<String, String>()
+    private val lastOAuthStartUrls = ConcurrentHashMap<String, String>()
 
     private val pendingLogs = ConcurrentLinkedQueue<NetworkRequestLog>()
     private val pendingBlockedEvents = ConcurrentLinkedQueue<Pair<String, String>>()
@@ -235,7 +237,7 @@ class WebViewTabManager(
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             } else {
                 CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -257,7 +259,14 @@ class WebViewTabManager(
                 ): Boolean {
                     val parentWebView = view ?: return false
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                    val tempWebView = WebView(context)
+                    val tempWebView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.userAgentString = sanitizeAndroidWebViewUa(parentWebView.settings.userAgentString)
+                        if (!tab.isPrivate) {
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        }
+                    }
                     tempWebView.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             popupView: WebView?,
@@ -267,6 +276,7 @@ class WebViewTabManager(
                             val popupScheme = popupUri.scheme?.lowercase()
                             if (popupScheme == "http" || popupScheme == "https") {
                                 val targetUrl = popupUri.toString()
+                                trackOAuthOriginUrl(tab.id, targetUrl)
                                 applyAuthCompatibilityForUrl(parentWebView, tab, targetUrl)
                                 parentWebView.loadUrl(targetUrl)
                             }
@@ -435,7 +445,11 @@ class WebViewTabManager(
                     if (request.isForMainFrame) return null
                     val pageHost = currentHosts[tab.id].orEmpty()
                     val reqHost = request.url?.host.orEmpty()
-                    if (isGoogleAuthHost(pageHost) || isGoogleAuthHost(reqHost) || isOAuthCookieFlowHost(pageHost)) {
+                    if (isGoogleAuthHost(pageHost) ||
+                        isGoogleAuthHost(reqHost) ||
+                        isOAuthCookieFlowHost(pageHost) ||
+                        isOAuthCookieFlowHost(reqHost)
+                    ) {
                         return super.shouldInterceptRequest(view, request)
                     }
                     val decision = AdBlockerEngine.evaluateRequest(reqUrl, pageHost, adBlockEnabled)
@@ -473,6 +487,7 @@ class WebViewTabManager(
                     super.onPageStarted(view, url, favicon)
                     val safeUrl = url.orEmpty()
                     currentHosts[tab.id] = safeUrl.toUri().host.orEmpty()
+                    trackOAuthOriginUrl(tab.id, safeUrl)
                     callbacks.onPageStarted(tab.id, safeUrl)
                 }
 
@@ -535,7 +550,61 @@ class WebViewTabManager(
         return true
     }
 
+    private fun trackOAuthOriginUrl(tabId: String, rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return
+        if (isGoogleSignInRejectedUrl(trimmed)) return
+        val uri = try {
+            trimmed.toUri()
+        } catch (_: Exception) {
+            return
+        }
+        val host = uri.host.orEmpty().lowercase()
+        val path = uri.path.orEmpty().lowercase()
+        if (isGoogleAuthHost(host)) {
+            if (path.contains("/oauth2") ||
+                path.contains("/signin") ||
+                path.contains("/accountchooser") ||
+                path.contains("/o/oauth2")
+            ) {
+                lastOAuthStartUrls[tabId] = trimmed
+            }
+        } else if (host.isNotBlank()) {
+            lastNonGoogleUrls[tabId] = trimmed
+        }
+    }
+
+    fun getBestFallbackAuthUrl(tabId: String, currentUrl: String): String {
+        val cur = currentUrl.trim()
+        if (cur.startsWith("https://", ignoreCase = true) && !isGoogleSignInRejectedUrl(cur)) {
+            return cur
+        }
+        val savedOrigin = lastNonGoogleUrls[tabId]?.trim().orEmpty()
+        if (savedOrigin.startsWith("https://", ignoreCase = true) && !isGoogleSignInRejectedUrl(savedOrigin)) {
+            return savedOrigin
+        }
+        val savedOAuth = lastOAuthStartUrls[tabId]?.trim().orEmpty()
+        if (savedOAuth.startsWith("https://", ignoreCase = true) && !isGoogleSignInRejectedUrl(savedOAuth)) {
+            return savedOAuth
+        }
+        if (cur.startsWith("https://", ignoreCase = true)) {
+            try {
+                val uri = cur.toUri()
+                val continueParam = uri.getQueryParameter("continue") ?: uri.getQueryParameter("redirect_uri")
+                if (!continueParam.isNullOrBlank() &&
+                    continueParam.startsWith("https://", ignoreCase = true) &&
+                    !isGoogleSignInRejectedUrl(continueParam)
+                ) {
+                    return continueParam
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return "https://accounts.google.com/AccountChooser"
+    }
+
     private fun applyAuthCompatibilityForUrl(wv: WebView, tab: BrowserTab, url: String): Boolean {
+        trackOAuthOriginUrl(tab.id, url)
         val host = try {
             url.toUri().host.orEmpty().lowercase().removePrefix("www.")
         } catch (_: Exception) {
@@ -543,7 +612,12 @@ class WebViewTabManager(
         }
         val manualMode = tabUserAgents[tab.id] ?: if (tab.isDesktopMode) UserAgentMode.DESKTOP else UserAgentMode.DEFAULT
         val targetUa = when {
-            isGoogleAuthHost(host) -> GOOGLE_AUTH_FIREFOX_UA
+            // Keep authentic Chromium/Chrome UA aligned with Blink/V8 engine on Google Auth (never spoof Firefox)
+            isGoogleAuthHost(host) -> if (tab.isDesktopMode || manualMode == UserAgentMode.DESKTOP) {
+                DESKTOP_CHROME_UA
+            } else {
+                safeDefaultUserAgent()
+            }
             else -> WebAppService.requiredUserAgentForUrl(url, tab.isDesktopMode)
                 ?: resolveUserAgentString(manualMode)
                 ?: safeDefaultUserAgent()
@@ -552,11 +626,10 @@ class WebViewTabManager(
         if (uaChanged) {
             wv.settings.userAgentString = targetUa
         }
-        // Preserve 3rd-party cookies for OAuth sign-in flows (GitHub <-> Google) and Web Apps Hub when not private
-        val matchedApp = WebAppService.matchForUrl(url)
+        // Enable 3rd-party cookies across all non-private tabs so Google Identity Services & OAuth work on every website
         if (!tab.isPrivate) {
-            val allowThirdParty = matchedApp != null || isGoogleAuthHost(host) || isOAuthCookieFlowHost(host)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, allowThirdParty)
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         }
         return uaChanged
     }
@@ -572,17 +645,19 @@ class WebViewTabManager(
 
     fun retryGoogleAuthInCompatMode(tab: BrowserTab) {
         val wv = webViews[tab.id] ?: return
-        wv.settings.userAgentString = GOOGLE_AUTH_FIREFOX_UA
+        wv.settings.userAgentString = if (tab.isDesktopMode) DESKTOP_CHROME_UA else safeDefaultUserAgent()
         if (!tab.isPrivate) {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             CookieManager.getInstance().flush()
         }
-        // Step back past /signin/rejected to re-initiate the OAuth handshake with the clean compat UA
-        if (wv.canGoBack()) {
-            wv.goBack()
-        } else {
-            wv.loadUrl("https://accounts.google.com/ServiceLogin")
+        val retryUrl = lastOAuthStartUrls[tab.id] ?: lastNonGoogleUrls[tab.id]
+        when {
+            !retryUrl.isNullOrBlank() && retryUrl.startsWith("https://", ignoreCase = true) -> {
+                wv.loadUrl(retryUrl)
+            }
+            wv.canGoBack() -> wv.goBack()
+            else -> wv.loadUrl("https://accounts.google.com/AccountChooser")
         }
     }
 
@@ -1442,6 +1517,8 @@ class WebViewTabManager(
         mutedTabIds.remove(tabId)
         tabZoomLevels.remove(tabId)
         tabUserAgents.remove(tabId)
+        lastNonGoogleUrls.remove(tabId)
+        lastOAuthStartUrls.remove(tabId)
     }
 
     fun wipePrivateSessionData(privateTabIds: List<String>) {
@@ -1461,6 +1538,8 @@ class WebViewTabManager(
         currentHosts.clear()
         lastActiveAt.clear()
         httpBypassUrls.clear()
+        lastNonGoogleUrls.clear()
+        lastOAuthStartUrls.clear()
     }
 
     @Keep
@@ -1484,8 +1563,8 @@ class WebViewTabManager(
         private const val MAX_BRIDGE_CHARS = 40 * 1024 * 1024
         private const val MAX_LIVE_WEBVIEWS = 6
         private const val TELEMETRY_BATCH_MS = 60L
-        private const val GOOGLE_AUTH_FIREFOX_UA =
-            "Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0"
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         fun sanitizeAndroidWebViewUa(rawUa: String?): String {
             val base = rawUa.orEmpty().trim()
@@ -1506,20 +1585,31 @@ class WebViewTabManager(
                 host.startsWith("accounts.google.") ||
                 host == "accounts.youtube.com" ||
                 host == "oauth2.googleapis.com" ||
-                host == "myaccount.google.com"
+                host == "myaccount.google.com" ||
+                host == "gsi.google.com" ||
+                host == "apis.google.com" ||
+                host == "identitytoolkit.googleapis.com" ||
+                host == "securetoken.googleapis.com"
         }
 
         fun isOAuthCookieFlowHost(rawHost: String): Boolean {
             val host = rawHost.trim().lowercase().removePrefix("www.")
             if (host.isBlank()) return false
-            return host == "github.com" ||
-                host.endsWith(".github.com") ||
+            return isGoogleAuthHost(host) ||
                 host == "google.com" ||
                 host.endsWith(".google.com") ||
                 host == "gstatic.com" ||
                 host.endsWith(".gstatic.com") ||
                 host == "googleusercontent.com" ||
                 host.endsWith(".googleusercontent.com") ||
+                host == "googleapis.com" ||
+                host.endsWith(".googleapis.com") ||
+                host == "recaptcha.net" ||
+                host.endsWith(".recaptcha.net") ||
+                host == "hcaptcha.com" ||
+                host.endsWith(".hcaptcha.com") ||
+                host == "challenges.cloudflare.com" ||
+                host == "turnstile.cloudflare.com" ||
                 host == "login.microsoftonline.com" ||
                 host == "appleid.apple.com"
         }
@@ -1531,10 +1621,14 @@ class WebViewTabManager(
                 val uri = url.toUri()
                 val host = uri.host.orEmpty().lowercase()
                 val path = uri.path.orEmpty().lowercase()
+                val query = uri.query.orEmpty().lowercase()
                 isGoogleAuthHost(host) && (
                     path.contains("/signin/rejected") ||
                         path.contains("/rejected") ||
-                        path.contains("/disabled")
+                        path.contains("/disabled") ||
+                        path.contains("disallowed_useragent") ||
+                        query.contains("disallowed_useragent") ||
+                        query.contains("error=disallowed_useragent")
                     )
             } catch (_: Exception) {
                 false
