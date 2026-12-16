@@ -56,6 +56,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -105,6 +106,7 @@ fun VideoDownloaderSheet(
     onRequestStoragePermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenDownloadsFolder: () -> Unit,
+    onBrowseDeviceFile: () -> Unit = {},
     onRescanPage: () -> Unit,
     onDownloadVideo: (url: String, title: String, quality: String) -> Unit,
     onSystemDownload: (url: String, title: String) -> Unit,
@@ -253,23 +255,37 @@ fun VideoDownloaderSheet(
                     )
                 }
                 if (hasStorageAccess) {
-                    OutlinedButton(
-                        onClick = onOpenDownloadsFolder,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("open_system_downloads_folder_button")
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.open_downloads_folder_action),
-                            style = MaterialTheme.typography.labelMedium
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = onBrowseDeviceFile,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(48.dp).testTag("browse_device_files_button")
+                        ) {
+                            Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.browse_device_files_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenDownloadsFolder,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.height(48.dp).testTag("open_system_downloads_folder_button")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.open_downloads_folder_action),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
                     }
                 } else {
                     Button(
                         onClick = onRequestStoragePermission,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("grant_storage_permission_button")
+                        modifier = Modifier.height(48.dp).testTag("grant_storage_permission_button")
                     ) {
                         Text(
                             text = stringResource(R.string.grant_storage_permission_action),

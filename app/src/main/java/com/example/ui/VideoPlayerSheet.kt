@@ -533,7 +533,15 @@ fun VideoPlayerSheet(
 
     val multiAudioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris -> enqueuePickedUris(uris, forceAudio = true) }
+    ) { uris ->
+        uris.forEach { uri ->
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+        }
+        enqueuePickedUris(uris, forceAudio = true)
+    }
 
     val subtitlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -1028,9 +1036,13 @@ fun VideoPlayerSheet(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
-                                multiVideoPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                )
+                                try {
+                                    multiVideoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                    )
+                                } catch (_: Exception) {
+                                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                                }
                             },
                             modifier = Modifier.testTag("player_pick_video_button")
                         ) {
@@ -1051,7 +1063,9 @@ fun VideoPlayerSheet(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
-                            onClick = { multiAudioPicker.launch(arrayOf("audio/*")) },
+                            onClick = {
+                                multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
+                            },
                             modifier = Modifier.testTag("player_pick_audio_button")
                         ) {
                             Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1837,15 +1851,19 @@ fun VideoPlayerSheet(
                 repeatMode = entries[(repeatMode.ordinal + 1) % entries.size]
             },
             onAddLocalVideos = {
-                multiVideoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                )
+                try {
+                    multiVideoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
+                } catch (_: Exception) {
+                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                }
             },
             onAddAllFormatVideos = {
                 allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
             },
             onAddLocalAudio = {
-                multiAudioPicker.launch(arrayOf("audio/*"))
+                multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
             },
             onAddDownloadedItem = { dl ->
                 val isAudio = !VideoFormatRegistry.isVideoSource(dl.localPath, dl.mimeType) && (

@@ -476,7 +476,13 @@ fun SecretMediaVaultSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
-                onClick = { pickVideosLauncher.launch(arrayOf("video/*")) },
+                onClick = {
+                    try {
+                        pickVideosLauncher.launch(arrayOf("video/*", "application/octet-stream"))
+                    } catch (_: Exception) {
+                        try { pickVideosLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    }
+                },
                 enabled = !isBusy,
                 modifier = Modifier.testTag("vault_hide_videos_button")
             ) {
@@ -485,7 +491,13 @@ fun SecretMediaVaultSheet(
                 Text("+ Videos")
             }
             Button(
-                onClick = { pickImagesLauncher.launch(arrayOf("image/*")) },
+                onClick = {
+                    try {
+                        pickImagesLauncher.launch(arrayOf("image/*"))
+                    } catch (_: Exception) {
+                        try { pickImagesLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    }
+                },
                 enabled = !isBusy,
                 modifier = Modifier.testTag("vault_hide_images_button")
             ) {
@@ -494,7 +506,13 @@ fun SecretMediaVaultSheet(
                 Text("+ Images")
             }
             OutlinedButton(
-                onClick = { pickPdfLauncher.launch(arrayOf("application/pdf")) },
+                onClick = {
+                    try {
+                        pickPdfLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                    } catch (_: Exception) {
+                        try { pickPdfLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    }
+                },
                 enabled = !isBusy,
                 modifier = Modifier.testTag("vault_hide_pdfs_button")
             ) {
@@ -503,7 +521,13 @@ fun SecretMediaVaultSheet(
                 Text("+ PDFs")
             }
             OutlinedButton(
-                onClick = { pickAudioLauncher.launch(arrayOf("audio/*")) },
+                onClick = {
+                    try {
+                        pickAudioLauncher.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
+                    } catch (_: Exception) {
+                        try { pickAudioLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    }
+                },
                 enabled = !isBusy,
                 modifier = Modifier.testTag("vault_hide_audios_button")
             ) {

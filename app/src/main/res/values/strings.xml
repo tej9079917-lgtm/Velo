@@ -35,6 +35,7 @@
     <string name="fill_on_page_action">Fill on Page</string>
     <string name="downloads_button_cd">Open downloads manager</string>
     <string name="open_downloads_folder_action">Open Folder</string>
+    <string name="browse_device_files_action">Browse Files</string>
     <string name="grant_storage_permission_action">Allow Storage</string>
     <string name="enable_download_alerts_title">Download Completion Alerts</string>
     <string name="enable_download_alerts_subtitle">Tap completed notifications to open files in Velo</string>

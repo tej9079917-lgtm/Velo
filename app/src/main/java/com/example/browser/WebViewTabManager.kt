@@ -3,6 +3,7 @@ package com.example.browser
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +12,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -58,7 +60,14 @@ data class TabWebCallbacks(
         imageUrl: String,
         referer: String?
     ) -> Unit = { _, _ -> },
-    val onWebMediaPlaybackStarted: (tabId: String) -> Unit = {}
+    val onWebMediaPlaybackStarted: (tabId: String) -> Unit = {},
+    val onShowFileChooser: (
+        filePathCallback: ValueCallback<Array<Uri>>,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ) -> Boolean = { cb, _ ->
+        cb.onReceiveValue(null)
+        false
+    }
 )
 
 /**
@@ -306,6 +315,15 @@ class WebViewTabManager(
                     } else {
                         req.deny()
                     }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    val cb = filePathCallback ?: return false
+                    return callbacks.onShowFileChooser(cb, fileChooserParams)
                 }
             }
 

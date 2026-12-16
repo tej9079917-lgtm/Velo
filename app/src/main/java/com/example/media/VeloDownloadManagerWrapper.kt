@@ -10,6 +10,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.webkit.CookieManager
 import android.webkit.URLUtil
@@ -429,9 +430,9 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val targets = listOf(
-                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%Downloads/Velo%",
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%Pictures/Velo%",
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%Movies/Velo%"
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%${Environment.DIRECTORY_DOWNLOADS}%",
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%${Environment.DIRECTORY_PICTURES}/Velo%",
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to "%${Environment.DIRECTORY_MOVIES}/Velo%"
             )
             targets.forEach { (collection, relLike) ->
                 try {
@@ -587,15 +588,43 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         }
 
         fun openSystemDownloadsFolder(context: Context): Result<Unit> {
-            return try {
-                val intent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            val candidates = listOf(
+                Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        DocumentsContract.buildDocumentUri(
+                            "com.android.externalstorage.documents",
+                            "primary:${Environment.DIRECTORY_DOWNLOADS}"
+                        ),
+                        DocumentsContract.Document.MIME_TYPE_DIR
+                    )
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        DocumentsContract.buildRootUri("com.android.externalstorage.documents", "primary"),
+                        DocumentsContract.Document.MIME_TYPE_DIR
+                    )
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(intent)
-                Result.success(Unit)
-            } catch (e: Exception) {
-                Result.failure(e)
+            )
+            var lastError: Exception? = null
+            for (intent in candidates) {
+                try {
+                    context.startActivity(intent)
+                    return Result.success(Unit)
+                } catch (e: Exception) {
+                    lastError = e
+                }
             }
+            return Result.failure(lastError ?: IllegalStateException("No system Downloads or Files app available."))
         }
     }
 }

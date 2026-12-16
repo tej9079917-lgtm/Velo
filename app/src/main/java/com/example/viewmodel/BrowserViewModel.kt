@@ -2,12 +2,14 @@ package com.example.viewmodel
 
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.WebView
@@ -4231,10 +4233,13 @@ class BrowserViewModel(
                             }
                             if (removed) {
                                 deletedOriginals++
-                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                                uri.authority?.contains("media", ignoreCase = true) == true
-                            ) {
-                                needsDeleteConsent.add(uri)
+                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val mediaStoreUri = withContext(Dispatchers.IO) {
+                                    resolveMediaStoreUri(uri)
+                                }
+                                if (mediaStoreUri != null) {
+                                    needsDeleteConsent.add(mediaStoreUri)
+                                }
                             }
                         }
                     }.onFailure { err ->
@@ -4280,6 +4285,40 @@ class BrowserViewModel(
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun resolveMediaStoreUri(uri: Uri): Uri? {
+        if (uri.authority == MediaStore.AUTHORITY) return uri
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolved = MediaStore.getMediaUri(appContext, uri)
+                if (resolved != null && resolved.authority == MediaStore.AUTHORITY) {
+                    return resolved
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (uri.authority == "com.android.providers.media.documents" && DocumentsContract.isDocumentUri(appContext, uri)) {
+            return try {
+                val docId = DocumentsContract.getDocumentId(uri)
+                val parts = docId.split(":")
+                if (parts.size == 2) {
+                    val id = parts[1].toLongOrNull() ?: return null
+                    val baseUri = when (parts[0].lowercase()) {
+                        "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        else -> MediaStore.Files.getContentUri("external")
+                    }
+                    ContentUris.withAppendedId(baseUri, id)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
     }
 
     fun hideLocalFileInSecretVault(

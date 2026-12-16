@@ -181,6 +181,14 @@ fun PdfToolsSheet(
         }
     }
 
+    val pickImagesFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onConvertImagesToPdf(uris, "Images_${uris.size}_Pages")
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -243,7 +251,9 @@ fun PdfToolsSheet(
                         subtitle = "PNG/JPG to Gallery",
                         accent = ShieldEmerald,
                         enabled = !isBusy,
-                        onClick = { pickPdfForImagesLauncher.launch(arrayOf("application/pdf")) },
+                        onClick = {
+                            pickPdfForImagesLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                        },
                         tag = "pdf_to_images_pick_button",
                         modifier = Modifier.weight(1f)
                     )
@@ -253,7 +263,9 @@ fun PdfToolsSheet(
                         subtitle = "Read from device",
                         accent = MaterialTheme.colorScheme.primary,
                         enabled = !isBusy,
-                        onClick = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                        onClick = {
+                            openPdfLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                        },
                         tag = "pdf_open_file_button",
                         modifier = Modifier.weight(1f)
                     )
@@ -282,9 +294,13 @@ fun PdfToolsSheet(
                         accent = WarningAmber,
                         enabled = !isBusy,
                         onClick = {
-                            pickImagesLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
+                            try {
+                                pickImagesLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            } catch (_: Exception) {
+                                pickImagesFallbackLauncher.launch(arrayOf("image/*"))
+                            }
                         },
                         tag = "pdf_images_convert_button",
                         modifier = Modifier.weight(1f)

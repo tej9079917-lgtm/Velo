@@ -7,11 +7,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.MimeTypeMap
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -368,6 +372,134 @@ fun BrowserMainScreen(
     var longPressedImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var longPressImageFormat by remember { mutableStateOf(ImageDownloadFormat.ORIGINAL) }
 
+    // Zero-permission SAF File Chooser for webpage <input type="file"> uploads across full mobile storage
+    var pendingWebFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingWebFileCallback?.onReceiveValue(null)
+            pendingWebFileCallback = null
+        }
+    }
+
+    val webFileChooserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingWebFileCallback
+        pendingWebFileCallback = null
+        if (callback == null) return@rememberLauncherForActivityResult
+        if (result.resultCode != Activity.RESULT_OK) {
+            callback.onReceiveValue(null)
+            return@rememberLauncherForActivityResult
+        }
+        val data = result.data
+        val picked = mutableListOf<Uri>()
+        val clip = data?.clipData
+        if (clip != null && clip.itemCount > 0) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { picked.add(it) }
+            }
+        } else {
+            data?.data?.let { picked.add(it) }
+        }
+        val finalUris = if (picked.isNotEmpty()) {
+            picked.toTypedArray()
+        } else {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        }
+        callback.onReceiveValue(finalUris)
+    }
+
+    fun launchWebFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        pendingWebFileCallback?.onReceiveValue(null)
+        pendingWebFileCallback = filePathCallback
+
+        val allowMultiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val rawAccepts = params?.acceptTypes.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        var hasWildcard = rawAccepts.isEmpty()
+        val resolvedMimes = LinkedHashSet<String>()
+        val mimeMap = MimeTypeMap.getSingleton()
+        for (entry in rawAccepts) {
+            for (token in entry.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
+                when {
+                    token == "*/*" || token == "*" -> hasWildcard = true
+                    token.startsWith(".") -> {
+                        val mapped = mimeMap.getMimeTypeFromExtension(token.removePrefix(".").lowercase())
+                        if (!mapped.isNullOrBlank()) {
+                            resolvedMimes.add(mapped)
+                        } else {
+                            hasWildcard = true
+                        }
+                    }
+                    token.contains("/") -> resolvedMimes.add(token)
+                    else -> {
+                        val mapped = mimeMap.getMimeTypeFromExtension(token.lowercase())
+                        if (!mapped.isNullOrBlank()) resolvedMimes.add(mapped) else hasWildcard = true
+                    }
+                }
+            }
+        }
+
+        val docIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (!hasWildcard && resolvedMimes.isNotEmpty()) {
+                putExtra(Intent.EXTRA_MIME_TYPES, resolvedMimes.toTypedArray())
+            }
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        return try {
+            webFileChooserLauncher.launch(docIntent)
+            true
+        } catch (_: Exception) {
+            try {
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                }
+                webFileChooserLauncher.launch(Intent.createChooser(fallbackIntent, "Select file"))
+                true
+            } catch (_: Exception) {
+                pendingWebFileCallback = null
+                filePathCallback.onReceiveValue(null)
+                viewModel.showTransientBanner("No file picker available on this device.")
+                false
+            }
+        }
+    }
+
+    // Zero-permission SAF Local File Browser so users can open Videos, Audio, Images & PDFs directly from mobile storage
+    val localStorageFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            val mime = try {
+                context.contentResolver.getType(uri)
+            } catch (_: Exception) {
+                null
+            }
+            viewModel.openExternalFile(
+                ExternalOpenRequest(
+                    uriString = uri.toString(),
+                    mimeType = mime
+                )
+            )
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     val activity = context as? Activity
 
@@ -456,6 +588,9 @@ fun BrowserMainScreen(
                 onWebMediaPlaybackStarted = { tabId ->
                     managerHolder?.pauseAllWebMedia(exceptTabId = tabId)
                     viewModel.mediaCoordinator.claimPlayback(PlaybackOwner.WEBVIEW_MEDIA)
+                },
+                onShowFileChooser = { filePathCallback, fileChooserParams ->
+                    launchWebFileChooser(filePathCallback, fileChooserParams)
                 }
             )
         ).also { managerHolder = it }
@@ -2574,6 +2709,13 @@ fun BrowserMainScreen(
                     onRequestStoragePermission = { requestLegacyStorageIfNeeded() },
                     onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
                     onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
+                    onBrowseDeviceFile = {
+                        try {
+                            localStorageFileLauncher.launch(arrayOf("*/*"))
+                        } catch (_: Exception) {
+                            viewModel.showTransientBanner("Unable to launch device file picker.")
+                        }
+                    },
                     onRescanPage = {
                         webViewManager.scanPageForVideos(activeTab.id)
                         viewModel.showTransientBanner("Scanned webpage for video & audio streams.")

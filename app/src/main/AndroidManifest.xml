@@ -93,6 +93,15 @@
                 <data android:mimeType="application/x-mpegurl" />
                 <data android:mimeType="application/dash+xml" />
             </intent-filter>
+            <!-- Share local media or PDF files from Files / Gallery directly into Velo -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
         </activity>
 
         <provider

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
@@ -93,9 +94,17 @@ fun AppearanceStudioSheet(
     BackHandler(onBack = onDismiss)
     val tokens = LocalVeloUiTokens.current
 
-    // Zero-permission Android Photo Picker (Google Play policy compliant)
+    // Zero-permission Android Photo Picker + SAF fallback (Google Play policy compliant)
     val wallpaperPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onImportCustomWallpaper(uri)
+        }
+    }
+
+    val wallpaperDocumentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             onImportCustomWallpaper(uri)
@@ -401,9 +410,16 @@ fun AppearanceStudioSheet(
                         ) {
                             Button(
                                 onClick = {
-                                    wallpaperPhotoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
+                                    try {
+                                        wallpaperPhotoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    } catch (_: Exception) {
+                                        try {
+                                            wallpaperDocumentPicker.launch(arrayOf("image/*"))
+                                        } catch (_: Exception) {
+                                        }
+                                    }
                                 },
                                 shape = RoundedCornerShape(tokens.chipCornerDp),
                                 modifier = Modifier
@@ -419,13 +435,34 @@ fun AppearanceStudioSheet(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = if (appearanceConfig.wallpaperPreset == WallpaperPreset.CUSTOM_PHOTO) {
-                                        "Change Device Photo"
+                                        "Change Photo"
                                     } else {
-                                        "Pick Photo from Device"
+                                        "Pick Photo"
                                     },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    try {
+                                        wallpaperDocumentPicker.launch(arrayOf("image/*"))
+                                    } catch (_: Exception) {
+                                    }
+                                },
+                                shape = RoundedCornerShape(tokens.chipCornerDp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("browse_wallpaper_storage_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = "Browse storage for wallpaper image",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Files")
                             }
                             if (appearanceConfig.hasActiveWallpaper) {
                                 FilledTonalButton(
