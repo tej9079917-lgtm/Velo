@@ -58,7 +58,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.browser.VideoPlayerRequest
+import com.example.media.PlaybackOwner
 import com.example.media.VeloExoPlayerFactory
+import com.example.media.VeloMediaPlaybackCoordinator
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlin.math.roundToInt
@@ -77,6 +79,7 @@ enum class PipRemoteCommand {
 @Composable
 fun FloatingPipPlayerOverlay(
     request: VideoPlayerRequest,
+    mediaCoordinator: VeloMediaPlaybackCoordinator,
     isInSystemPipMode: Boolean,
     pipCommandFlow: SharedFlow<PipRemoteCommand>,
     onPlaybackStateChanged: (isPlaying: Boolean, aspectWidth: Int, aspectHeight: Int) -> Unit,
@@ -102,8 +105,16 @@ fun FloatingPipPlayerOverlay(
         onPlaybackStateChanged(isPlaying, videoW, videoH)
     }
 
-    DisposableEffect(Unit) {
-        onDispose { onPlaybackStateChanged(false, 16, 9) }
+    DisposableEffect(mediaCoordinator) {
+        val unregister = mediaCoordinator.registerPauseHandler(PlaybackOwner.FLOATING_PIP) {
+            exoPlayerRef.value?.pause()
+            isPlaying = false
+        }
+        onDispose {
+            unregister()
+            mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
+            onPlaybackStateChanged(false, 16, 9)
+        }
     }
 
     // Listen to Android system PiP RemoteAction controls
@@ -151,11 +162,17 @@ fun FloatingPipPlayerOverlay(
                         if (dur > 0L) durationMs = dur.toInt()
                     } else if (playbackState == Player.STATE_ENDED) {
                         isPlaying = false
+                        mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
                     }
                 }
 
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
+                    if (playing) {
+                        mediaCoordinator.claimPlayback(PlaybackOwner.FLOATING_PIP, isAudioOnly = false)
+                    } else {
+                        mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
+                    }
                 }
 
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -167,10 +184,12 @@ fun FloatingPipPlayerOverlay(
 
                 override fun onPlayerError(error: PlaybackException) {
                     isPlaying = false
+                    mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
                 }
             }
             player.addListener(listener)
             textureViewRef.value?.let { player.setVideoTextureView(it) }
+            mediaCoordinator.claimPlayback(PlaybackOwner.FLOATING_PIP, isAudioOnly = false)
             player.setMediaItem(VeloExoPlayerFactory.buildMediaItem(src))
             if (request.initialPositionMs > 0) {
                 player.seekTo(request.initialPositionMs.toLong())
@@ -179,6 +198,7 @@ fun FloatingPipPlayerOverlay(
             player.prepare()
 
             onDispose {
+                mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
                 player.removeListener(listener)
                 player.clearVideoTextureView(textureViewRef.value)
                 player.release()

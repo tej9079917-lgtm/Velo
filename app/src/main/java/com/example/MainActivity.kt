@@ -325,11 +325,13 @@ private fun VeloBrowserApp(
     )
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val appearanceConfig by viewModel.appearanceConfig.collectAsStateWithLifecycle()
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
 
     VeloBrowserTheme(
         themeMode = settings.themeMode,
-        isPrivateMode = activeTab.isPrivate
+        isPrivateMode = activeTab.isPrivate,
+        appearanceConfig = appearanceConfig
     ) {
         BrowserMainScreen(
             viewModel = viewModel,

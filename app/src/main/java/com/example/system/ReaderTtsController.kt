@@ -3,6 +3,8 @@ package com.example.system
 import android.content.Context
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import com.example.media.PlaybackOwner
+import com.example.media.VeloMediaPlaybackCoordinator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,17 +19,25 @@ data class TtsPlaybackState(
 
 /**
  * On-device Android TextToSpeech narration engine for Reader Mode.
- * Works completely offline with zero permissions and cleans up cleanly on dispose.
+ * Works completely offline with zero permissions and coordinates exclusive playback via
+ * [VeloMediaPlaybackCoordinator] so TTS never overlaps with video or music players.
  */
-class ReaderTtsController(context: Context) {
+class ReaderTtsController(
+    context: Context,
+    private val mediaCoordinator: VeloMediaPlaybackCoordinator? = null
+) {
 
     private val _state = MutableStateFlow(TtsPlaybackState())
     val state: StateFlow<TtsPlaybackState> = _state.asStateFlow()
 
     private var tts: TextToSpeech? = null
     private var currentParagraphs: List<String> = emptyList()
+    private var unregisterPauseHandler: (() -> Unit)? = null
 
     init {
+        unregisterPauseHandler = mediaCoordinator?.registerPauseHandler(PlaybackOwner.READER_TTS) {
+            stop()
+        }
         tts = TextToSpeech(context.applicationContext) { status ->
             val ready = status == TextToSpeech.SUCCESS
             if (ready) {
@@ -42,16 +52,19 @@ class ReaderTtsController(context: Context) {
                         val idx = utteranceId?.removePrefix("p_")?.toIntOrNull() ?: return
                         if (idx >= currentParagraphs.lastIndex) {
                             _state.value = _state.value.copy(isSpeaking = false, currentParagraphIndex = 0)
+                            mediaCoordinator?.releasePlayback(PlaybackOwner.READER_TTS)
                         }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         _state.value = _state.value.copy(isSpeaking = false)
+                        mediaCoordinator?.releasePlayback(PlaybackOwner.READER_TTS)
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
                         _state.value = _state.value.copy(isSpeaking = false)
+                        mediaCoordinator?.releasePlayback(PlaybackOwner.READER_TTS)
                     }
                 })
             }
@@ -62,6 +75,7 @@ class ReaderTtsController(context: Context) {
     fun speakParagraphs(paragraphs: List<String>, startIndex: Int = 0) {
         val engine = tts ?: return
         if (!_state.value.isReady || paragraphs.isEmpty()) return
+        mediaCoordinator?.claimPlayback(PlaybackOwner.READER_TTS, isSpeech = true, isAudioOnly = true)
         currentParagraphs = paragraphs
         val safeStart = startIndex.coerceIn(0, paragraphs.lastIndex)
         engine.stop()
@@ -77,6 +91,7 @@ class ReaderTtsController(context: Context) {
     fun stop() {
         tts?.stop()
         _state.value = _state.value.copy(isSpeaking = false)
+        mediaCoordinator?.releasePlayback(PlaybackOwner.READER_TTS)
     }
 
     fun setSpeechRate(rate: Float) {
@@ -89,6 +104,9 @@ class ReaderTtsController(context: Context) {
     }
 
     fun shutdown() {
+        unregisterPauseHandler?.invoke()
+        unregisterPauseHandler = null
+        mediaCoordinator?.releasePlayback(PlaybackOwner.READER_TTS)
         tts?.stop()
         tts?.shutdown()
         tts = null

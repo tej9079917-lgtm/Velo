@@ -28,10 +28,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.EnhancedEncryption
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
@@ -62,8 +62,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.toColorInt
 import com.example.R
+import com.example.browser.BrowserAppearanceConfig
 import com.example.browser.BrowserSettings
+import com.example.browser.BrowserUiStyle
 import com.example.browser.ShortcutItem
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalVeloUiTokens
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
 
@@ -73,6 +77,7 @@ fun SpeedDialHomeView(
     isOnline: Boolean,
     isCloudSynced: Boolean,
     settings: BrowserSettings,
+    appearanceConfig: BrowserAppearanceConfig = BrowserAppearanceConfig(),
     shortcuts: List<ShortcutItem>,
     savedOfflineCount: Int,
     vaultCount: Int,
@@ -85,17 +90,33 @@ fun SpeedDialHomeView(
     onOpenOfflineReading: () -> Unit,
     onOpenNewPrivateTab: () -> Unit,
     onOpenPowerTools: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenAppearanceStudio: () -> Unit = {}
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var isEditingShortcuts by remember { mutableStateOf(false) }
+    val tokens = LocalVeloUiTokens.current
+    val hasWallpaper = !isPrivateMode && appearanceConfig.hasActiveWallpaper
+    val cardAlpha = if (hasWallpaper) tokens.glassSurfaceAlpha else 1f
+    val cardBorderColor = when {
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+        tokens.useSpecularHighlight -> Color.White.copy(alpha = 0.28f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(if (hasWallpaper && appearanceConfig.applyWallpaperToChrome) Color.Transparent else MaterialTheme.colorScheme.background),
         contentAlignment = Alignment.TopCenter
     ) {
+        if (hasWallpaper && !appearanceConfig.applyWallpaperToChrome) {
+            VeloWallpaperBackground(
+                appearanceConfig = appearanceConfig,
+                isPrivateMode = isPrivateMode,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         val columns = when {
             maxWidth >= 720.dp -> 4
             maxWidth >= 480.dp -> 3
@@ -122,51 +143,101 @@ fun SpeedDialHomeView(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isPrivateMode) "VELO // PRIVATE" else "VELO",
+                                text = when {
+                                    isPrivateMode -> "VELO // PRIVATE"
+                                    tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> "VELO // GX"
+                                    else -> "VELO"
+                                },
                                 style = MaterialTheme.typography.displaySmall,
-                                color = if (isPrivateMode) MaterialTheme.colorScheme.primary
+                                fontFamily = if (tokens.useMonospaceAccents) JetBrainsMonoFontFamily else MaterialTheme.typography.displaySmall.fontFamily,
+                                color = if (isPrivateMode || tokens.uiStyle == BrowserUiStyle.OPERA_GAMING) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = if (isPrivateMode) "Zero history • Zero cookies • Ephemeral cache"
-                                else "Minimalist encrypted browser",
+                                text = when {
+                                    isPrivateMode -> "Zero history • Zero cookies • Ephemeral cache"
+                                    else -> appearanceConfig.uiStyle.tagline
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
-                        // Live Status Pill
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(99.dp),
-                            modifier = Modifier.border(
-                                1.dp,
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                RoundedCornerShape(99.dp)
-                            )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            // 1-Tap UI Style & Wallpaper Studio Pill
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = cardAlpha),
+                                shape = RoundedCornerShape(tokens.chipCornerDp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .border(
+                                        tokens.borderWidthDp,
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                                        RoundedCornerShape(tokens.chipCornerDp)
+                                    )
+                                    .clickable(onClick = onOpenAppearanceStudio)
+                                    .testTag("home_customize_ui_button")
                             ) {
-                                Icon(
-                                    imageVector = if (isOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                                    contentDescription = if (isOnline) "Online" else "Offline",
-                                    tint = if (isOnline) ShieldEmerald else WarningAmber,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = when {
-                                        !isOnline -> "Offline"
-                                        isCloudSynced -> "E2EE Sync"
-                                        else -> "Local Mode"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Palette,
+                                        contentDescription = stringResource(R.string.customize_ui_cd),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Style",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+
+                            // Live Status Pill
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = cardAlpha),
+                                shape = RoundedCornerShape(tokens.chipCornerDp),
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .border(
+                                        tokens.borderWidthDp,
+                                        cardBorderColor,
+                                        RoundedCornerShape(tokens.chipCornerDp)
+                                    )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                        contentDescription = if (isOnline) "Online" else "Offline",
+                                        tint = if (isOnline) ShieldEmerald else WarningAmber,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = when {
+                                            !isOnline -> "Offline"
+                                            isCloudSynced -> "E2EE"
+                                            else -> "Local"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
                             }
                         }
                     }
@@ -211,16 +282,23 @@ fun SpeedDialHomeView(
                     }
 
                     // Quick Search & Voice Hero Pill
+                    val heroPillShape = RoundedCornerShape(
+                        if (tokens.uiStyle == BrowserUiStyle.ANDROID_CHROME || tokens.uiStyle == BrowserUiStyle.IPHONE_GLOSSY) {
+                            tokens.pillCornerDp
+                        } else {
+                            tokens.barCornerDp
+                        }
+                    )
                     Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = cardAlpha),
+                        shape = heroPillShape,
                         tonalElevation = 2.dp,
                         modifier = Modifier
                             .fillMaxWidth()
                             .border(
-                                1.dp,
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                                RoundedCornerShape(18.dp)
+                                tokens.borderWidthDp,
+                                cardBorderColor,
+                                heroPillShape
                             )
                             .clickable(onClick = onFocusSearch)
                             .testTag("home_search_pill")
@@ -246,48 +324,57 @@ fun SpeedDialHomeView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            IconButton(
-                                onClick = onVoiceSearch,
-                                modifier = Modifier.testTag("home_voice_search_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Mic,
-                                    contentDescription = stringResource(R.string.voice_search_cd),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                            if (appearanceConfig.showVoiceSearchButton) {
+                                IconButton(
+                                    onClick = onVoiceSearch,
+                                    modifier = Modifier.testTag("home_voice_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = stringResource(R.string.voice_search_cd),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                Spacer(modifier = Modifier.height(44.dp))
                             }
                         }
                     }
 
-                    // Minimalist Privacy Telemetry Strip
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        TelemetryCard(
-                            icon = Icons.Default.Shield,
-                            value = settings.trackersBlockedTotal.toString(),
-                            label = "Trackers Blocked",
-                            tint = MaterialTheme.colorScheme.primary,
-                            onClick = onOpenSettings,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TelemetryCard(
-                            icon = Icons.Default.Key,
-                            value = vaultCount.toString(),
-                            label = "Vault Logins",
-                            tint = ShieldEmerald,
-                            onClick = onOpenVault,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TelemetryCard(
-                            icon = Icons.Default.OfflinePin,
-                            value = savedOfflineCount.toString(),
-                            label = "Offline Pages",
-                            tint = MaterialTheme.colorScheme.secondary,
-                            onClick = onOpenOfflineReading,
-                            modifier = Modifier.weight(1f)
-                        )
+                    // Minimalist Privacy Telemetry Strip (user-toggleable in Appearance Studio)
+                    if (appearanceConfig.showHomeTelemetry) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            TelemetryCard(
+                                icon = Icons.Default.Shield,
+                                value = settings.trackersBlockedTotal.toString(),
+                                label = "Trackers Blocked",
+                                tint = MaterialTheme.colorScheme.primary,
+                                surfaceAlpha = cardAlpha,
+                                onClick = onOpenSettings,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TelemetryCard(
+                                icon = Icons.Default.Key,
+                                value = vaultCount.toString(),
+                                label = "Vault Logins",
+                                tint = ShieldEmerald,
+                                surfaceAlpha = cardAlpha,
+                                onClick = onOpenVault,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TelemetryCard(
+                                icon = Icons.Default.OfflinePin,
+                                value = savedOfflineCount.toString(),
+                                label = "Offline Pages",
+                                tint = MaterialTheme.colorScheme.secondary,
+                                surfaceAlpha = cardAlpha,
+                                onClick = onOpenOfflineReading,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
@@ -332,6 +419,7 @@ fun SpeedDialHomeView(
                 ShortcutTile(
                     item = shortcut,
                     isEditing = isEditingShortcuts,
+                    surfaceAlpha = cardAlpha,
                     onClick = { onOpenUrl(shortcut.url) },
                     onDelete = { onDeleteShortcut(shortcut.id) }
                 )
@@ -355,20 +443,23 @@ fun SpeedDialHomeView(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         QuickToolChip(
+                            icon = Icons.Default.Palette,
+                            label = "UI Studio",
+                            surfaceAlpha = cardAlpha,
+                            onClick = onOpenAppearanceStudio,
+                            modifier = Modifier.weight(1f).testTag("home_ui_studio_chip")
+                        )
+                        QuickToolChip(
                             icon = Icons.Default.Shield,
                             label = "Power Hub",
+                            surfaceAlpha = cardAlpha,
                             onClick = onOpenPowerTools,
                             modifier = Modifier.weight(1f).testTag("home_power_tools_button")
                         )
                         QuickToolChip(
-                            icon = Icons.Default.EnhancedEncryption,
-                            label = "Vault",
-                            onClick = onOpenVault,
-                            modifier = Modifier.weight(1f).testTag("home_vault_button")
-                        )
-                        QuickToolChip(
                             icon = Icons.Default.PrivacyTip,
                             label = "Private",
+                            surfaceAlpha = cardAlpha,
                             onClick = onOpenNewPrivateTab,
                             modifier = Modifier.weight(1f).testTag("home_private_tab_button")
                         )
@@ -395,14 +486,22 @@ private fun TelemetryCard(
     value: String,
     label: String,
     tint: Color,
+    surfaceAlpha: Float = 1f,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalVeloUiTokens.current
+    val shape = RoundedCornerShape(tokens.cardCornerDp)
+    val borderColor = when {
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> tint.copy(alpha = 0.55f)
+        tokens.useSpecularHighlight -> Color.White.copy(alpha = 0.25f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
     Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = surfaceAlpha),
+        shape = shape,
         modifier = modifier
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .border(tokens.borderWidthDp, borderColor, shape)
             .clickable(onClick = onClick)
     ) {
         Column(
@@ -413,6 +512,7 @@ private fun TelemetryCard(
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleLarge,
+                fontFamily = if (tokens.useMonospaceAccents) JetBrainsMonoFontFamily else MaterialTheme.typography.titleLarge.fontFamily,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
@@ -430,9 +530,23 @@ private fun TelemetryCard(
 private fun ShortcutTile(
     item: ShortcutItem,
     isEditing: Boolean,
+    surfaceAlpha: Float = 1f,
     onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val tokens = LocalVeloUiTokens.current
+    val tileShape = RoundedCornerShape(tokens.cardCornerDp)
+    val badgeShape = when (tokens.uiStyle) {
+        BrowserUiStyle.ANDROID_CHROME -> CircleShape
+        BrowserUiStyle.OPERA_GAMING -> RoundedCornerShape(4.dp)
+        BrowserUiStyle.IPHONE_GLOSSY -> RoundedCornerShape(14.dp)
+        BrowserUiStyle.VELO_ORIGINAL -> RoundedCornerShape(11.dp)
+    }
+    val borderColor = when {
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+        tokens.useSpecularHighlight -> Color.White.copy(alpha = 0.26f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
     val accentColor = remember(item.accentHex) {
         try {
             Color(item.accentHex.toColorInt())
@@ -445,11 +559,11 @@ private fun ShortcutTile(
     }
 
     Surface(
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = surfaceAlpha),
+        shape = tileShape,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .border(tokens.borderWidthDp, borderColor, tileShape)
             .clickable(enabled = !isEditing, onClick = onClick)
             .testTag("shortcut_tile_${item.id}")
     ) {
@@ -463,8 +577,8 @@ private fun ShortcutTile(
             Box(
                 modifier = Modifier
                     .size(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(accentColor.copy(alpha = 0.16f)),
+                    .clip(badgeShape)
+                    .background(accentColor.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -513,14 +627,23 @@ private fun ShortcutTile(
 private fun QuickToolChip(
     icon: ImageVector,
     label: String,
+    surfaceAlpha: Float = 1f,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalVeloUiTokens.current
+    val shape = RoundedCornerShape(tokens.chipCornerDp)
+    val borderColor = when {
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+        tokens.useSpecularHighlight -> Color.White.copy(alpha = 0.24f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    }
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = surfaceAlpha),
+        shape = shape,
         modifier = modifier
             .height(48.dp)
+            .border(tokens.borderWidthDp, borderColor, shape)
             .clickable(onClick = onClick)
     ) {
         Row(

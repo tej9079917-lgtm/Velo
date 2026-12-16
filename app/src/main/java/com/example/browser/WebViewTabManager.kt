@@ -57,7 +57,8 @@ data class TabWebCallbacks(
     val onImageLongPressed: (
         imageUrl: String,
         referer: String?
-    ) -> Unit = { _, _ -> }
+    ) -> Unit = { _, _ -> },
+    val onWebMediaPlaybackStarted: (tabId: String) -> Unit = {}
 )
 
 /**
@@ -318,6 +319,16 @@ class WebViewTabManager(
                 BLOB_BRIDGE_NAME
             )
 
+            // Minimal playback-state bridge so WebView HTML5 <video>/<audio> coordinates with native players
+            addJavascriptInterface(
+                VeloMediaPlaybackBridge {
+                    mainHandler.post {
+                        callbacks.onWebMediaPlaybackStarted(tab.id)
+                    }
+                },
+                MEDIA_BRIDGE_NAME
+            )
+
             // Universal WebView Download Listener (handles HTTP/HTTPS, blob:, and data: downloads)
             setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
                 val raw = downloadUrl?.trim().orEmpty()
@@ -506,6 +517,7 @@ class WebViewTabManager(
                         if (mutedTabIds.contains(tab.id)) {
                             applyTabMuteJs(view, true)
                         }
+                        injectWebMediaCoordinatorJs(view)
                         val desiredZoom = tabZoomLevels[tab.id] ?: 100
                         if (view.settings.textZoom != desiredZoom) {
                             view.settings.textZoom = desiredZoom
@@ -722,6 +734,72 @@ class WebViewTabManager(
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+    }
+
+    private fun injectWebMediaCoordinatorJs(webView: WebView) {
+        val js = """
+            (function() {
+                if (window.__veloMediaHooked) return;
+                window.__veloMediaHooked = true;
+                var lastNotify = 0;
+                function notifyPlay(ev) {
+                    var el = ev && ev.target;
+                    if (!el) return;
+                    var tag = (el.tagName || '').toUpperCase();
+                    if (tag !== 'VIDEO' && tag !== 'AUDIO') return;
+                    if (el.muted || el.volume === 0) return;
+                    var now = Date.now();
+                    if (now - lastNotify < 450) return;
+                    lastNotify = now;
+                    try {
+                        if (window.$MEDIA_BRIDGE_NAME) {
+                            window.$MEDIA_BRIDGE_NAME.onMediaPlaying();
+                        }
+                    } catch (e) {}
+                }
+                document.addEventListener('play', notifyPlay, true);
+                document.addEventListener('playing', notifyPlay, true);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
+     * Pauses all active HTML5 <video> and <audio> elements across live WebView tabs
+     * so webpage media never clashes with Velo's Video Player, Music Player, Floating PiP, or TTS.
+     */
+    fun pauseAllWebMedia(exceptTabId: String? = null) {
+        val pauseJs = """
+            (function() {
+                try {
+                    var els = document.querySelectorAll('video, audio');
+                    for (var i = 0; i < els.length; i++) {
+                        try { if (!els[i].paused) els[i].pause(); } catch (e) {}
+                    }
+                    var frames = document.querySelectorAll('iframe');
+                    for (var f = 0; f < frames.length; f++) {
+                        try {
+                            var doc = frames[f].contentDocument;
+                            if (!doc) continue;
+                            var sub = doc.querySelectorAll('video, audio');
+                            for (var j = 0; j < sub.length; j++) {
+                                try { if (!sub[j].paused) sub[j].pause(); } catch (e) {}
+                            }
+                        } catch (e) {}
+                    }
+                } catch (e) {}
+            })();
+        """.trimIndent()
+        mainHandler.post {
+            webViews.forEach { (tabId, wv) ->
+                if (tabId != exceptTabId) {
+                    try {
+                        wv.evaluateJavascript(pauseJs, null)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1558,8 +1636,19 @@ class WebViewTabManager(
         }
     }
 
+    @Keep
+    private class VeloMediaPlaybackBridge(
+        private val onPlaying: () -> Unit
+    ) {
+        @JavascriptInterface
+        fun onMediaPlaying() {
+            onPlaying()
+        }
+    }
+
     companion object {
         private const val BLOB_BRIDGE_NAME = "VeloBlobBridge"
+        private const val MEDIA_BRIDGE_NAME = "VeloMediaBridge"
         private const val MAX_BRIDGE_CHARS = 40 * 1024 * 1024
         private const val MAX_LIVE_WEBVIEWS = 6
         private const val TELEMETRY_BATCH_MS = 60L

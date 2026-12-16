@@ -20,8 +20,11 @@ import com.example.ai.PageTextSegment
 import com.example.browser.ActiveDownloadProgress
 import com.example.browser.ActiveOverlay
 import com.example.browser.AdBlockerEngine
+import com.example.browser.BrowserAppearanceConfig
 import com.example.browser.BrowserSettings
 import com.example.browser.BrowserTab
+import com.example.browser.BrowserUiStyle
+import com.example.browser.WallpaperPreset
 import com.example.browser.ClosedTabRecord
 import com.example.browser.DetectedImageMedia
 import com.example.browser.DetectedVideoMedia
@@ -83,8 +86,10 @@ import com.example.data.local.SecretVaultConfig
 import com.example.data.local.SpeedTestHistoryDao
 import com.example.data.local.SpeedTestHistoryEntity
 import com.example.media.PdfEngine
+import com.example.media.PlaybackOwner
 import com.example.media.SpeedTestEngine
 import com.example.media.VeloDownloadManagerWrapper
+import com.example.media.VeloMediaPlaybackCoordinator
 import com.example.media.VideoDownloadEngine
 import com.example.system.MediaPlaybackForegroundService
 import com.example.system.NetworkConnectivityObserver
@@ -247,6 +252,9 @@ class BrowserViewModel(
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // --- SINGLE-SOURCE MEDIA PLAYBACK ARBITER (PREVENTS VIDEO/AUDIO/PIP/WEBVIEW CLASHES) ---
+    val mediaCoordinator = VeloMediaPlaybackCoordinator(appContext)
 
     // --- VIDEO & IMAGE DETECTOR, DOWNLOADER & PLAYER STATE ---
     private val systemDownloadManager = VeloDownloadManagerWrapper(appContext)
@@ -534,6 +542,9 @@ class BrowserViewModel(
     val settings: StateFlow<BrowserSettings> = localPrefs.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BrowserSettings())
 
+    val appearanceConfig: StateFlow<BrowserAppearanceConfig> = localPrefs.appearanceConfigFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BrowserAppearanceConfig())
+
     val shortcuts: StateFlow<List<ShortcutItem>> = localShortcutDao.observeShortcuts()
         .map { entities ->
             entities.map { e ->
@@ -586,6 +597,10 @@ class BrowserViewModel(
     private var pendingTrackerSyncCount = 0L
 
     init {
+        MediaPlaybackForegroundService.onStopRequested = {
+            mediaCoordinator.pauseAll()
+            _backgroundAudioActive.value = false
+        }
         viewModelScope.launch {
             seedLocalDefaultShortcutsIfEmpty()
             refreshSavedPdfs()
@@ -3469,6 +3484,8 @@ class BrowserViewModel(
         request: VideoPlayerRequest,
         returnTo: ActiveOverlay = ActiveOverlay.NONE
     ) {
+        val targetOwner = if (request.isAudioOnly) PlaybackOwner.FULL_AUDIO else PlaybackOwner.FULL_VIDEO
+        mediaCoordinator.pauseCompetingOwners(exclude = targetOwner)
         _floatingPipRequest.value = null
         returnOverlayAfterMedia = returnTo
         _videoPlayerRequest.value = request
@@ -3476,6 +3493,7 @@ class BrowserViewModel(
     }
 
     fun minimizePlayerToFloatingPip(request: VideoPlayerRequest, positionMs: Int) {
+        mediaCoordinator.pauseCompetingOwners(exclude = PlaybackOwner.FLOATING_PIP)
         _videoPlayerRequest.value = null
         _activeOverlay.value = ActiveOverlay.NONE
         _floatingPipRequest.value = request.copy(
@@ -3486,6 +3504,7 @@ class BrowserViewModel(
 
     fun openFloatingPipForWebVideo(url: String, title: String, positionMs: Int) {
         if (url.isBlank()) return
+        mediaCoordinator.pauseCompetingOwners(exclude = PlaybackOwner.FLOATING_PIP)
         _floatingPipRequest.value = VideoPlayerRequest(
             title = title.ifBlank { "Web Video" },
             primarySource = url,
@@ -3498,6 +3517,8 @@ class BrowserViewModel(
 
     fun expandFloatingPipToFullPlayer(currentPositionMs: Int) {
         val pipReq = _floatingPipRequest.value ?: return
+        val targetOwner = if (pipReq.isAudioOnly) PlaybackOwner.FULL_AUDIO else PlaybackOwner.FULL_VIDEO
+        mediaCoordinator.pauseCompetingOwners(exclude = targetOwner)
         _floatingPipRequest.value = null
         _videoPlayerRequest.value = pipReq.copy(
             initialPositionMs = currentPositionMs.coerceAtLeast(0),
@@ -3507,6 +3528,7 @@ class BrowserViewModel(
     }
 
     fun dismissFloatingPip() {
+        mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
         _floatingPipRequest.value = null
     }
 
@@ -3537,6 +3559,15 @@ class BrowserViewModel(
 
     fun closeVideoPlayer() {
         val req = _videoPlayerRequest.value
+        val activeOwner = mediaCoordinator.activeOwner.value
+        if (activeOwner == PlaybackOwner.FULL_VIDEO || activeOwner == PlaybackOwner.FULL_AUDIO) {
+            mediaCoordinator.releasePlayback(activeOwner)
+            // Prevent ghost background audio notification after closing the player sheet
+            if (_backgroundAudioActive.value) {
+                _backgroundAudioActive.value = false
+                MediaPlaybackForegroundService.stop(appContext)
+            }
+        }
         if (req?.deleteTempFileOnClose == true) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
@@ -3554,6 +3585,112 @@ class BrowserViewModel(
         }
         returnOverlayAfterMedia = ActiveOverlay.NONE
         _activeOverlay.value = target
+    }
+
+    // --- UI/UX STYLE, LAYOUT & WALLPAPER CUSTOMIZATION ---
+
+    fun selectUiStyle(style: BrowserUiStyle) {
+        val current = appearanceConfig.value
+        val updated = BrowserAppearanceConfig.defaultsForStyle(
+            style = style,
+            preserveCustomWallpaperPath = current.customWallpaperPath
+        ).copy(
+            // Preserve user's custom photo if they explicitly chose one
+            wallpaperPreset = if (current.wallpaperPreset == WallpaperPreset.CUSTOM_PHOTO && current.customWallpaperPath.isNotBlank()) {
+                WallpaperPreset.CUSTOM_PHOTO
+            } else {
+                BrowserAppearanceConfig.defaultsForStyle(style).wallpaperPreset
+            },
+            showAppsHub = current.showAppsHub,
+            showTranslateButton = current.showTranslateButton,
+            showVpnButton = current.showVpnButton,
+            showVaultButton = current.showVaultButton,
+            showVoiceSearchButton = current.showVoiceSearchButton,
+            showDownloadsButton = current.showDownloadsButton,
+            showHomeTelemetry = current.showHomeTelemetry
+        )
+        viewModelScope.launch {
+            localPrefs.saveAppearanceConfig(updated)
+            showTransientBanner("Switched UI style to ${style.label}.")
+        }
+    }
+
+    fun updateAppearanceConfig(transform: (BrowserAppearanceConfig) -> BrowserAppearanceConfig) {
+        val updated = transform(appearanceConfig.value)
+        viewModelScope.launch {
+            localPrefs.saveAppearanceConfig(updated)
+        }
+    }
+
+    fun resetAppearanceToStyleDefaults() {
+        val current = appearanceConfig.value
+        val reset = BrowserAppearanceConfig.defaultsForStyle(
+            style = current.uiStyle,
+            preserveCustomWallpaperPath = current.customWallpaperPath
+        )
+        viewModelScope.launch {
+            localPrefs.saveAppearanceConfig(reset)
+            showTransientBanner("Reset layout & theme to ${current.uiStyle.label} defaults.")
+        }
+    }
+
+    fun importCustomWallpaper(uri: Uri) {
+        viewModelScope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                try {
+                    val cr = appContext.contentResolver
+                    val boundsOpts = android.graphics.BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    cr.openInputStream(uri)?.use { stream ->
+                        android.graphics.BitmapFactory.decodeStream(stream, null, boundsOpts)
+                    }
+                    val srcW = boundsOpts.outWidth.coerceAtLeast(1)
+                    val srcH = boundsOpts.outHeight.coerceAtLeast(1)
+                    val maxDim = 1440
+                    var sample = 1
+                    while (srcW / sample > maxDim || srcH / sample > maxDim) {
+                        sample *= 2
+                    }
+                    val decodeOpts = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                    }
+                    val bitmap = cr.openInputStream(uri)?.use { stream ->
+                        android.graphics.BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    } ?: return@withContext null
+
+                    // Clean up previous custom wallpaper files to keep storage tiny
+                    appContext.filesDir.listFiles { f ->
+                        f.name.startsWith("velo_custom_wallpaper_") && f.name.endsWith(".jpg")
+                    }?.forEach { old ->
+                        try { old.delete() } catch (_: Exception) {}
+                    }
+
+                    val outFile = java.io.File(
+                        appContext.filesDir,
+                        "velo_custom_wallpaper_${System.currentTimeMillis()}.jpg"
+                    )
+                    java.io.FileOutputStream(outFile).use { fos ->
+                        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, fos)
+                    }
+                    bitmap.recycle()
+                    outFile.absolutePath
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+
+            if (savedPath != null) {
+                val updated = appearanceConfig.value.copy(
+                    wallpaperPreset = WallpaperPreset.CUSTOM_PHOTO,
+                    customWallpaperPath = savedPath
+                )
+                localPrefs.saveAppearanceConfig(updated)
+                showTransientBanner("Custom wallpaper applied.")
+            } else {
+                showTransientBanner("Unable to load selected photo.")
+            }
+        }
     }
 
     // --- PDF VIEWER & CONVERTER ---
@@ -4371,6 +4508,8 @@ class BrowserViewModel(
         }
         videoDownloadEngine.cancelActiveDownload()
         secretVaultManager.wipeAllTempPreviews()
+        MediaPlaybackForegroundService.onStopRequested = null
+        mediaCoordinator.pauseAll()
         MediaPlaybackForegroundService.stop(appContext)
     }
 

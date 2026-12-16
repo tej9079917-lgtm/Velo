@@ -51,7 +51,7 @@ object VeloExoPlayerFactory {
 
         return ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setAudioAttributes(audioAttrs, true)
+            .setAudioAttributes(audioAttrs, false)
             .setHandleAudioBecomingNoisy(true)
             .build()
     }

@@ -64,8 +64,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.browser.BrowserTab
+import com.example.browser.BrowserUiStyle
 import com.example.browser.ClosedTabRecord
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalVeloUiTokens
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.StealthAccent
 import com.example.ui.theme.StealthAccentContainer
@@ -154,6 +156,7 @@ fun TabSwitcherOverlay(
         }
 
         // Quick Tab Search Bar
+        val tokens = LocalVeloUiTokens.current
         OutlinedTextField(
             value = tabSearchQuery,
             onValueChange = { tabSearchQuery = it },
@@ -167,7 +170,7 @@ fun TabSwitcherOverlay(
                 }
             },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(tokens.barCornerDp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 4.dp)
@@ -410,20 +413,24 @@ private fun TabCard(
     onTogglePin: () -> Unit,
     onToggleMute: () -> Unit
 ) {
+    val tokens = LocalVeloUiTokens.current
+    val cardShape = RoundedCornerShape(tokens.cardCornerDp)
     val borderColor = when {
         isActive && tab.isPrivate -> StealthAccent
         isActive -> MaterialTheme.colorScheme.primary
         tab.isPinned -> ShieldEmerald.copy(alpha = 0.7f)
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        tokens.useSpecularHighlight -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.24f)
         else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
     }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(18.dp),
+        shape = cardShape,
         modifier = Modifier
             .fillMaxWidth()
             .height(162.dp)
-            .border(if (isActive) 2.dp else 1.dp, borderColor, RoundedCornerShape(18.dp))
+            .border(if (isActive) 2.dp else tokens.borderWidthDp, borderColor, cardShape)
             .clickable(onClick = onSelect)
             .testTag("tab_card_${tab.id}")
     ) {

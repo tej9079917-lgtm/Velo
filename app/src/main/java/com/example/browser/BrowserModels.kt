@@ -108,6 +108,165 @@ data class BrowserSettings(
     val trackersBlockedTotal: Long = 0L
 )
 
+enum class BrowserUiStyle(
+    val label: String,
+    val tagline: String
+) {
+    VELO_ORIGINAL("Original Velo", "Swiss Obsidian & Electric Teal"),
+    IPHONE_GLOSSY("iPhone Glossy", "Liquid Glass & Floating Safari"),
+    ANDROID_CHROME("Android Chrome", "Material You & Tonal Pill"),
+    OPERA_GAMING("Opera Gaming", "GX Cyber Neon & Sharp HUD");
+
+    companion object {
+        fun fromWire(raw: String?): BrowserUiStyle =
+            entries.firstOrNull { it.name == raw } ?: VELO_ORIGINAL
+    }
+}
+
+enum class SearchBarPosition(val label: String) {
+    TOP("Top Bar"),
+    BOTTOM("Bottom Bar");
+
+    companion object {
+        fun fromWire(raw: String?): SearchBarPosition =
+            entries.firstOrNull { it.name == raw } ?: TOP
+    }
+}
+
+enum class SearchBarStyle(val label: String) {
+    DOCKED("Docked Full"),
+    FLOATING_PILL("Floating Pill");
+
+    companion object {
+        fun fromWire(raw: String?): SearchBarStyle =
+            entries.firstOrNull { it.name == raw } ?: DOCKED
+    }
+}
+
+enum class ToolbarDensity(val label: String) {
+    COMFORTABLE("Comfortable"),
+    COMPACT("Compact");
+
+    companion object {
+        fun fromWire(raw: String?): ToolbarDensity =
+            entries.firstOrNull { it.name == raw } ?: COMFORTABLE
+    }
+}
+
+enum class AccentColorPreset(val label: String, val previewHex: Long) {
+    STYLE_DEFAULT("Style Default", 0xFF2DD4BF),
+    ELECTRIC_TEAL("Electric Teal", 0xFF2DD4BF),
+    SAPPHIRE_BLUE("Sapphire Glass", 0xFF0A84FF),
+    GOOGLE_BLUE("Chrome Blue", 0xFF4C8DF6),
+    NEON_CRIMSON("GX Crimson", 0xFFFA1E4E),
+    VIOLET_PULSE("Violet Pulse", 0xFFA78BFA),
+    EMERALD("Shield Emerald", 0xFF10B981),
+    AMBER_GOLD("Solar Amber", 0xFFF59E0B),
+    CYBER_CYAN("Cyber Cyan", 0xFF00E5FF);
+
+    companion object {
+        fun fromWire(raw: String?): AccentColorPreset =
+            entries.firstOrNull { it.name == raw } ?: STYLE_DEFAULT
+    }
+}
+
+enum class WallpaperPreset(val label: String) {
+    NONE("Solid Theme"),
+    VELO_AURORA("Velo Aurora"),
+    IPHONE_GLASS("iPhone Glass"),
+    CHROME_MATERIAL("Chrome Wave"),
+    OPERA_NEON("Opera Cyber"),
+    CUSTOM_PHOTO("Device Photo");
+
+    companion object {
+        fun fromWire(raw: String?): WallpaperPreset =
+            entries.firstOrNull { it.name == raw } ?: NONE
+    }
+}
+
+data class BrowserAppearanceConfig(
+    val uiStyle: BrowserUiStyle = BrowserUiStyle.VELO_ORIGINAL,
+    val searchBarPosition: SearchBarPosition = SearchBarPosition.TOP,
+    val searchBarStyle: SearchBarStyle = SearchBarStyle.DOCKED,
+    val toolbarDensity: ToolbarDensity = ToolbarDensity.COMFORTABLE,
+    val accentPreset: AccentColorPreset = AccentColorPreset.STYLE_DEFAULT,
+    val wallpaperPreset: WallpaperPreset = WallpaperPreset.NONE,
+    val customWallpaperPath: String = "",
+    val wallpaperBlurDp: Float = 0f,
+    val wallpaperDimAlpha: Float = 0.38f,
+    val applyWallpaperToChrome: Boolean = true,
+    val showAppsHub: Boolean = true,
+    val showTranslateButton: Boolean = true,
+    val showVpnButton: Boolean = true,
+    val showVaultButton: Boolean = true,
+    val showVoiceSearchButton: Boolean = true,
+    val showDownloadsButton: Boolean = true,
+    val showHomeTelemetry: Boolean = true
+) {
+    val hasActiveWallpaper: Boolean
+        get() = when (wallpaperPreset) {
+            WallpaperPreset.NONE -> false
+            WallpaperPreset.CUSTOM_PHOTO -> customWallpaperPath.isNotBlank()
+            else -> true
+        }
+
+    companion object {
+        fun defaultsForStyle(
+            style: BrowserUiStyle,
+            preserveCustomWallpaperPath: String = ""
+        ): BrowserAppearanceConfig = when (style) {
+            BrowserUiStyle.VELO_ORIGINAL -> BrowserAppearanceConfig(
+                uiStyle = BrowserUiStyle.VELO_ORIGINAL,
+                searchBarPosition = SearchBarPosition.TOP,
+                searchBarStyle = SearchBarStyle.DOCKED,
+                toolbarDensity = ToolbarDensity.COMFORTABLE,
+                accentPreset = AccentColorPreset.STYLE_DEFAULT,
+                wallpaperPreset = WallpaperPreset.VELO_AURORA,
+                customWallpaperPath = preserveCustomWallpaperPath,
+                wallpaperBlurDp = 0f,
+                wallpaperDimAlpha = 0.42f,
+                applyWallpaperToChrome = true
+            )
+            BrowserUiStyle.IPHONE_GLOSSY -> BrowserAppearanceConfig(
+                uiStyle = BrowserUiStyle.IPHONE_GLOSSY,
+                searchBarPosition = SearchBarPosition.BOTTOM,
+                searchBarStyle = SearchBarStyle.FLOATING_PILL,
+                toolbarDensity = ToolbarDensity.COMFORTABLE,
+                accentPreset = AccentColorPreset.STYLE_DEFAULT,
+                wallpaperPreset = WallpaperPreset.IPHONE_GLASS,
+                customWallpaperPath = preserveCustomWallpaperPath,
+                wallpaperBlurDp = 6f,
+                wallpaperDimAlpha = 0.28f,
+                applyWallpaperToChrome = true
+            )
+            BrowserUiStyle.ANDROID_CHROME -> BrowserAppearanceConfig(
+                uiStyle = BrowserUiStyle.ANDROID_CHROME,
+                searchBarPosition = SearchBarPosition.TOP,
+                searchBarStyle = SearchBarStyle.FLOATING_PILL,
+                toolbarDensity = ToolbarDensity.COMFORTABLE,
+                accentPreset = AccentColorPreset.STYLE_DEFAULT,
+                wallpaperPreset = WallpaperPreset.CHROME_MATERIAL,
+                customWallpaperPath = preserveCustomWallpaperPath,
+                wallpaperBlurDp = 2f,
+                wallpaperDimAlpha = 0.30f,
+                applyWallpaperToChrome = true
+            )
+            BrowserUiStyle.OPERA_GAMING -> BrowserAppearanceConfig(
+                uiStyle = BrowserUiStyle.OPERA_GAMING,
+                searchBarPosition = SearchBarPosition.TOP,
+                searchBarStyle = SearchBarStyle.DOCKED,
+                toolbarDensity = ToolbarDensity.COMPACT,
+                accentPreset = AccentColorPreset.STYLE_DEFAULT,
+                wallpaperPreset = WallpaperPreset.OPERA_NEON,
+                customWallpaperPath = preserveCustomWallpaperPath,
+                wallpaperBlurDp = 0f,
+                wallpaperDimAlpha = 0.40f,
+                applyWallpaperToChrome = true
+            )
+        }
+    }
+}
+
 data class NetworkRequestLog(
     val id: String = UUID.randomUUID().toString(),
     val tabId: String,
@@ -459,5 +618,6 @@ enum class ActiveOverlay {
     SPEED_TEST,
     SECRET_MEDIA_VAULT,
     SECRET_VAULT_SETUP,
-    IMAGE_VIEWER
+    IMAGE_VIEWER,
+    APPEARANCE_STUDIO
 }

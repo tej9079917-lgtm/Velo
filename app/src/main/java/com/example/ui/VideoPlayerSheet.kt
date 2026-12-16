@@ -175,6 +175,7 @@ private enum class GestureAxis { NONE, BRIGHTNESS, VOLUME, SEEK }
 @Composable
 fun VideoPlayerSheet(
     request: VideoPlayerRequest?,
+    mediaCoordinator: com.example.media.VeloMediaPlaybackCoordinator,
     downloadedMedia: List<DownloadedMediaItem>,
     isInSystemPipMode: Boolean,
     backgroundAudioActive: Boolean,
@@ -472,12 +473,12 @@ fun VideoPlayerSheet(
             )
         }
         if (queue.isEmpty()) {
+            // Populate the local queue directly without mutating `request` (prevents double ExoPlayer init & multi-file wipe)
+            activeSourceOverride = null
             queue = added
             currentIndex = 0
-            // Notify parent callback for single-file handoff consistency if needed
-            uris.firstOrNull()?.let { firstUri ->
-                val isFirstAudio = added.first().isAudioOnly
-                if (request == null) onSelectLocalUri(firstUri, isFirstAudio)
+            if (added.size > 1) {
+                onShowNotice("Loaded ${added.size} files into playlist queue.")
             }
         } else {
             queue = queue + added
@@ -577,6 +578,24 @@ fun VideoPlayerSheet(
         }
     }
 
+    // Register pause handlers for BOTH Full Video & Full Audio modes so competing players never overlap
+    DisposableEffect(mediaCoordinator) {
+        val unregVideo = mediaCoordinator.registerPauseHandler(com.example.media.PlaybackOwner.FULL_VIDEO) {
+            exoPlayerRef.value?.pause()
+            isPlaying = false
+        }
+        val unregAudio = mediaCoordinator.registerPauseHandler(com.example.media.PlaybackOwner.FULL_AUDIO) {
+            exoPlayerRef.value?.pause()
+            isPlaying = false
+        }
+        onDispose {
+            unregVideo()
+            unregAudio()
+            mediaCoordinator.releasePlayback(com.example.media.PlaybackOwner.FULL_VIDEO)
+            mediaCoordinator.releasePlayback(com.example.media.PlaybackOwner.FULL_AUDIO)
+        }
+    }
+
     // Restore brightness, orientation, and DSP resources cleanly on exit
     DisposableEffect(activity) {
         val originalBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
@@ -584,6 +603,7 @@ fun VideoPlayerSheet(
         onDispose {
             onPlaybackStateChanged(false, 16, 9)
             dspController.release()
+            textureViewRef.value = null
             activity?.window?.let { win ->
                 val lp = win.attributes
                 lp.screenBrightness = originalBrightness
@@ -633,10 +653,12 @@ fun VideoPlayerSheet(
                         engineLabel = "Raw YUV420p Engine"
                     )
                     isPrepared = true
+                    mediaCoordinator.claimPlayback(com.example.media.PlaybackOwner.FULL_VIDEO, isAudioOnly = false)
                     isPlaying = true
                 }
             }
             onDispose {
+                mediaCoordinator.releasePlayback(com.example.media.PlaybackOwner.FULL_VIDEO)
                 job.cancel()
                 rawYuvDecoderRef.value?.close()
                 rawYuvDecoderRef.value = null
@@ -676,11 +698,22 @@ fun VideoPlayerSheet(
     }
 
     // Engine B: Jetpack Media3 ExoPlayer for all container formats & adaptive streams
-    DisposableEffect(activeSource, isRawYuvMode, isAudioOnly) {
+    DisposableEffect(activeQueueItem?.id, activeSource, isRawYuvMode, isAudioOnly) {
         val src = activeSource.trim()
+        val activeOwner = if (isAudioOnly) {
+            com.example.media.PlaybackOwner.FULL_AUDIO
+        } else {
+            com.example.media.PlaybackOwner.FULL_VIDEO
+        }
+        if (isAudioOnly) {
+            // Detach any stale video TextureView immediately when switching to Music/Audio mode
+            textureViewRef.value = null
+        }
         if (isRawYuvMode || src.isEmpty()) {
             onDispose { }
         } else {
+            // Claim playback BEFORE creating/preparing ExoPlayer so WebView/PiP/TTS pause immediately
+            mediaCoordinator.claimPlayback(activeOwner, isAudioOnly = isAudioOnly)
             val player = VeloExoPlayerFactory.create(context, isAudioOnly = isAudioOnly)
             exoPlayerRef.value = player
             errorMessage = null
@@ -717,10 +750,12 @@ fun VideoPlayerSheet(
                         Player.STATE_ENDED -> {
                             if (sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
                                 isPlaying = false
+                                mediaCoordinator.releasePlayback(activeOwner)
                                 sleepTimerOption = SleepTimerOption.OFF
                                 onShowNotice("Sleep timer: paused at end of track.")
                             } else if (!advanceTrack(manual = false)) {
                                 isPlaying = false
+                                mediaCoordinator.releasePlayback(activeOwner)
                             }
                         }
                         else -> Unit
@@ -729,6 +764,11 @@ fun VideoPlayerSheet(
 
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
+                    if (playing) {
+                        mediaCoordinator.claimPlayback(activeOwner, isAudioOnly = isAudioOnly)
+                    } else {
+                        mediaCoordinator.releasePlayback(activeOwner)
+                    }
                 }
 
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -761,6 +801,7 @@ fun VideoPlayerSheet(
                         "You can inspect device codec support or open this file in an external player."
                     isPrepared = false
                     isPlaying = false
+                    mediaCoordinator.releasePlayback(activeOwner)
                 }
             }
 
@@ -777,9 +818,12 @@ fun VideoPlayerSheet(
                 player.prepare()
             } catch (e: Exception) {
                 errorMessage = e.localizedMessage ?: "Unable to initialize media source."
+                mediaCoordinator.releasePlayback(activeOwner)
             }
 
             onDispose {
+                mediaCoordinator.releasePlayback(activeOwner)
+                dspController.release()
                 player.removeListener(listener)
                 player.clearVideoTextureView(textureViewRef.value)
                 player.release()

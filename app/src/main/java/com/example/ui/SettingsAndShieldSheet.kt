@@ -36,9 +36,11 @@ import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -64,16 +66,20 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ai.GeminiPageTranslator
 import com.example.browser.AdBlockerEngine
+import com.example.browser.BrowserAppearanceConfig
 import com.example.browser.BrowserSettings
+import com.example.browser.BrowserUiStyle
 import com.example.browser.SearchEngine
 import com.example.browser.ThemeMode
 import com.example.system.VeloNotificationManager
+import com.example.ui.theme.LocalVeloUiTokens
 import com.example.ui.theme.ShieldEmerald
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsAndShieldSheet(
     settings: BrowserSettings,
+    appearanceConfig: BrowserAppearanceConfig = BrowserAppearanceConfig(),
     isVaultUnlocked: Boolean,
     keyFingerprint: String,
     preferredTranslateLanguage: String,
@@ -93,6 +99,7 @@ fun SettingsAndShieldSheet(
     onSendTestNotification: () -> Unit,
     onOpenVaultUnlock: () -> Unit,
     onLockVault: () -> Unit,
+    onOpenAppearanceStudio: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -265,8 +272,48 @@ fun SettingsAndShieldSheet(
                 }
             }
 
-            // 3. Appearance & Late-Night Dark Mode
-            SettingsCard(title = "DARK MODE & ACCESSIBILITY") {
+            // 3. UI Style, Layout & Wallpaper Studio + Late-Night Dark Mode
+            SettingsCard(title = "UI STYLE, LAYOUT & WALLPAPER") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Palette,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = appearanceConfig.uiStyle.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${appearanceConfig.searchBarPosition.label} • ${appearanceConfig.searchBarStyle.label} • ${appearanceConfig.wallpaperPreset.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onOpenAppearanceStudio,
+                    shape = RoundedCornerShape(LocalVeloUiTokens.current.chipCornerDp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_appearance_studio_button")
+                ) {
+                    Icon(Icons.Default.Palette, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Customize UI Style, Bar & Wallpaper")
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Text(
                     text = "Browser Theme",
                     style = MaterialTheme.typography.titleSmall,
@@ -431,12 +478,19 @@ private fun SettingsCard(
     title: String,
     content: @Composable () -> Unit
 ) {
+    val tokens = LocalVeloUiTokens.current
+    val shape = RoundedCornerShape(tokens.cardCornerDp)
+    val borderColor = when {
+        tokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+        tokens.useSpecularHighlight -> androidx.compose.ui.graphics.Color.White.copy(alpha = 0.22f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(18.dp),
+        shape = shape,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+            .border(tokens.borderWidthDp, borderColor, shape)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

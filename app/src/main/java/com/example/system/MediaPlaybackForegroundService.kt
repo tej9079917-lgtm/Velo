@@ -30,6 +30,17 @@ class MediaPlaybackForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         mediaSession = MediaSession(this, "VeloMediaSession").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPause() {
+                    notifyStopRequested()
+                }
+
+                override fun onStop() {
+                    notifyStopRequested()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            })
             isActive = true
         }
     }
@@ -37,6 +48,7 @@ class MediaPlaybackForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                notifyStopRequested()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -160,6 +172,19 @@ class MediaPlaybackForegroundService : Service() {
         private const val ACTION_STOP = "com.example.action.MEDIA_STOP"
         private const val EXTRA_TITLE = "extra_media_title"
         private const val EXTRA_SUBTITLE = "extra_media_subtitle"
+
+        @Volatile
+        var onStopRequested: (() -> Unit)? = null
+
+        private fun notifyStopRequested() {
+            val cb = onStopRequested ?: return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                try {
+                    cb()
+                } catch (_: Throwable) {
+                }
+            }
+        }
 
         fun start(context: Context, title: String, subtitle: String) {
             val intent = Intent(context, MediaPlaybackForegroundService::class.java).apply {

@@ -66,4 +66,6 @@
     <string name="google_auth_rejected_title">Google blocked embedded sign-in</string>
     <string name="google_auth_retry_action">Retry in Velo</string>
     <string name="google_auth_external_action">Chrome Tab</string>
+    <string name="appearance_studio_action">UI &amp; Wallpaper Studio</string>
+    <string name="customize_ui_cd">Customize browser UI style and wallpaper</string>
 </resources>

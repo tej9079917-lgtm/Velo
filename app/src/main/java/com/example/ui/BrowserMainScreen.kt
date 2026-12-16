@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -84,6 +85,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
@@ -148,11 +150,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.browser.ActiveOverlay
+import com.example.browser.BrowserAppearanceConfig
 import com.example.browser.BrowserTab
+import com.example.browser.BrowserUiStyle
 import com.example.browser.DownloadTransferStatus
 import com.example.browser.ExternalOpenRequest
 import com.example.browser.FocusSessionState
 import com.example.browser.ImageDownloadFormat
+import com.example.browser.SearchBarPosition
+import com.example.browser.SearchBarStyle
 import com.example.browser.SecretMediaType
 import com.example.browser.SplitPane
 import com.example.browser.TabWebCallbacks
@@ -161,7 +167,9 @@ import com.example.browser.VpnConnectionStatus
 import com.example.browser.WebAppIntegrationMode
 import com.example.browser.WebAppService
 import com.example.browser.WebViewTabManager
+import com.example.media.PlaybackOwner
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LocalVeloUiTokens
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
 import com.example.viewmodel.BrowserViewModel
@@ -261,6 +269,8 @@ fun BrowserMainScreen(
     val vaultLockReason by viewModel.vaultLockReason.collectAsStateWithLifecycle()
     val vaultLockEventId by viewModel.vaultLockEventId.collectAsStateWithLifecycle()
     val vpnState by viewModel.vpnState.collectAsStateWithLifecycle()
+    val appearanceConfig by viewModel.appearanceConfig.collectAsStateWithLifecycle()
+    val uiTokens = LocalVeloUiTokens.current
     var isAppInForeground by remember { mutableStateOf(true) }
 
     var showNavBarContextMenu by remember { mutableStateOf(false) }
@@ -399,6 +409,7 @@ fun BrowserMainScreen(
     val isVaultUnlocked = vaultGateState is VaultGateState.Unlocked
 
     val webViewManager = remember(context) {
+        var managerHolder: WebViewTabManager? = null
         WebViewTabManager(
             context = context,
             callbacks = TabWebCallbacks(
@@ -441,9 +452,13 @@ fun BrowserMainScreen(
                 },
                 onImageLongPressed = { imageUrl, referer ->
                     longPressedImage = imageUrl to referer
+                },
+                onWebMediaPlaybackStarted = { tabId ->
+                    managerHolder?.pauseAllWebMedia(exceptTabId = tabId)
+                    viewModel.mediaCoordinator.claimPlayback(PlaybackOwner.WEBVIEW_MEDIA)
                 }
             )
-        )
+        ).also { managerHolder = it }
     }
 
     fun startInlinePageTranslation(targetLangCode: String = preferredTranslateLanguage) {
@@ -516,8 +531,15 @@ fun BrowserMainScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(webViewManager) {
-        onDispose { webViewManager.destroyAll() }
+    DisposableEffect(webViewManager, viewModel.mediaCoordinator) {
+        val unregisterWebMedia = viewModel.mediaCoordinator.registerPauseHandler(PlaybackOwner.WEBVIEW_MEDIA) {
+            webViewManager.pauseAllWebMedia()
+        }
+        onDispose {
+            unregisterWebMedia()
+            viewModel.mediaCoordinator.releasePlayback(PlaybackOwner.WEBVIEW_MEDIA)
+            webViewManager.destroyAll()
+        }
     }
 
     LaunchedEffect(statusBanner) {
@@ -622,723 +644,51 @@ fun BrowserMainScreen(
         label = "vault_backdrop_blur"
     )
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && vaultBackdropBlur > 0.5.dp) {
-                        Modifier.blur(vaultBackdropBlur)
-                    } else {
-                        Modifier
-                    }
-                )
+    val isBottomSearchBar = appearanceConfig.searchBarPosition == SearchBarPosition.BOTTOM
+    val isFloatingSearchBar = appearanceConfig.searchBarStyle == SearchBarStyle.FLOATING_PILL
+    val useWallpaperChrome = appearanceConfig.hasActiveWallpaper &&
+        appearanceConfig.applyWallpaperToChrome &&
+        activeTab.url.isBlank() &&
+        !activeTab.isPrivate
+    val chromeSurfaceColor = if (useWallpaperChrome) {
+        MaterialTheme.colorScheme.surface.copy(alpha = uiTokens.glassSurfaceAlpha)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val chromeAccentBorder = when {
+        uiTokens.uiStyle == BrowserUiStyle.OPERA_GAMING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
+        uiTokens.useSpecularHighlight -> Color.White.copy(alpha = 0.28f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
+
+    val renderOmniboxChrome: @Composable (Boolean) -> Unit = { dockedAtBottom ->
+        val omniboxShape = RoundedCornerShape(
+            if (isFloatingSearchBar) uiTokens.pillCornerDp else uiTokens.barCornerDp
+        )
+        val omniboxSurfaceColor = if (isFloatingSearchBar && useWallpaperChrome) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = (uiTokens.glassSurfaceAlpha + 0.06f).coerceAtMost(0.96f))
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        }
+        val barContainerMod = Modifier
+            .fillMaxWidth()
+            .then(if (!dockedAtBottom) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
+
+        Surface(
+            color = if (isFloatingSearchBar && useWallpaperChrome) Color.Transparent else chromeSurfaceColor,
+            tonalElevation = if (isFloatingSearchBar) 0.dp else 2.dp,
+            modifier = barContainerMod
         ) {
-            // --- TOP MINIMALIST OMNIBOX BAR (HIDDEN IN PIP MODE) ---
-            if (!isInPipMode) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 2.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.statusBars)
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            // Omnibox Pill (long-press opens Nav-Bar Context Menu)
-                            val isBookmarked = remember(activeTab.url, shortcuts) {
-                                activeTab.url.startsWith("http") && shortcuts.any {
-                                    it.url.trimEnd('/').equals(activeTab.url.trimEnd('/'), ignoreCase = true)
-                                }
-                            }
-                            Box(modifier = Modifier.weight(1f)) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .border(
-                                            width = if (isEditingAddress) 1.5.dp else 1.dp,
-                                            color = if (isEditingAddress) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                            shape = RoundedCornerShape(16.dp)
-                                        )
-                                        .combinedClickable(
-                                            onClick = {
-                                                isEditingAddress = true
-                                                urlFocusRequester.requestFocus()
-                                            },
-                                            onLongClick = { showNavBarContextMenu = true }
-                                        )
-                                        .testTag("nav_bar_omnibox")
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(horizontal = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        IconButton(
-                                            onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
-                                            modifier = Modifier.size(32.dp).testTag("omnibox_shield_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = when {
-                                                    activeTab.isShowingOfflineSnapshot -> Icons.Default.OfflinePin
-                                                    activeTab.isPrivate -> Icons.Default.VisibilityOff
-                                                    activeTab.url.isBlank() -> Icons.Default.Shield
-                                                    activeTab.isSecureHttps -> Icons.Default.Lock
-                                                    else -> Icons.Default.Warning
-                                                },
-                                                contentDescription = stringResource(R.string.shield_status_cd),
-                                                tint = when {
-                                                    activeTab.isShowingOfflineSnapshot -> ShieldEmerald
-                                                    activeTab.isPrivate -> MaterialTheme.colorScheme.primary
-                                                    activeTab.url.isBlank() -> MaterialTheme.colorScheme.primary
-                                                    activeTab.isSecureHttps -> ShieldEmerald
-                                                    else -> WarningAmber
-                                                },
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                        }
-
-                                        Box(
-                                            modifier = Modifier.weight(1f),
-                                            contentAlignment = Alignment.CenterStart
-                                        ) {
-                                            if (addressText.isEmpty() && !isEditingAddress) {
-                                                Text(
-                                                    text = if (activeTab.isPrivate) "Private search or URL"
-                                                    else stringResource(R.string.search_or_url_hint),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            BasicTextField(
-                                                value = if (isEditingAddress) addressText else formatDisplayUrl(addressText),
-                                                onValueChange = { addressText = it },
-                                                singleLine = true,
-                                                textStyle = TextStyle(
-                                                    fontFamily = JetBrainsMonoFontFamily,
-                                                    fontSize = 13.sp,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                ),
-                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                                keyboardOptions = KeyboardOptions(
-                                                    keyboardType = KeyboardType.Uri,
-                                                    imeAction = ImeAction.Go
-                                                ),
-                                                keyboardActions = KeyboardActions(
-                                                    onGo = {
-                                                        val submitted = addressText
-                                                        viewModel.handleOmniboxInput(
-                                                            rawInput = submitted,
-                                                            onSecretVaultTriggered = {
-                                                                addressText = activeTab.url
-                                                                focusManager.clearFocus()
-                                                                isEditingAddress = false
-                                                            },
-                                                            onProceedToWebNavigation = {
-                                                                navigateCurrentTab(submitted)
-                                                            }
-                                                        )
-                                                    }
-                                                ),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .focusRequester(urlFocusRequester)
-                                                    .onFocusChanged { focusStateField ->
-                                                        isEditingAddress = focusStateField.isFocused
-                                                        if (!focusStateField.isFocused && addressText.isBlank()) {
-                                                            addressText = activeTab.url
-                                                        }
-                                                    }
-                                                    .testTag("omnibox_input")
-                                            )
-                                        }
-
-                                        if (isEditingAddress && addressText.isNotEmpty()) {
-                                            IconButton(
-                                                onClick = { addressText = "" },
-                                                modifier = Modifier.size(32.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Close,
-                                                    contentDescription = "Clear URL",
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
-                                        } else if (activeTab.url.isBlank()) {
-                                            IconButton(
-                                                onClick = { launchVoiceSearch() },
-                                                modifier = Modifier.size(32.dp).testTag("omnibox_voice_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Mic,
-                                                    contentDescription = stringResource(R.string.voice_search_cd),
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-
-                                        if (activeTab.url.startsWith("http") && !isEditingAddress) {
-                                            // Bookmark Star
-                                            IconButton(
-                                                onClick = { viewModel.toggleBookmarkShortcut(activeTab.title, activeTab.url) },
-                                                modifier = Modifier.size(32.dp).testTag("omnibox_bookmark_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (isBookmarked) Icons.Default.Star else Icons.Default.StarOutline,
-                                                    contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
-                                                    tint = if (isBookmarked) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            // Gemini AI Translate Page Button
-                                            IconButton(
-                                                onClick = {
-                                                    if (activeTabTranslationState.isBarOpen) {
-                                                        viewModel.closeTranslationBar(activeTab.id)
-                                                    } else if (activeTabTranslationState.hasCachedTranslation) {
-                                                        viewModel.openTranslationBar(activeTab.id)
-                                                    } else {
-                                                        startInlinePageTranslation(preferredTranslateLanguage)
-                                                    }
-                                                },
-                                                modifier = Modifier.size(32.dp).testTag("omnibox_translate_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Translate,
-                                                    contentDescription = stringResource(R.string.translate_page_cd),
-                                                    tint = if (activeTabTranslationState.isBarOpen || activeTabTranslationState.hasCachedTranslation) {
-                                                        ShieldEmerald
-                                                    } else {
-                                                        MaterialTheme.colorScheme.primary
-                                                    },
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                            // Copy Current URL Button right next to Translate
-                                            IconButton(
-                                                onClick = { copyUrlToClipboard(activeTab.url) },
-                                                modifier = Modifier.size(32.dp).testTag("omnibox_copy_url_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (justCopiedUrl) Icons.Default.Check else Icons.Default.ContentCopy,
-                                                    contentDescription = "Copy current URL",
-                                                    tint = if (justCopiedUrl) ShieldEmerald else MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(17.dp)
-                                                )
-                                            }
-                                            // Reload / Stop
-                                            IconButton(
-                                                onClick = {
-                                                    if (activeTab.isLoading) webViewManager.stopLoading(activeTab.id)
-                                                    else webViewManager.reload(activeTab.id)
-                                                },
-                                                modifier = Modifier.size(30.dp).testTag("omnibox_reload_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                                                    contentDescription = if (activeTab.isLoading) stringResource(R.string.stop_button_cd)
-                                                    else stringResource(R.string.reload_button_cd),
-                                                    modifier = Modifier.size(17.dp)
-                                                )
-                                            }
-                                        }
-
-                                        // Nav-Bar Context Menu Trigger (Copy URL, Open in New Tab, Duplicate Tab, Pin Tab)
-                                        IconButton(
-                                            onClick = { showNavBarContextMenu = true },
-                                            modifier = Modifier.size(30.dp).testTag("omnibox_context_menu_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.MoreVert,
-                                                contentDescription = "Tab & URL options",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(17.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                DropdownMenu(
-                                    expanded = showNavBarContextMenu,
-                                    onDismissRequest = { showNavBarContextMenu = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Translate Page (Gemini AI)") },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Default.Translate,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            showNavBarContextMenu = false
-                                            startInlinePageTranslation(preferredTranslateLanguage)
-                                        },
-                                        modifier = Modifier.testTag("navbar_ctx_translate_page")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Copy Current URL") },
-                                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                        onClick = {
-                                            showNavBarContextMenu = false
-                                            copyUrlToClipboard(activeTab.url)
-                                        },
-                                        modifier = Modifier.testTag("navbar_ctx_copy_url")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Open in New Tab") },
-                                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                        onClick = {
-                                            showNavBarContextMenu = false
-                                            val newTab = viewModel.createNewTab(isPrivate = false, initialUrl = activeTab.url)
-                                            if (activeTab.url.startsWith("http")) {
-                                                navigateTab(newTab, activeTab.url)
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("navbar_ctx_open_new_tab")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Duplicate Tab") },
-                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                        onClick = {
-                                            showNavBarContextMenu = false
-                                            viewModel.duplicateTab(activeTab.id) { dupTab, url ->
-                                                navigateTab(dupTab, url)
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("navbar_ctx_duplicate_tab")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(if (activeTab.isPinned) "Unpin Tab" else "Pin Tab") },
-                                        leadingIcon = {
-                                            Icon(
-                                                Icons.Default.PushPin,
-                                                contentDescription = null,
-                                                tint = if (activeTab.isPinned) ShieldEmerald else MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            showNavBarContextMenu = false
-                                            viewModel.togglePinTab(activeTab.id)
-                                        },
-                                        modifier = Modifier.testTag("navbar_ctx_pin_tab")
-                                    )
-                                }
-                            }
-
-                            // Active Auto-Refresh / Muted quick status pill
-                            if (activeTab.autoRefreshSec > 0 || activeTab.isMuted) {
-                                Surface(
-                                    color = if (activeTab.isMuted) WarningAmber.copy(alpha = 0.18f) else ShieldEmerald.copy(alpha = 0.16f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clickable { showPageControlsDialog = true }
-                                        .testTag("page_status_pill")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                    ) {
-                                        if (activeTab.isMuted) {
-                                            Icon(
-                                                Icons.AutoMirrored.Filled.VolumeOff,
-                                                contentDescription = "Tab muted",
-                                                tint = WarningAmber,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                        }
-                                        if (activeTab.autoRefreshSec > 0) {
-                                            Text(
-                                                text = "${activeTab.autoRefreshRemaining}s",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                color = ShieldEmerald
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Live Focus Countdown Pill
-                            if (focusState.isActive) {
-                                val fm = focusState.remainingSeconds / 60
-                                val fs = focusState.remainingSeconds % 60
-                                Surface(
-                                    color = ShieldEmerald.copy(alpha = 0.16f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .height(36.dp)
-                                        .clickable { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) }
-                                        .testTag("focus_timer_pill")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Timer,
-                                            contentDescription = "Focus timer active",
-                                            tint = ShieldEmerald,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Text(
-                                            text = "%02d:%02d".format(fm, fs),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            color = ShieldEmerald
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Live Country VPN & Rotation Buffer Pill
-                            val vpnConnected = vpnState.status == VpnConnectionStatus.CONNECTED && vpnState.activeServer != null
-                            val vpnConnecting = vpnState.status == VpnConnectionStatus.PROBING || vpnState.status == VpnConnectionStatus.ROTATING
-                            val vpnPillAccent = when {
-                                vpnConnected -> ShieldEmerald
-                                vpnConnecting -> WarningAmber
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                            Surface(
-                                color = if (vpnConnected || vpnConnecting) vpnPillAccent.copy(alpha = 0.16f)
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .height(36.dp)
-                                    .clickable { viewModel.setOverlay(ActiveOverlay.VPN_PROXY) }
-                                    .testTag("top_vpn_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Public,
-                                        contentDescription = stringResource(R.string.vpn_button_cd),
-                                        tint = vpnPillAccent,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    val vpnText = when {
-                                        vpnConnected && vpnState.rotationRemainingSec > 0 -> {
-                                            val rm = vpnState.rotationRemainingSec / 60
-                                            val rs = vpnState.rotationRemainingSec % 60
-                                            "${vpnState.activeServer!!.countryCode} %02d:%02d".format(rm, rs)
-                                        }
-                                        vpnConnected -> vpnState.activeServer!!.countryCode
-                                        vpnConnecting -> "..."
-                                        else -> "VPN"
-                                    }
-                                    Text(
-                                        text = vpnText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        color = vpnPillAccent
-                                    )
-                                }
-                            }
-
-                            // Compact Blocked Ads Pill -> opens Live Network Inspector
-                            if (activeTab.url.isNotBlank() && settings.adBlockEnabled) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .height(36.dp)
-                                        .clickable { viewModel.setOverlay(ActiveOverlay.NETWORK_INSPECTOR) }
-                                        .testTag("blocked_count_pill")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Shield,
-                                            contentDescription = "Open network inspector",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Text(
-                                            text = "${activeTab.blockedCount}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Direct 1-Tap Downloads Manager Button (shows live progress when downloading or file count badge)
-                            Box(
-                                modifier = Modifier.size(48.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                IconButton(
-                                    onClick = {
-                                        hasPublicStorageAccess = viewModel.hasPublicStorageAccess()
-                                        hasNotificationPermission = viewModel.hasNotificationPermission()
-                                        if (activeTab.url.startsWith("http")) {
-                                            webViewManager.scanPageForVideos(activeTab.id)
-                                        }
-                                        viewModel.openDownloadsManager(initialTab = 0)
-                                    },
-                                    modifier = Modifier.size(48.dp).testTag("top_downloads_button")
-                                ) {
-                                    if (ongoingDownloads.isNotEmpty()) {
-                                        if (aggregateDownloadFraction >= 0f) {
-                                            CircularProgressIndicator(
-                                                progress = { aggregateDownloadFraction },
-                                                modifier = Modifier.size(22.dp),
-                                                strokeWidth = 2.4.dp,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        } else {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(22.dp),
-                                                strokeWidth = 2.4.dp,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.Download,
-                                            contentDescription = stringResource(R.string.downloads_button_cd),
-                                            tint = if (downloadedMedia.isNotEmpty()) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                                if (ongoingDownloads.isNotEmpty()) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primary,
-                                        shape = CircleShape,
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(top = 6.dp, end = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = ongoingDownloads.size.coerceAtMost(99).toString(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                } else if (downloadedMedia.isNotEmpty()) {
-                                    Surface(
-                                        color = ShieldEmerald,
-                                        shape = CircleShape,
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(top = 6.dp, end = 4.dp)
-                                    ) {
-                                        Text(
-                                            text = downloadedMedia.size.coerceAtMost(99).toString(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.Black,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Inline Find-in-Page Bar
-                        androidx.compose.animation.AnimatedVisibility(visible = findState.isOpen) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                BasicTextField(
-                                    value = findState.query,
-                                    onValueChange = { q ->
-                                        viewModel.updateFindQuery(q)
-                                        webViewManager.findInPage(activeTab.id, q) { active, total ->
-                                            viewModel.updateFindResults(active, total)
-                                        }
-                                    },
-                                    singleLine = true,
-                                    textStyle = TextStyle(
-                                        fontSize = 14.sp,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    ),
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    decorationBox = { inner ->
-                                        Box(modifier = Modifier.fillMaxWidth()) {
-                                            if (findState.query.isEmpty()) {
-                                                Text(
-                                                    text = "Find on page...",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            inner()
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f).testTag("find_in_page_input")
-                                )
-                                Text(
-                                    text = "${findState.activeMatch}/${findState.totalMatches}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                IconButton(
-                                    onClick = { webViewManager.findNext(activeTab.id, forward = false) },
-                                    modifier = Modifier.size(36.dp).testTag("find_prev_button")
-                                ) {
-                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match", modifier = Modifier.size(20.dp))
-                                }
-                                IconButton(
-                                    onClick = { webViewManager.findNext(activeTab.id, forward = true) },
-                                    modifier = Modifier.size(36.dp).testTag("find_next_button")
-                                ) {
-                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match", modifier = Modifier.size(20.dp))
-                                }
-                                IconButton(
-                                    onClick = {
-                                        webViewManager.clearFindMatches(activeTab.id)
-                                        viewModel.closeFindInPage()
-                                    },
-                                    modifier = Modifier.size(36.dp).testTag("find_close_button")
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Close find bar", modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-
-                        // Inline Gemini AI Webpage Translation Bar
-                        TranslationBar(
-                            state = activeTabTranslationState,
-                            onSelectTargetLanguage = { langCode ->
-                                viewModel.setPreferredTranslateLanguage(langCode)
-                            },
-                            onTranslateNow = { langCode ->
-                                startInlinePageTranslation(langCode)
-                            },
-                            onToggleDisplayMode = { showTranslated ->
-                                webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated)
-                                viewModel.setTabTranslationDisplayMode(activeTab.id, showTranslated)
-                            },
-                            onClose = {
-                                webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated = false)
-                                viewModel.closeTranslationBar(activeTab.id)
-                            }
-                        )
-
-                        // Smart Google Sign-In OAuth Rejection Recovery Banner
-                        if (WebViewTabManager.isGoogleSignInRejectedUrl(activeTab.url)) {
-                            Surface(
-                                color = WarningAmber.copy(alpha = 0.16f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("google_auth_recovery_banner")
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = null,
-                                        tint = WarningAmber,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.google_auth_rejected_title),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    TextButton(
-                                        onClick = { webViewManager.retryGoogleAuthInCompatMode(activeTab) },
-                                        modifier = Modifier.testTag("google_auth_retry_button")
-                                    ) {
-                                        Text(stringResource(R.string.google_auth_retry_action))
-                                    }
-                                    val customTabToolbarColor = MaterialTheme.colorScheme.surface.toArgb()
-                                    TextButton(
-                                        onClick = {
-                                            val targetUrl = webViewManager.getBestFallbackAuthUrl(
-                                                activeTab.id,
-                                                activeTab.url
-                                            )
-                                            if (targetUrl.startsWith("https://", ignoreCase = true)) {
-                                                val customTabIntent = Intent(Intent.ACTION_VIEW, targetUrl.toUri()).apply {
-                                                    val sessionExtras = Bundle().apply {
-                                                        putBinder("android.support.customtabs.extra.SESSION", null)
-                                                    }
-                                                    putExtras(sessionExtras)
-                                                    putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", customTabToolbarColor)
-                                                    putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
-                                                }
-                                                try {
-                                                    context.startActivity(customTabIntent)
-                                                } catch (_: Exception) {
-                                                    try {
-                                                        context.startActivity(Intent(Intent.ACTION_VIEW, targetUrl.toUri()))
-                                                    } catch (_: Exception) {
-                                                        viewModel.showTransientBanner("No external browser available.")
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("google_auth_external_button")
-                                    ) {
-                                        Text(stringResource(R.string.google_auth_external_action))
-                                    }
-                                }
-                            }
-                        }
-
-                        if (activeTab.isLoading && activeTab.progress in 1..99) {
-                            LinearProgressIndicator(
-                                progress = { activeTab.progress / 100f },
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth().height(2.5.dp)
-                            )
-                        }
-
-                        // --- NATIVE-LOOKING ALL-IN-ONE APPS HUB BAR (Instagram, WhatsApp, Spotify, Netflix, Prime) ---
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Apps Hub strip (renders above address bar when bar is at bottom, below when at top)
+                val renderAppsHub: @Composable () -> Unit = {
+                    if (appearanceConfig.showAppsHub) {
                         val activeWebApp = remember(activeTab.url) { WebAppService.matchForUrl(activeTab.url) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                                .padding(horizontal = 12.dp, vertical = if (uiTokens.isCompact) 3.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -1347,16 +697,17 @@ fun BrowserMainScreen(
                                 val dotColor = remember(appService.accentHex) {
                                     Color(appService.accentHex.toColorInt())
                                 }
+                                val chipShape = RoundedCornerShape(uiTokens.chipCornerDp)
                                 Surface(
                                     color = if (isSelected) dotColor.copy(alpha = 0.22f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                                    shape = RoundedCornerShape(12.dp),
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (useWallpaperChrome) uiTokens.glassSurfaceAlpha else 0.72f),
+                                    shape = chipShape,
                                     modifier = Modifier
-                                        .height(34.dp)
+                                        .height(if (uiTokens.isCompact) 30.dp else 34.dp)
                                         .border(
-                                            width = if (isSelected) 1.2.dp else 0.75.dp,
-                                            color = if (isSelected) dotColor else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-                                            shape = RoundedCornerShape(12.dp)
+                                            width = if (isSelected) 1.2.dp else uiTokens.borderWidthDp,
+                                            color = if (isSelected) dotColor else chromeAccentBorder,
+                                            shape = chipShape
                                         )
                                         .clickable {
                                             viewModel.launchWebApp(
@@ -1395,14 +746,14 @@ fun BrowserMainScreen(
                                 }
                             }
 
-                            // Background Audio Foreground Service Toggle Pill (ideal for Spotify Web)
                             if (activeWebApp == WebAppService.SPOTIFY || backgroundAudioActive) {
+                                val bgChipShape = RoundedCornerShape(uiTokens.chipCornerDp)
                                 Surface(
                                     color = if (backgroundAudioActive) ShieldEmerald.copy(alpha = 0.22f)
                                     else MaterialTheme.colorScheme.primaryContainer,
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = bgChipShape,
                                     modifier = Modifier
-                                        .height(34.dp)
+                                        .height(if (uiTokens.isCompact) 30.dp else 34.dp)
                                         .clickable {
                                             viewModel.toggleBackgroundAudio(
                                                 title = activeTab.title.ifBlank { "Spotify Web Audio" },
@@ -1433,6 +784,781 @@ fun BrowserMainScreen(
                             }
                         }
                     }
+                }
+
+                if (dockedAtBottom) {
+                    if (activeTab.isLoading && activeTab.progress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { activeTab.progress / 100f },
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth().height(2.5.dp)
+                        )
+                    }
+                    renderAppsHub()
+                }
+
+                // Main Address Bar + Quick Actions Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = if (isFloatingSearchBar) 14.dp else 10.dp,
+                            vertical = if (uiTokens.isCompact) 5.dp else 8.dp
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val isBookmarked = remember(activeTab.url, shortcuts) {
+                        activeTab.url.startsWith("http") && shortcuts.any {
+                            it.url.trimEnd('/').equals(activeTab.url.trimEnd('/'), ignoreCase = true)
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        Surface(
+                            color = omniboxSurfaceColor,
+                            shape = omniboxShape,
+                            shadowElevation = if (isFloatingSearchBar) 5.dp else 0.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(uiTokens.omniboxHeightDp)
+                                .border(
+                                    width = if (isEditingAddress) 1.6.dp else uiTokens.borderWidthDp,
+                                    color = if (isEditingAddress) MaterialTheme.colorScheme.primary else chromeAccentBorder,
+                                    shape = omniboxShape
+                                )
+                                .combinedClickable(
+                                    onClick = {
+                                        isEditingAddress = true
+                                        urlFocusRequester.requestFocus()
+                                    },
+                                    onLongClick = { showNavBarContextMenu = true }
+                                )
+                                .testTag("nav_bar_omnibox")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                                    modifier = Modifier.size(32.dp).testTag("omnibox_shield_button")
+                                ) {
+                                    Icon(
+                                        imageVector = when {
+                                            activeTab.isShowingOfflineSnapshot -> Icons.Default.OfflinePin
+                                            activeTab.isPrivate -> Icons.Default.VisibilityOff
+                                            activeTab.url.isBlank() -> Icons.Default.Shield
+                                            activeTab.isSecureHttps -> Icons.Default.Lock
+                                            else -> Icons.Default.Warning
+                                        },
+                                        contentDescription = stringResource(R.string.shield_status_cd),
+                                        tint = when {
+                                            activeTab.isShowingOfflineSnapshot -> ShieldEmerald
+                                            activeTab.isPrivate -> MaterialTheme.colorScheme.primary
+                                            activeTab.url.isBlank() -> MaterialTheme.colorScheme.primary
+                                            activeTab.isSecureHttps -> ShieldEmerald
+                                            else -> WarningAmber
+                                        },
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (addressText.isEmpty() && !isEditingAddress) {
+                                        Text(
+                                            text = if (activeTab.isPrivate) "Private search or URL"
+                                            else stringResource(R.string.search_or_url_hint),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = if (isEditingAddress) addressText else formatDisplayUrl(addressText),
+                                        onValueChange = { addressText = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 13.sp,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Uri,
+                                            imeAction = ImeAction.Go
+                                        ),
+                                        keyboardActions = KeyboardActions(
+                                            onGo = {
+                                                val submitted = addressText
+                                                viewModel.handleOmniboxInput(
+                                                    rawInput = submitted,
+                                                    onSecretVaultTriggered = {
+                                                        addressText = activeTab.url
+                                                        focusManager.clearFocus()
+                                                        isEditingAddress = false
+                                                    },
+                                                    onProceedToWebNavigation = {
+                                                        navigateCurrentTab(submitted)
+                                                    }
+                                                )
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(urlFocusRequester)
+                                            .onFocusChanged { focusStateField ->
+                                                isEditingAddress = focusStateField.isFocused
+                                                if (!focusStateField.isFocused && addressText.isBlank()) {
+                                                    addressText = activeTab.url
+                                                }
+                                            }
+                                            .testTag("omnibox_input")
+                                    )
+                                }
+
+                                if (isEditingAddress && addressText.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { addressText = "" },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "Clear URL",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else if (activeTab.url.isBlank() && appearanceConfig.showVoiceSearchButton) {
+                                    IconButton(
+                                        onClick = { launchVoiceSearch() },
+                                        modifier = Modifier.size(32.dp).testTag("omnibox_voice_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Mic,
+                                            contentDescription = stringResource(R.string.voice_search_cd),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+
+                                if (activeTab.url.startsWith("http") && !isEditingAddress) {
+                                    IconButton(
+                                        onClick = { viewModel.toggleBookmarkShortcut(activeTab.title, activeTab.url) },
+                                        modifier = Modifier.size(32.dp).testTag("omnibox_bookmark_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isBookmarked) Icons.Default.Star else Icons.Default.StarOutline,
+                                            contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark page",
+                                            tint = if (isBookmarked) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    if (appearanceConfig.showTranslateButton) {
+                                        IconButton(
+                                            onClick = {
+                                                if (activeTabTranslationState.isBarOpen) {
+                                                    viewModel.closeTranslationBar(activeTab.id)
+                                                } else if (activeTabTranslationState.hasCachedTranslation) {
+                                                    viewModel.openTranslationBar(activeTab.id)
+                                                } else {
+                                                    startInlinePageTranslation(preferredTranslateLanguage)
+                                                }
+                                            },
+                                            modifier = Modifier.size(32.dp).testTag("omnibox_translate_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Translate,
+                                                contentDescription = stringResource(R.string.translate_page_cd),
+                                                tint = if (activeTabTranslationState.isBarOpen || activeTabTranslationState.hasCachedTranslation) {
+                                                    ShieldEmerald
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                },
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { copyUrlToClipboard(activeTab.url) },
+                                        modifier = Modifier.size(32.dp).testTag("omnibox_copy_url_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (justCopiedUrl) Icons.Default.Check else Icons.Default.ContentCopy,
+                                            contentDescription = "Copy current URL",
+                                            tint = if (justCopiedUrl) ShieldEmerald else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (activeTab.isLoading) webViewManager.stopLoading(activeTab.id)
+                                            else webViewManager.reload(activeTab.id)
+                                        },
+                                        modifier = Modifier.size(30.dp).testTag("omnibox_reload_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (activeTab.isLoading) Icons.Default.Close else Icons.Default.Refresh,
+                                            contentDescription = if (activeTab.isLoading) stringResource(R.string.stop_button_cd)
+                                            else stringResource(R.string.reload_button_cd),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = { showNavBarContextMenu = true },
+                                    modifier = Modifier.size(30.dp).testTag("omnibox_context_menu_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = "Tab & URL options",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showNavBarContextMenu,
+                            onDismissRequest = { showNavBarContextMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("UI Style & Wallpaper Studio") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Palette,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO)
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_appearance_studio")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Translate Page (Gemini AI)") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Translate,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    startInlinePageTranslation(preferredTranslateLanguage)
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_translate_page")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy Current URL") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    copyUrlToClipboard(activeTab.url)
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_copy_url")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Open in New Tab") },
+                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    val newTab = viewModel.createNewTab(isPrivate = false, initialUrl = activeTab.url)
+                                    if (activeTab.url.startsWith("http")) {
+                                        navigateTab(newTab, activeTab.url)
+                                    }
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_open_new_tab")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Duplicate Tab") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    viewModel.duplicateTab(activeTab.id) { dupTab, url ->
+                                        navigateTab(dupTab, url)
+                                    }
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_duplicate_tab")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (activeTab.isPinned) "Unpin Tab" else "Pin Tab") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.PushPin,
+                                        contentDescription = null,
+                                        tint = if (activeTab.isPinned) ShieldEmerald else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    showNavBarContextMenu = false
+                                    viewModel.togglePinTab(activeTab.id)
+                                },
+                                modifier = Modifier.testTag("navbar_ctx_pin_tab")
+                            )
+                        }
+                    }
+
+                    // Active Auto-Refresh / Muted quick status pill
+                    if (activeTab.autoRefreshSec > 0 || activeTab.isMuted) {
+                        Surface(
+                            color = if (activeTab.isMuted) WarningAmber.copy(alpha = 0.18f) else ShieldEmerald.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(uiTokens.chipCornerDp),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clickable { showPageControlsDialog = true }
+                                .testTag("page_status_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                if (activeTab.isMuted) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.VolumeOff,
+                                        contentDescription = "Tab muted",
+                                        tint = WarningAmber,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                                if (activeTab.autoRefreshSec > 0) {
+                                    Text(
+                                        text = "${activeTab.autoRefreshRemaining}s",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = ShieldEmerald
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Focus Countdown Pill
+                    if (focusState.isActive) {
+                        val fm = focusState.remainingSeconds / 60
+                        val fs = focusState.remainingSeconds % 60
+                        Surface(
+                            color = ShieldEmerald.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(uiTokens.chipCornerDp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clickable { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) }
+                                .testTag("focus_timer_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Timer,
+                                    contentDescription = "Focus timer active",
+                                    tint = ShieldEmerald,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "%02d:%02d".format(fm, fs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = ShieldEmerald
+                                )
+                            }
+                        }
+                    }
+
+                    // Live Country VPN & Rotation Buffer Pill (toggleable)
+                    if (appearanceConfig.showVpnButton) {
+                        val vpnConnected = vpnState.status == VpnConnectionStatus.CONNECTED && vpnState.activeServer != null
+                        val vpnConnecting = vpnState.status == VpnConnectionStatus.PROBING || vpnState.status == VpnConnectionStatus.ROTATING
+                        val vpnPillAccent = when {
+                            vpnConnected -> ShieldEmerald
+                            vpnConnecting -> WarningAmber
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Surface(
+                            color = if (vpnConnected || vpnConnecting) vpnPillAccent.copy(alpha = 0.16f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(uiTokens.chipCornerDp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clickable { viewModel.setOverlay(ActiveOverlay.VPN_PROXY) }
+                                .testTag("top_vpn_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Public,
+                                    contentDescription = stringResource(R.string.vpn_button_cd),
+                                    tint = vpnPillAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                val vpnText = when {
+                                    vpnConnected && vpnState.rotationRemainingSec > 0 -> {
+                                        val rm = vpnState.rotationRemainingSec / 60
+                                        val rs = vpnState.rotationRemainingSec % 60
+                                        "${vpnState.activeServer!!.countryCode} %02d:%02d".format(rm, rs)
+                                    }
+                                    vpnConnected -> vpnState.activeServer!!.countryCode
+                                    vpnConnecting -> "..."
+                                    else -> "VPN"
+                                }
+                                Text(
+                                    text = vpnText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = vpnPillAccent
+                                )
+                            }
+                        }
+                    }
+
+                    // Password Vault Quick Button (toggleable)
+                    if (appearanceConfig.showVaultButton) {
+                        IconButton(
+                            onClick = { viewModel.setOverlay(ActiveOverlay.PASSWORD_VAULT) },
+                            modifier = Modifier.size(if (uiTokens.isCompact) 36.dp else 40.dp).testTag("top_vault_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Key,
+                                contentDescription = stringResource(R.string.vault_button_cd),
+                                tint = if (isVaultUnlocked) ShieldEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+
+                    // Compact Blocked Ads Pill -> opens Live Network Inspector
+                    if (activeTab.url.isNotBlank() && settings.adBlockEnabled) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(uiTokens.chipCornerDp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clickable { viewModel.setOverlay(ActiveOverlay.NETWORK_INSPECTOR) }
+                                .testTag("blocked_count_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = "Open network inspector",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "${activeTab.blockedCount}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    // Direct 1-Tap Downloads Manager Button (toggleable)
+                    if (appearanceConfig.showDownloadsButton) {
+                        Box(
+                            modifier = Modifier.size(if (uiTokens.isCompact) 40.dp else 44.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    hasPublicStorageAccess = viewModel.hasPublicStorageAccess()
+                                    hasNotificationPermission = viewModel.hasNotificationPermission()
+                                    if (activeTab.url.startsWith("http")) {
+                                        webViewManager.scanPageForVideos(activeTab.id)
+                                    }
+                                    viewModel.openDownloadsManager(initialTab = 0)
+                                },
+                                modifier = Modifier.size(if (uiTokens.isCompact) 40.dp else 44.dp).testTag("top_downloads_button")
+                            ) {
+                                if (ongoingDownloads.isNotEmpty()) {
+                                    if (aggregateDownloadFraction >= 0f) {
+                                        CircularProgressIndicator(
+                                            progress = { aggregateDownloadFraction },
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.4.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.4.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Download,
+                                        contentDescription = stringResource(R.string.downloads_button_cd),
+                                        tint = if (downloadedMedia.isNotEmpty()) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(uiTokens.iconSizeDp)
+                                    )
+                                }
+                            }
+                            if (ongoingDownloads.isNotEmpty()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 2.dp)
+                                ) {
+                                    Text(
+                                        text = ongoingDownloads.size.coerceAtMost(99).toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                            } else if (downloadedMedia.isNotEmpty()) {
+                                Surface(
+                                    color = ShieldEmerald,
+                                    shape = CircleShape,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 2.dp)
+                                ) {
+                                    Text(
+                                        text = downloadedMedia.size.coerceAtMost(99).toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.Black,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inline Find-in-Page Bar
+                androidx.compose.animation.AnimatedVisibility(visible = findState.isOpen) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BasicTextField(
+                            value = findState.query,
+                            onValueChange = { q ->
+                                viewModel.updateFindQuery(q)
+                                webViewManager.findInPage(activeTab.id, q) { active, total ->
+                                    viewModel.updateFindResults(active, total)
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            decorationBox = { inner ->
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    if (findState.query.isEmpty()) {
+                                        Text(
+                                            text = "Find on page...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                            modifier = Modifier.weight(1f).testTag("find_in_page_input")
+                        )
+                        Text(
+                            text = "${findState.activeMatch}/${findState.totalMatches}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        IconButton(
+                            onClick = { webViewManager.findNext(activeTab.id, forward = false) },
+                            modifier = Modifier.size(36.dp).testTag("find_prev_button")
+                        ) {
+                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match", modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = { webViewManager.findNext(activeTab.id, forward = true) },
+                            modifier = Modifier.size(36.dp).testTag("find_next_button")
+                        ) {
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match", modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                webViewManager.clearFindMatches(activeTab.id)
+                                viewModel.closeFindInPage()
+                            },
+                            modifier = Modifier.size(36.dp).testTag("find_close_button")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close find bar", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                // Inline Gemini AI Webpage Translation Bar
+                TranslationBar(
+                    state = activeTabTranslationState,
+                    onSelectTargetLanguage = { langCode ->
+                        viewModel.setPreferredTranslateLanguage(langCode)
+                    },
+                    onTranslateNow = { langCode ->
+                        startInlinePageTranslation(langCode)
+                    },
+                    onToggleDisplayMode = { showTranslated ->
+                        webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated)
+                        viewModel.setTabTranslationDisplayMode(activeTab.id, showTranslated)
+                    },
+                    onClose = {
+                        webViewManager.setInlineTranslationDisplay(activeTab.id, showTranslated = false)
+                        viewModel.closeTranslationBar(activeTab.id)
+                    }
+                )
+
+                // Smart Google Sign-In OAuth Rejection Recovery Banner
+                if (WebViewTabManager.isGoogleSignInRejectedUrl(activeTab.url)) {
+                    Surface(
+                        color = WarningAmber.copy(alpha = 0.16f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("google_auth_recovery_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = WarningAmber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.google_auth_rejected_title),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            TextButton(
+                                onClick = { webViewManager.retryGoogleAuthInCompatMode(activeTab) },
+                                modifier = Modifier.testTag("google_auth_retry_button")
+                            ) {
+                                Text(stringResource(R.string.google_auth_retry_action))
+                            }
+                            val customTabToolbarColor = MaterialTheme.colorScheme.surface.toArgb()
+                            TextButton(
+                                onClick = {
+                                    val targetUrl = webViewManager.getBestFallbackAuthUrl(
+                                        activeTab.id,
+                                        activeTab.url
+                                    )
+                                    if (targetUrl.startsWith("https://", ignoreCase = true)) {
+                                        val customTabIntent = Intent(Intent.ACTION_VIEW, targetUrl.toUri()).apply {
+                                            val sessionExtras = Bundle().apply {
+                                                putBinder("android.support.customtabs.extra.SESSION", null)
+                                            }
+                                            putExtras(sessionExtras)
+                                            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", customTabToolbarColor)
+                                            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+                                        }
+                                        try {
+                                            context.startActivity(customTabIntent)
+                                        } catch (_: Exception) {
+                                            try {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, targetUrl.toUri()))
+                                            } catch (_: Exception) {
+                                                viewModel.showTransientBanner("No external browser available.")
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("google_auth_external_button")
+                            ) {
+                                Text(stringResource(R.string.google_auth_external_action))
+                            }
+                        }
+                    }
+                }
+
+                if (!dockedAtBottom) {
+                    if (activeTab.isLoading && activeTab.progress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { activeTab.progress / 100f },
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth().height(2.5.dp)
+                        )
+                    }
+                    renderAppsHub()
+                }
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (useWallpaperChrome) {
+            VeloWallpaperBackground(
+                appearanceConfig = appearanceConfig,
+                isPrivateMode = activeTab.isPrivate,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && vaultBackdropBlur > 0.5.dp) {
+                        Modifier.blur(vaultBackdropBlur)
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+            // --- TOP BAR (OR STATUS BAR SAFE SPACER WHEN SEARCH BAR IS AT BOTTOM) ---
+            if (!isInPipMode) {
+                if (!isBottomSearchBar) {
+                    renderOmniboxChrome(false)
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (useWallpaperChrome) Color.Transparent else chromeSurfaceColor)
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                    )
                 }
 
                 // --- OFFLINE CONNECTIVITY BANNER ---
@@ -1575,6 +1701,7 @@ fun BrowserMainScreen(
                         isOnline = isOnline,
                         isCloudSynced = isVaultUnlocked,
                         settings = settings,
+                        appearanceConfig = appearanceConfig,
                         shortcuts = shortcuts,
                         savedOfflineCount = readingList.count { it.isCachedLocally },
                         vaultCount = vaultCredentials.size,
@@ -1594,6 +1721,7 @@ fun BrowserMainScreen(
                         onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                         onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                         onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                        onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
                         onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                         onNavigateHome = { viewModel.navigateToHome(activeTab.id) },
                         modifier = Modifier.fillMaxSize()
@@ -1608,6 +1736,7 @@ fun BrowserMainScreen(
                             isOnline = isOnline,
                             isCloudSynced = isVaultUnlocked,
                             settings = settings,
+                            appearanceConfig = appearanceConfig,
                             shortcuts = shortcuts,
                             savedOfflineCount = readingList.count { it.isCachedLocally },
                             vaultCount = vaultCredentials.size,
@@ -1634,6 +1763,7 @@ fun BrowserMainScreen(
                             onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                            onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(primaryTab.id) },
                             modifier = Modifier.weight(splitRatio).fillMaxHeight()
@@ -1671,6 +1801,7 @@ fun BrowserMainScreen(
                             isOnline = isOnline,
                             isCloudSynced = isVaultUnlocked,
                             settings = settings,
+                            appearanceConfig = appearanceConfig,
                             shortcuts = shortcuts,
                             savedOfflineCount = readingList.count { it.isCachedLocally },
                             vaultCount = vaultCredentials.size,
@@ -1697,6 +1828,7 @@ fun BrowserMainScreen(
                             onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                            onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(secTab.id) },
                             modifier = Modifier.weight(1f - splitRatio).fillMaxHeight()
@@ -1713,6 +1845,7 @@ fun BrowserMainScreen(
                             isOnline = isOnline,
                             isCloudSynced = isVaultUnlocked,
                             settings = settings,
+                            appearanceConfig = appearanceConfig,
                             shortcuts = shortcuts,
                             savedOfflineCount = readingList.count { it.isCachedLocally },
                             vaultCount = vaultCredentials.size,
@@ -1739,6 +1872,7 @@ fun BrowserMainScreen(
                             onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                            onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(primaryTab.id) },
                             modifier = Modifier.weight(splitRatio).fillMaxWidth()
@@ -1789,6 +1923,7 @@ fun BrowserMainScreen(
                             isOnline = isOnline,
                             isCloudSynced = isVaultUnlocked,
                             settings = settings,
+                            appearanceConfig = appearanceConfig,
                             shortcuts = shortcuts,
                             savedOfflineCount = readingList.count { it.isCachedLocally },
                             vaultCount = vaultCredentials.size,
@@ -1815,6 +1950,7 @@ fun BrowserMainScreen(
                             onOpenNewPrivateTab = { viewModel.createNewTab(isPrivate = true) },
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                            onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(secTab.id) },
                             modifier = Modifier.weight(1f - splitRatio).fillMaxWidth()
@@ -1948,147 +2084,165 @@ fun BrowserMainScreen(
                 }
             }
 
-            // --- MINIMALIST BOTTOM POWER-USER TOOLBAR (HIDDEN IN PIP MODE) ---
+            // --- BOTTOM STACK: OPTIONAL BOTTOM SEARCH BAR + NAVIGATION TOOLBAR (HIDDEN IN PIP MODE) ---
             if (!isInPipMode) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 3.dp,
-                    modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isBottomSearchBar) Modifier.imePadding() else Modifier)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceEvenly
+                    if (isBottomSearchBar) {
+                        renderOmniboxChrome(true)
+                    }
+                    Surface(
+                        color = chromeSurfaceColor,
+                        tonalElevation = if (useWallpaperChrome) 0.dp else 3.dp,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        IconButton(
-                            onClick = {
-                                if (!webViewManager.goBack(activeTab.id) && activeTab.url.isNotBlank()) {
-                                    viewModel.navigateToHome(activeTab.id)
-                                }
-                            },
-                            enabled = activeTab.canGoBack || activeTab.url.isNotBlank(),
-                            modifier = Modifier.size(48.dp).testTag("nav_back_button")
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = stringResource(R.string.back_button_cd)
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { webViewManager.goForward(activeTab.id) },
-                            enabled = activeTab.canGoForward,
-                            modifier = Modifier.size(48.dp).testTag("nav_forward_button")
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowForward,
-                                contentDescription = stringResource(R.string.forward_button_cd)
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { viewModel.navigateToHome(activeTab.id) },
-                            modifier = Modifier.size(48.dp).testTag("nav_home_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Home,
-                                contentDescription = stringResource(R.string.home_button_cd)
-                            )
-                        }
-
-                        // Save Offline / Open Offline Reading
-                        IconButton(
-                            onClick = {
-                                if (activeTab.url.startsWith("http") && !activeTab.isShowingOfflineSnapshot) {
-                                    viewModel.saveCurrentPageForOffline(activeTab.url, activeTab.title)
-                                } else {
-                                    viewModel.setOverlay(ActiveOverlay.OFFLINE_READING)
-                                }
-                            },
-                            enabled = !isSavingOffline,
-                            modifier = Modifier.size(48.dp).testTag("nav_offline_button")
-                        ) {
-                            if (isSavingOffline) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(
-                                    imageVector = if (activeTab.url.startsWith("http")) Icons.Default.CloudDownload
-                                    else Icons.Default.OfflinePin,
-                                    contentDescription = stringResource(R.string.save_offline_cd),
-                                    tint = if (activeTab.url.startsWith("http")) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-
-                        // Tab Count Switcher Pill
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(48.dp)
-                                .clickable { viewModel.setOverlay(ActiveOverlay.TAB_SWITCHER) }
-                                .testTag("nav_tabs_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .border(
-                                        width = 1.8.dp,
-                                        color = if (activeTab.isPrivate) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurface,
-                                        shape = RoundedCornerShape(7.dp)
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = tabs.size.coerceAtMost(99).toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (activeTab.isPrivate) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-
-                        // Power Tools Hub (Split-Screen, Reader+TTS, Clipper, Inspector, Focus, PiP, Find)
-                        Box(
-                            modifier = Modifier.size(48.dp),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .height(uiTokens.bottomBarHeightDp)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceEvenly
                         ) {
                             IconButton(
-                                onClick = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
-                                modifier = Modifier.size(48.dp).testTag("nav_power_tools_button")
+                                onClick = {
+                                    if (!webViewManager.goBack(activeTab.id) && activeTab.url.isNotBlank()) {
+                                        viewModel.navigateToHome(activeTab.id)
+                                    }
+                                },
+                                enabled = activeTab.canGoBack || activeTab.url.isNotBlank(),
+                                modifier = Modifier.size(48.dp).testTag("nav_back_button")
                             ) {
                                 Icon(
-                                    Icons.Default.GridView,
-                                    contentDescription = stringResource(R.string.power_tools_cd),
-                                    tint = if (secondaryTab != null || focusState.isActive) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface
+                                    Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = stringResource(R.string.back_button_cd),
+                                    modifier = Modifier.size(uiTokens.iconSizeDp)
                                 )
                             }
-                            if (secondaryTab != null || focusState.isActive) {
+
+                            IconButton(
+                                onClick = { webViewManager.goForward(activeTab.id) },
+                                enabled = activeTab.canGoForward,
+                                modifier = Modifier.size(48.dp).testTag("nav_forward_button")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = stringResource(R.string.forward_button_cd),
+                                    modifier = Modifier.size(uiTokens.iconSizeDp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { viewModel.navigateToHome(activeTab.id) },
+                                modifier = Modifier.size(48.dp).testTag("nav_home_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Home,
+                                    contentDescription = stringResource(R.string.home_button_cd),
+                                    modifier = Modifier.size(uiTokens.iconSizeDp)
+                                )
+                            }
+
+                            // Save Offline / Open Offline Reading
+                            IconButton(
+                                onClick = {
+                                    if (activeTab.url.startsWith("http") && !activeTab.isShowingOfflineSnapshot) {
+                                        viewModel.saveCurrentPageForOffline(activeTab.url, activeTab.title)
+                                    } else {
+                                        viewModel.setOverlay(ActiveOverlay.OFFLINE_READING)
+                                    }
+                                },
+                                enabled = !isSavingOffline,
+                                modifier = Modifier.size(48.dp).testTag("nav_offline_button")
+                            ) {
+                                if (isSavingOffline) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(
+                                        imageVector = if (activeTab.url.startsWith("http")) Icons.Default.CloudDownload
+                                        else Icons.Default.OfflinePin,
+                                        contentDescription = stringResource(R.string.save_offline_cd),
+                                        tint = if (activeTab.url.startsWith("http")) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(uiTokens.iconSizeDp)
+                                    )
+                                }
+                            }
+
+                            // Tab Count Switcher Pill
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clickable { viewModel.setOverlay(ActiveOverlay.TAB_SWITCHER) }
+                                    .testTag("nav_tabs_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Box(
                                     modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 10.dp, end = 10.dp)
-                                        .size(7.dp)
-                                        .background(ShieldEmerald, CircleShape)
+                                        .size(26.dp)
+                                        .border(
+                                            width = 1.8.dp,
+                                            color = if (activeTab.isPrivate || uiTokens.uiStyle == BrowserUiStyle.OPERA_GAMING) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurface,
+                                            shape = RoundedCornerShape(
+                                                if (uiTokens.uiStyle == BrowserUiStyle.OPERA_GAMING) 3.dp else 7.dp
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = tabs.size.coerceAtMost(99).toString(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (activeTab.isPrivate || uiTokens.uiStyle == BrowserUiStyle.OPERA_GAMING) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+
+                            // Power Tools Hub
+                            Box(
+                                modifier = Modifier.size(48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                IconButton(
+                                    onClick = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
+                                    modifier = Modifier.size(48.dp).testTag("nav_power_tools_button")
+                                ) {
+                                    Icon(
+                                        Icons.Default.GridView,
+                                        contentDescription = stringResource(R.string.power_tools_cd),
+                                        tint = if (secondaryTab != null || focusState.isActive) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(uiTokens.iconSizeDp)
+                                    )
+                                }
+                                if (secondaryTab != null || focusState.isActive) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 10.dp, end = 10.dp)
+                                            .size(7.dp)
+                                            .background(ShieldEmerald, CircleShape)
+                                    )
+                                }
+                            }
+
+                            // Shield & Settings
+                            IconButton(
+                                onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
+                                modifier = Modifier.size(48.dp).testTag("nav_settings_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Tune,
+                                    contentDescription = stringResource(R.string.menu_button_cd),
+                                    modifier = Modifier.size(uiTokens.iconSizeDp)
                                 )
                             }
-                        }
-
-                        // Shield & Settings
-                        IconButton(
-                            onClick = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
-                            modifier = Modifier.size(48.dp).testTag("nav_settings_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Tune,
-                                contentDescription = stringResource(R.string.menu_button_cd)
-                            )
                         }
                     }
                 }
@@ -2287,6 +2441,7 @@ fun BrowserMainScreen(
                     if (article != null) {
                         ReaderModeSheet(
                             article = article,
+                            mediaCoordinator = viewModel.mediaCoordinator,
                             onDismiss = { viewModel.clearReaderArticle() }
                         )
                     } else {
@@ -2365,6 +2520,7 @@ fun BrowserMainScreen(
 
                 ActiveOverlay.SETTINGS_SHIELD -> SettingsAndShieldSheet(
                     settings = settings,
+                    appearanceConfig = appearanceConfig,
                     isVaultUnlocked = isVaultUnlocked,
                     keyFingerprint = unlockedFingerprint,
                     preferredTranslateLanguage = preferredTranslateLanguage,
@@ -2390,6 +2546,18 @@ fun BrowserMainScreen(
                     onSendTestNotification = { viewModel.sendTestSecurityNotification() },
                     onOpenVaultUnlock = { viewModel.setOverlay(ActiveOverlay.PASSWORD_VAULT) },
                     onLockVault = { viewModel.lockVault() },
+                    onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                    onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                )
+
+                ActiveOverlay.APPEARANCE_STUDIO -> AppearanceStudioSheet(
+                    appearanceConfig = appearanceConfig,
+                    themeMode = settings.themeMode,
+                    onSelectUiStyle = { viewModel.selectUiStyle(it) },
+                    onSetThemeMode = { viewModel.setThemeMode(it) },
+                    onUpdateConfig = { viewModel.updateAppearanceConfig(it) },
+                    onImportCustomWallpaper = { viewModel.importCustomWallpaper(it) },
+                    onResetDefaults = { viewModel.resetAppearanceToStyleDefaults() },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2461,6 +2629,7 @@ fun BrowserMainScreen(
 
                 ActiveOverlay.VIDEO_PLAYER -> VideoPlayerSheet(
                     request = videoPlayerRequest,
+                    mediaCoordinator = viewModel.mediaCoordinator,
                     downloadedMedia = downloadedMedia,
                     isInSystemPipMode = isInPipMode,
                     backgroundAudioActive = backgroundAudioActive,
@@ -2882,6 +3051,7 @@ fun BrowserMainScreen(
         if (activeFloatingPip != null && activeOverlay != ActiveOverlay.VIDEO_PLAYER) {
             FloatingPipPlayerOverlay(
                 request = activeFloatingPip,
+                mediaCoordinator = viewModel.mediaCoordinator,
                 isInSystemPipMode = isInPipMode,
                 pipCommandFlow = pipCommandFlow,
                 onPlaybackStateChanged = onUpdatePipPlaybackState,
@@ -3046,6 +3216,7 @@ private fun BrowserTabPane(
     isOnline: Boolean,
     isCloudSynced: Boolean,
     settings: com.example.browser.BrowserSettings,
+    appearanceConfig: BrowserAppearanceConfig = BrowserAppearanceConfig(),
     shortcuts: List<com.example.browser.ShortcutItem>,
     savedOfflineCount: Int,
     vaultCount: Int,
@@ -3062,6 +3233,7 @@ private fun BrowserTabPane(
     onOpenNewPrivateTab: () -> Unit,
     onOpenPowerTools: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAppearanceStudio: () -> Unit = {},
     onOpenFocusTimer: () -> Unit,
     onNavigateHome: () -> Unit,
     modifier: Modifier = Modifier
@@ -3160,6 +3332,7 @@ private fun BrowserTabPane(
                         isOnline = isOnline,
                         isCloudSynced = isCloudSynced,
                         settings = settings,
+                        appearanceConfig = appearanceConfig,
                         shortcuts = shortcuts,
                         savedOfflineCount = savedOfflineCount,
                         vaultCount = vaultCount,
@@ -3172,7 +3345,8 @@ private fun BrowserTabPane(
                         onOpenOfflineReading = onOpenOfflineReading,
                         onOpenNewPrivateTab = onOpenNewPrivateTab,
                         onOpenPowerTools = onOpenPowerTools,
-                        onOpenSettings = onOpenSettings
+                        onOpenSettings = onOpenSettings,
+                        onOpenAppearanceStudio = onOpenAppearanceStudio
                     )
                 }
 

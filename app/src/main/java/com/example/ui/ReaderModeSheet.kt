@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.browser.ReaderArticle
+import com.example.media.VeloMediaPlaybackCoordinator
 import com.example.system.ReaderTtsController
 
 private enum class ReaderPaperTheme(val label: String) {
@@ -68,10 +69,13 @@ private enum class ReaderPaperTheme(val label: String) {
 @Composable
 fun ReaderModeSheet(
     article: ReaderArticle,
+    mediaCoordinator: VeloMediaPlaybackCoordinator? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val ttsController = remember(context) { ReaderTtsController(context) }
+    val ttsController = remember(context, mediaCoordinator) {
+        ReaderTtsController(context, mediaCoordinator)
+    }
     val ttsState by ttsController.state.collectAsStateWithLifecycle()
 
     DisposableEffect(ttsController) {
