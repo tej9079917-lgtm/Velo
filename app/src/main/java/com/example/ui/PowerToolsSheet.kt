@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Splitscreen
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.Tune
@@ -84,6 +85,7 @@ fun PowerToolsSheet(
     isSecretVaultConfigured: Boolean,
     vpnConnected: Boolean = false,
     vpnActiveCountryCode: String? = null,
+    storageConnectedLabel: String? = null,
     onToggleSplitView: () -> Unit,
     onOpenReaderMode: () -> Unit,
     onOpenScratchpad: () -> Unit,
@@ -107,6 +109,7 @@ fun PowerToolsSheet(
     onReopenClosedTab: () -> Unit,
     onTranslatePage: () -> Unit,
     onOpenVpnProxy: () -> Unit,
+    onOpenStorageHub: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -152,6 +155,23 @@ fun PowerToolsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f)
         ) {
+            item {
+                val isConnected = !storageConnectedLabel.isNullOrBlank()
+                PowerToolCard(
+                    icon = Icons.Default.Storage,
+                    title = "Storage & Access Hub",
+                    subtitle = if (isConnected) {
+                        "Connected: $storageConnectedLabel • Files & permissions"
+                    } else {
+                        "Connect folders, gallery, studio & notifications"
+                    },
+                    badge = if (isConnected) "CONNECTED" else "STORAGE",
+                    accent = if (isConnected) ShieldEmerald else MaterialTheme.colorScheme.primary,
+                    enabled = true,
+                    onClick = onOpenStorageHub,
+                    tag = "tool_storage_hub"
+                )
+            }
             item {
                 PowerToolCard(
                     icon = Icons.Default.Public,

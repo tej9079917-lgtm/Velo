@@ -82,4 +82,13 @@
     <string name="storage_system_picker_action">Open with System File Picker</string>
     <string name="storage_mirror_downloads_title">Also mirror new downloads here</string>
     <string name="storage_mirror_downloads_subtitle">Keep a copy of every download inside your connected folder</string>
+    <string name="storage_hub_title">Velo Storage &amp; Access Hub</string>
+    <string name="storage_hub_subtitle">Internal storage folders, gallery media, notifications &amp; permissions</string>
+    <string name="storage_hub_tab_files">Storage &amp; Files</string>
+    <string name="storage_hub_tab_permissions">Permissions &amp; Access</string>
+    <string name="storage_hub_shortcut_label">Storage Hub</string>
+    <string name="storage_hub_open_system_permissions">Android App Permissions</string>
+    <string name="storage_hub_open_system_notifications">Notification Settings</string>
+    <string name="storage_hub_gallery_picker_action">Open Gallery Picker</string>
+    <string name="storage_hub_open_studio_action">UI &amp; Wallpaper Studio</string>
 </resources>

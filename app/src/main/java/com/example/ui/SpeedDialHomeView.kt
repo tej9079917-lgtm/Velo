@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -91,7 +92,8 @@ fun SpeedDialHomeView(
     onOpenNewPrivateTab: () -> Unit,
     onOpenPowerTools: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenAppearanceStudio: () -> Unit = {}
+    onOpenAppearanceStudio: () -> Unit = {},
+    onOpenStorageHub: () -> Unit = {}
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var isEditingShortcuts by remember { mutableStateOf(false) }
@@ -443,12 +445,24 @@ fun SpeedDialHomeView(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         QuickToolChip(
+                            icon = Icons.Default.Storage,
+                            label = stringResource(R.string.storage_hub_shortcut_label),
+                            surfaceAlpha = cardAlpha,
+                            onClick = onOpenStorageHub,
+                            modifier = Modifier.weight(1f).testTag("home_storage_hub_chip")
+                        )
+                        QuickToolChip(
                             icon = Icons.Default.Palette,
                             label = "UI Studio",
                             surfaceAlpha = cardAlpha,
                             onClick = onOpenAppearanceStudio,
                             modifier = Modifier.weight(1f).testTag("home_ui_studio_chip")
                         )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         QuickToolChip(
                             icon = Icons.Default.Shield,
                             label = "Power Hub",

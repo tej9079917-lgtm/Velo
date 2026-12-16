@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.app.Activity
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -23,6 +25,42 @@ class VeloNotificationManager(private val context: Context) {
         const val CHANNEL_SECURITY = "velo_security_alerts"
         const val CHANNEL_OFFLINE = "velo_offline_ready"
         const val CHANNEL_DOWNLOADS = "velo_downloads_complete"
+
+        fun openSystemNotificationSettings(context: Context): Result<Unit> {
+            return try {
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    }
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                    }
+                }
+                if (context !is Activity) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                Result.success(Unit)
+            } catch (_: Throwable) {
+                openSystemAppPermissionsSettings(context)
+            }
+        }
+
+        fun openSystemAppPermissionsSettings(context: Context): Result<Unit> {
+            return try {
+                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                    if (context !is Activity) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                }
+                context.startActivity(intent)
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
     }
 
     init {
@@ -73,7 +111,7 @@ class VeloNotificationManager(private val context: Context) {
     }
 
     fun hasNotificationPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val runtimeGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -81,6 +119,12 @@ class VeloNotificationManager(private val context: Context) {
         } else {
             true
         }
+        val systemEnabled = try {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        } catch (_: Throwable) {
+            true
+        }
+        return runtimeGranted && systemEnabled
     }
 
     /**

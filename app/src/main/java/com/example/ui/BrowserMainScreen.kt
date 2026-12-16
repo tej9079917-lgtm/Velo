@@ -248,6 +248,14 @@ fun BrowserMainScreen(
         }
     }
     val downloaderInitialTab by viewModel.downloaderInitialTab.collectAsStateWithLifecycle()
+    val storageHubInitialTab by viewModel.storageHubInitialTab.collectAsStateWithLifecycle()
+    val connectedStorageLabel = remember(deviceStorageState) {
+        if (deviceStorageState.status == com.example.media.StorageConnectionStatus.CONNECTED) {
+            deviceStorageState.rootLabel.ifBlank { "Internal Storage" }
+        } else {
+            null
+        }
+    }
     val videoPlayerRequest by viewModel.videoPlayerRequest.collectAsStateWithLifecycle()
     val floatingPipRequest by viewModel.floatingPipRequest.collectAsStateWithLifecycle()
     val imageViewerRequest by viewModel.imageViewerRequest.collectAsStateWithLifecycle()
@@ -498,10 +506,10 @@ fun BrowserMainScreen(
                     uriString = uri.toString(),
                     mimeType = null
                 ),
-                returnTo = if (activeOverlay == ActiveOverlay.VIDEO_DOWNLOADER) {
-                    ActiveOverlay.VIDEO_DOWNLOADER
-                } else {
-                    ActiveOverlay.NONE
+                returnTo = when (activeOverlay) {
+                    ActiveOverlay.VIDEO_DOWNLOADER -> ActiveOverlay.VIDEO_DOWNLOADER
+                    ActiveOverlay.STORAGE_HUB -> ActiveOverlay.STORAGE_HUB
+                    else -> ActiveOverlay.NONE
                 }
             )
         }
@@ -1874,6 +1882,7 @@ fun BrowserMainScreen(
                         onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                         onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
                         onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                        onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                         onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                         onNavigateHome = { viewModel.navigateToHome(activeTab.id) },
                         modifier = Modifier.fillMaxSize()
@@ -1916,6 +1925,7 @@ fun BrowserMainScreen(
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
                             onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                            onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(primaryTab.id) },
                             modifier = Modifier.weight(splitRatio).fillMaxHeight()
@@ -1981,6 +1991,7 @@ fun BrowserMainScreen(
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
                             onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                            onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(secTab.id) },
                             modifier = Modifier.weight(1f - splitRatio).fillMaxHeight()
@@ -2025,6 +2036,7 @@ fun BrowserMainScreen(
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
                             onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                            onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(primaryTab.id) },
                             modifier = Modifier.weight(splitRatio).fillMaxWidth()
@@ -2103,6 +2115,7 @@ fun BrowserMainScreen(
                             onOpenPowerTools = { viewModel.setOverlay(ActiveOverlay.POWER_TOOLS) },
                             onOpenSettings = { viewModel.setOverlay(ActiveOverlay.SETTINGS_SHIELD) },
                             onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                            onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                             onOpenFocusTimer = { viewModel.setOverlay(ActiveOverlay.FOCUS_TIMER) },
                             onNavigateHome = { viewModel.navigateToHome(secTab.id) },
                             modifier = Modifier.weight(1f - splitRatio).fillMaxWidth()
@@ -2477,6 +2490,7 @@ fun BrowserMainScreen(
                     isSecretVaultConfigured = secretVaultConfig != null,
                     vpnConnected = vpnState.status == VpnConnectionStatus.CONNECTED && vpnState.activeServer != null,
                     vpnActiveCountryCode = vpnState.activeServer?.countryCode,
+                    storageConnectedLabel = connectedStorageLabel,
                     onToggleSplitView = { viewModel.toggleSplitView() },
                     onOpenReaderMode = {
                         webViewManager.extractReadableArticle(
@@ -2573,6 +2587,7 @@ fun BrowserMainScreen(
                         startInlinePageTranslation(preferredTranslateLanguage)
                     },
                     onOpenVpnProxy = { viewModel.setOverlay(ActiveOverlay.VPN_PROXY) },
+                    onOpenStorageHub = { viewModel.openStorageHub(initialTab = 0) },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2702,6 +2717,8 @@ fun BrowserMainScreen(
                     onOpenVaultUnlock = { viewModel.setOverlay(ActiveOverlay.PASSWORD_VAULT) },
                     onLockVault = { viewModel.lockVault() },
                     onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                    storageConnectedLabel = connectedStorageLabel,
+                    onOpenStorageHub = { tab -> viewModel.openStorageHub(initialTab = tab) },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2714,6 +2731,57 @@ fun BrowserMainScreen(
                     onImportCustomWallpaper = { viewModel.importCustomWallpaper(it) },
                     onResetDefaults = { viewModel.resetAppearanceToStyleDefaults() },
                     onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
+                    onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                )
+
+                ActiveOverlay.STORAGE_HUB -> StoragePermissionsHubSheet(
+                    initialTab = storageHubInitialTab,
+                    deviceStorageState = deviceStorageState,
+                    textFilePreview = textFilePreview,
+                    hasPublicDownloadsReady = hasPublicStorageAccess,
+                    notificationsEnabledInApp = settings.notificationsEnabled,
+                    onSetNotificationsEnabled = { viewModel.setNotificationsEnabled(it) },
+                    onSendTestNotification = { viewModel.sendTestSecurityNotification() },
+                    onConnectStorageFolder = {
+                        try {
+                            viewModel.markAwaitingSystemPicker()
+                            connectFolderTreeLauncher.launch(null)
+                        } catch (_: Throwable) {
+                            viewModel.clearAwaitingSystemPicker()
+                            viewModel.showTransientBanner("No folder connector available on this device. Use System Picker instead.")
+                        }
+                    },
+                    onDisconnectStorageFolder = { viewModel.disconnectStorageFolder() },
+                    onRefreshStorageFolder = { viewModel.refreshConnectedStorageFolder() },
+                    onToggleMirrorDownloads = { enabled -> viewModel.setMirrorDownloadsToConnectedFolder(enabled) },
+                    onNavigateStorageBreadcrumb = { idx -> viewModel.navigateStorageBreadcrumb(idx) },
+                    onOpenStorageEntry = { entry ->
+                        viewModel.openStorageEntry(entry, returnTo = ActiveOverlay.STORAGE_HUB)
+                    },
+                    onShareStorageEntry = { entry -> viewModel.shareStorageEntry(entry, context) },
+                    onHideStorageEntryInVault = { entry -> viewModel.hideStorageEntryInVault(entry) },
+                    onDeleteStorageEntry = { entry -> viewModel.deleteStorageEntry(entry) },
+                    onCloseTextPreview = { viewModel.closeTextFilePreview() },
+                    onBrowseSystemFilePicker = {
+                        try {
+                            viewModel.markAwaitingSystemPicker()
+                            localStorageFileLauncher.launch(arrayOf("*/*"))
+                        } catch (_: Throwable) {
+                            viewModel.clearAwaitingSystemPicker()
+                            viewModel.showTransientBanner("Unable to launch device file picker.")
+                        }
+                    },
+                    onOpenGalleryUri = { uri ->
+                        viewModel.clearAwaitingSystemPicker()
+                        viewModel.openExternalFile(
+                            request = ExternalOpenRequest(uriString = uri.toString(), mimeType = null),
+                            returnTo = ActiveOverlay.STORAGE_HUB
+                        )
+                    },
+                    onOpenAppearanceStudio = { viewModel.setOverlay(ActiveOverlay.APPEARANCE_STUDIO) },
+                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder(context) },
+                    onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
+                    onShowNotice = { msg -> viewModel.showTransientBanner(msg) },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -3433,6 +3501,7 @@ private fun BrowserTabPane(
     onOpenPowerTools: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAppearanceStudio: () -> Unit = {},
+    onOpenStorageHub: () -> Unit = {},
     onOpenFocusTimer: () -> Unit,
     onNavigateHome: () -> Unit,
     modifier: Modifier = Modifier
@@ -3545,7 +3614,8 @@ private fun BrowserTabPane(
                         onOpenNewPrivateTab = onOpenNewPrivateTab,
                         onOpenPowerTools = onOpenPowerTools,
                         onOpenSettings = onOpenSettings,
-                        onOpenAppearanceStudio = onOpenAppearanceStudio
+                        onOpenAppearanceStudio = onOpenAppearanceStudio,
+                        onOpenStorageHub = onOpenStorageHub
                     )
                 }
 

@@ -346,9 +346,20 @@ class BrowserViewModel(
     private val _downloaderInitialTab = MutableStateFlow(0)
     val downloaderInitialTab: StateFlow<Int> = _downloaderInitialTab.asStateFlow()
 
+    private val _storageHubInitialTab = MutableStateFlow(0)
+    val storageHubInitialTab: StateFlow<Int> = _storageHubInitialTab.asStateFlow()
+
     fun openDownloadsManager(initialTab: Int = 0) {
         _downloaderInitialTab.value = initialTab.coerceIn(0, 2)
         _activeOverlay.value = ActiveOverlay.VIDEO_DOWNLOADER
+    }
+
+    fun openStorageHub(initialTab: Int = 0) {
+        _storageHubInitialTab.value = initialTab.coerceIn(0, 1)
+        _activeOverlay.value = ActiveOverlay.STORAGE_HUB
+        if (_deviceStorageState.value.status == StorageConnectionStatus.CONNECTED) {
+            refreshConnectedStorageFolder()
+        }
     }
 
     fun hasPublicStorageAccess(): Boolean = VideoDownloadEngine.hasPublicDownloadsAccess(appContext)
@@ -557,7 +568,10 @@ class BrowserViewModel(
         }
     }
 
-    fun openStorageEntry(entry: DeviceStorageEntry) {
+    fun openStorageEntry(
+        entry: DeviceStorageEntry,
+        returnTo: ActiveOverlay = ActiveOverlay.VIDEO_DOWNLOADER
+    ) {
         if (entry.isDirectory) {
             openStorageDirectory(entry)
             return
@@ -568,7 +582,7 @@ class BrowserViewModel(
                 mimeType = entry.mimeType.ifBlank { null },
                 displayNameHint = entry.displayName
             ),
-            returnTo = ActiveOverlay.VIDEO_DOWNLOADER
+            returnTo = returnTo
         )
     }
 

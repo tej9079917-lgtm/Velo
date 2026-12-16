@@ -32,13 +32,16 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.EnhancedEncryption
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Https
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -100,6 +103,8 @@ fun SettingsAndShieldSheet(
     onOpenVaultUnlock: () -> Unit,
     onLockVault: () -> Unit,
     onOpenAppearanceStudio: () -> Unit = {},
+    storageConnectedLabel: String? = null,
+    onOpenStorageHub: (initialTab: Int) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -398,13 +403,19 @@ fun SettingsAndShieldSheet(
                 FilledTonalButton(
                     onClick = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            try {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } catch (_: Throwable) {
+                                VeloNotificationManager.openSystemNotificationSettings(context)
+                            }
+                        } else if (!hasNotificationPermission) {
+                            VeloNotificationManager.openSystemNotificationSettings(context)
                         } else {
                             onSendTestNotification()
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().testTag("test_notification_button")
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("test_notification_button")
                 ) {
                     Icon(Icons.Default.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -415,6 +426,68 @@ fun SettingsAndShieldSheet(
                             "Send Test Security Alert"
                         }
                     )
+                }
+
+                OutlinedButton(
+                    onClick = { VeloNotificationManager.openSystemNotificationSettings(context) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_open_android_notifications_button")
+                ) {
+                    Text(stringResource(R.string.storage_hub_open_system_notifications))
+                }
+            }
+
+            // 5b. Storage, Files, Gallery & Android Permissions Hub
+            SettingsCard(title = "STORAGE, GALLERY & PERMISSIONS HUB") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Storage,
+                        contentDescription = null,
+                        tint = if (!storageConnectedLabel.isNullOrBlank()) ShieldEmerald else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (!storageConnectedLabel.isNullOrBlank()) {
+                                "Connected: $storageConnectedLabel"
+                            } else {
+                                "Internal Storage, Gallery & Permissions"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Browse internal folders, pick gallery media, and manage Notifications & Microphone access",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { onOpenStorageHub(0) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("settings_open_storage_hub_button")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Storage Hub")
+                    }
+                    OutlinedButton(
+                        onClick = { onOpenStorageHub(1) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("settings_open_permissions_hub_button")
+                    ) {
+                        Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Permissions")
+                    }
                 }
             }
 
