@@ -281,44 +281,74 @@ function encryptFileToVault(sourcePath, vaultDir, masterKey) {
   };
 }
 
+function readExactSync(fd, targetBuf) {
+  let total = 0;
+  while (total < targetBuf.length) {
+    const n = fs.readSync(fd, targetBuf, total, targetBuf.length - total, null);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total;
+}
+
 function decryptVaultFileToPath(vaultDir, encryptedFileName, ivBase64, destPath, masterKey) {
   const safeName = path.basename(encryptedFileName);
-  const srcPath = path.join(vaultDir, safeName);
-  if (!fs.existsSync(srcPath)) {
+  const resolvedVaultDir = path.resolve(vaultDir);
+  const srcPath = path.resolve(resolvedVaultDir, safeName);
+  if (!srcPath.startsWith(resolvedVaultDir + path.sep) || !fs.existsSync(srcPath)) {
     throw new Error('Encrypted vault file not found.');
   }
   const baseIv = Buffer.from(ivBase64, 'base64');
-  const fileData = fs.readFileSync(srcPath);
-  if (fileData.length < 4 || !fileData.subarray(0, 4).equals(VAULT_MAGIC)) {
-    throw new Error('Invalid vault file header.');
-  }
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
+  const inFd = fs.openSync(srcPath, 'r');
   const outFd = fs.openSync(destPath, 'w');
-  let offset = 4;
   let chunkIdx = 0;
+  let totalWritten = 0;
   try {
-    while (offset + 4 <= fileData.length) {
-      const encLen = fileData.readUInt32BE(offset);
-      offset += 4;
-      if (encLen < GCM_TAG_BYTES || offset + encLen > fileData.length) {
-        throw new Error('Corrupted encrypted chunk.');
+    const magicBuf = Buffer.alloc(VAULT_MAGIC.length);
+    if (readExactSync(inFd, magicBuf) !== VAULT_MAGIC.length || !magicBuf.equals(VAULT_MAGIC)) {
+      throw new Error('Invalid vault file header.');
+    }
+
+    const lenBuf = Buffer.alloc(4);
+    const maxChunkPayload = VAULT_CHUNK_SIZE + GCM_TAG_BYTES + 64;
+    while (true) {
+      const lenRead = readExactSync(inFd, lenBuf);
+      if (lenRead === 0) break;
+      if (lenRead !== 4) {
+        throw new Error('Truncated encrypted chunk length.');
       }
-      const chunkPayload = fileData.subarray(offset, offset + encLen);
-      offset += encLen;
+      const encLen = lenBuf.readUInt32BE(0);
+      if (encLen < GCM_TAG_BYTES || encLen > maxChunkPayload) {
+        throw new Error('Corrupted encrypted chunk size.');
+      }
+      const chunkPayload = Buffer.allocUnsafe(encLen);
+      if (readExactSync(inFd, chunkPayload) !== encLen) {
+        throw new Error('Corrupted or truncated encrypted chunk.');
+      }
       const encBytes = chunkPayload.subarray(0, encLen - GCM_TAG_BYTES);
       const tag = chunkPayload.subarray(encLen - GCM_TAG_BYTES);
       const chunkIv = deriveChunkIv(baseIv, chunkIdx++);
       const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, chunkIv);
       decipher.setAuthTag(tag);
       const plain = Buffer.concat([decipher.update(encBytes), decipher.final()]);
-      fs.writeSync(outFd, plain);
+      if (plain.length > 0) {
+        fs.writeSync(outFd, plain);
+        totalWritten += plain.length;
+      }
+    }
+    if (totalWritten === 0) {
+      throw new Error('Decrypted vault file is empty.');
     }
     fs.fsyncSync(outFd);
   } catch (err) {
+    try { fs.closeSync(inFd); } catch {}
     try { fs.closeSync(outFd); } catch {}
     try { fs.unlinkSync(destPath); } catch {}
     throw err;
   }
+  fs.closeSync(inFd);
   fs.closeSync(outFd);
   return destPath;
 }

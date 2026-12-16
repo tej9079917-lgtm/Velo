@@ -226,6 +226,20 @@
     node.classList.remove('hidden');
   }
 
+  let returnToSecretVaultOnViewerClose = false;
+
+  function pauseActiveWebviewMedia() {
+    for (const t of state.tabs) {
+      if (t.webview && typeof t.webview.executeJavaScript === 'function') {
+        try {
+          t.webview.executeJavaScript(
+            'document.querySelectorAll("video,audio").forEach(m=>{try{if(!m.paused)m.pause();}catch(e){}});'
+          ).catch(() => {});
+        } catch {}
+      }
+    }
+  }
+
   function closeModal(id) {
     const node = $(id);
     if (!node) return;
@@ -250,7 +264,12 @@
       browserTools.stopReaderTts();
     }
     if (id === 'modal-secret-vault') {
+      returnToSecretVaultOnViewerClose = false;
       velo.setContentProtection(false).catch(() => {});
+    }
+    if (returnToSecretVaultOnViewerClose && (id === 'modal-player' || id === 'modal-image' || id === 'modal-pdf')) {
+      returnToSecretVaultOnViewerClose = false;
+      openModal('modal-secret-vault');
     }
   }
 
@@ -1571,15 +1590,251 @@
     }
   }
 
+  let pwAuditReport = null;
+  let pwAuditFilter = 'issues';
+  let pwAuditHibpBusy = false;
+  let pwEditingEntryId = null;
+
+  function setHelloScannerState(scanState, titleText, subText) {
+    const helloBtn = $('btn-pw-hello-unlock');
+    const titleEl = $('pw-hello-btn-title');
+    const subEl = $('pw-hello-btn-sub');
+    if (helloBtn) {
+      helloBtn.setAttribute('data-scan-state', scanState || 'idle');
+    }
+    if (titleEl && titleText) titleEl.textContent = titleText;
+    if (subEl && subText) subEl.textContent = subText;
+  }
+
+  function resetPasswordFormEditMode() {
+    pwEditingEntryId = null;
+    const banner = $('pw-editing-banner');
+    if (banner) banner.classList.add('hidden');
+    const submitBtn = $('btn-pw-save-submit');
+    if (submitBtn) submitBtn.textContent = 'Encrypt & Save';
+  }
+
+  async function beginFixCredentialInForm(entryOrFinding) {
+    if (!entryOrFinding || !entryOrFinding.id) return;
+    pwEditingEntryId = entryOrFinding.id;
+    let strongPassword = '';
+    try {
+      const gen = await velo.pwGenerate({
+        mode: 'random',
+        length: 20,
+        upper: true,
+        lower: true,
+        digits: true,
+        symbols: true,
+        excludeAmbiguous: true
+      });
+      strongPassword = gen && gen.value ? gen.value : '';
+    } catch {}
+    $('pw-site-name').value = entryOrFinding.siteName || '';
+    $('pw-site-url').value = entryOrFinding.siteUrl || '';
+    $('pw-username').value = entryOrFinding.username || '';
+    $('pw-secret').value = strongPassword;
+    $('pw-secret').type = 'text';
+    const banner = $('pw-editing-banner');
+    const bannerText = $('pw-editing-banner-text');
+    if (banner && bannerText) {
+      bannerText.textContent = `Replacing password for ${entryOrFinding.siteName || entryOrFinding.username} — click Update Password to encrypt & save.`;
+      banner.classList.remove('hidden');
+    }
+    const submitBtn = $('btn-pw-save-submit');
+    if (submitBtn) submitBtn.textContent = 'Update Password';
+    $('pw-add-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    $('pw-secret')?.focus();
+  }
+
+  function renderPasswordSecurityAudit(report) {
+    pwAuditReport = report;
+    const card = $('pw-audit-card');
+    if (!card || !report) return;
+
+    const tone = report.totalCount === 0
+      ? 'idle'
+      : (report.overallScore >= 80 && report.compromisedCount === 0
+        ? 'good'
+        : (report.overallScore >= 55 && report.compromisedCount === 0 ? 'warn' : 'bad'));
+
+    card.classList.toggle('audit-risk-high', tone === 'bad');
+    card.classList.toggle('audit-risk-good', tone === 'good');
+
+    const miniScore = $('pw-audit-mini-score');
+    if (miniScore) {
+      miniScore.textContent = report.totalCount === 0 ? '--' : String(report.overallScore);
+      miniScore.setAttribute('data-tone', tone);
+    }
+
+    const ratingPill = $('pw-audit-rating-pill');
+    if (ratingPill) {
+      ratingPill.textContent = report.ratingLabel || 'Ready';
+      ratingPill.setAttribute('data-tone', tone);
+    }
+
+    const summaryEl = $('pw-audit-summary-text');
+    if (summaryEl) {
+      if (report.totalCount === 0) {
+        summaryEl.textContent = 'Add logins to run strength, reuse, and breach checks.';
+      } else if (report.issueCount === 0) {
+        summaryEl.textContent = `All ${report.totalCount} saved logins are strong and unique.`;
+      } else {
+        const parts = [];
+        if (report.compromisedCount > 0) parts.push(`${report.compromisedCount} compromised`);
+        if (report.reusedCount > 0) parts.push(`${report.reusedCount} reused`);
+        if (report.weakCount > 0) parts.push(`${report.weakCount} weak`);
+        summaryEl.textContent = parts.join(' • ');
+      }
+    }
+
+    // Ring gauge (circumference = 2 * PI * 35 = 219.91)
+    const circ = 219.91;
+    const pct = report.totalCount === 0 ? 0 : Math.max(0, Math.min(100, report.overallScore)) / 100;
+    const arcEl = $('pw-audit-ring-arc');
+    if (arcEl) {
+      arcEl.style.strokeDashoffset = String(circ * (1 - pct));
+      arcEl.style.stroke = tone === 'good' ? '#10b981' : (tone === 'warn' ? '#f59e0b' : (tone === 'bad' ? '#f43f5e' : '#38bdf8'));
+    }
+    const ringScoreEl = $('pw-audit-ring-score');
+    if (ringScoreEl) {
+      ringScoreEl.textContent = report.totalCount === 0 ? '--' : String(report.overallScore);
+      ringScoreEl.style.color = tone === 'good' ? '#10b981' : (tone === 'warn' ? '#f59e0b' : (tone === 'bad' ? '#f43f5e' : 'var(--accent)'));
+    }
+
+    const denom = Math.max(1, report.strongCount + report.fairCount + report.weakCount);
+    const barStrong = $('pw-audit-bar-strong');
+    const barFair = $('pw-audit-bar-fair');
+    const barWeak = $('pw-audit-bar-weak');
+    if (barStrong) barStrong.style.width = `${(report.strongCount / denom) * 100}%`;
+    if (barFair) barFair.style.width = `${(report.fairCount / denom) * 100}%`;
+    if (barWeak) barWeak.style.width = `${(report.weakCount / denom) * 100}%`;
+
+    if ($('pw-audit-cnt-strong')) $('pw-audit-cnt-strong').textContent = String(report.strongCount);
+    if ($('pw-audit-cnt-fair')) $('pw-audit-cnt-fair').textContent = String(report.fairCount);
+    if ($('pw-audit-cnt-weak')) $('pw-audit-cnt-weak').textContent = String(report.weakCount);
+    if ($('pw-audit-cnt-compromised')) $('pw-audit-cnt-compromised').textContent = String(report.compromisedCount);
+    if ($('pw-audit-cnt-reused')) $('pw-audit-cnt-reused').textContent = String(report.reusedCount);
+    if ($('pw-audit-cnt-weak-tile')) $('pw-audit-cnt-weak-tile').textContent = String(report.weakCount);
+
+    $('pw-metric-compromised')?.setAttribute('data-tone', report.compromisedCount > 0 ? 'bad' : 'good');
+    $('pw-metric-reused')?.setAttribute('data-tone', report.reusedCount > 0 ? 'warn' : 'good');
+    $('pw-metric-weak')?.setAttribute('data-tone', report.weakCount > 0 ? 'bad' : 'good');
+
+    const strongCleanCount = (report.findings || []).filter((f) => f.tier === 'strong' && !f.hasIssue).length;
+    const filterCounts = {
+      issues: report.issueCount,
+      compromised: report.compromisedCount,
+      reused: report.reusedCount,
+      weak: report.weakCount,
+      strong: strongCleanCount
+    };
+    const filterLabels = {
+      issues: 'All Issues',
+      compromised: 'Compromised',
+      reused: 'Reused',
+      weak: 'Weak',
+      strong: 'Strong'
+    };
+    document.querySelectorAll('#pw-audit-filters .filter-chip').forEach((btn) => {
+      const key = btn.getAttribute('data-audit-filter');
+      btn.classList.toggle('active', key === pwAuditFilter);
+      if (filterLabels[key]) {
+        btn.textContent = `${filterLabels[key]} (${filterCounts[key] || 0})`;
+      }
+    });
+
+    const hibpBtn = $('btn-pw-audit-hibp');
+    if (hibpBtn && !pwAuditHibpBusy) {
+      hibpBtn.textContent = report.hibpChecked ? 'Recheck Live Breaches' : 'Check Live Breaches';
+      hibpBtn.disabled = report.totalCount === 0;
+    }
+
+    const findingsList = $('pw-audit-findings');
+    if (!findingsList) return;
+    clearChildren(findingsList);
+
+    const allFindings = report.findings || [];
+    const filtered = allFindings.filter((f) => {
+      if (pwAuditFilter === 'issues') return f.hasIssue;
+      if (pwAuditFilter === 'compromised') return f.isCompromised;
+      if (pwAuditFilter === 'reused') return f.isReused;
+      if (pwAuditFilter === 'weak') return f.isWeak;
+      if (pwAuditFilter === 'strong') return f.tier === 'strong' && !f.hasIssue;
+      return true;
+    });
+
+    if (!filtered.length) {
+      findingsList.appendChild(el('div', {
+        className: 'empty-state',
+        text: pwAuditFilter === 'strong'
+          ? 'No strong unique logins in this view yet.'
+          : 'No issues detected in this category.'
+      }));
+      return;
+    }
+
+    for (const f of filtered) {
+      const fTone = f.isCompromised || f.isWeak ? 'bad' : (f.isReused ? 'warn' : 'good');
+      const pills = (f.reasons || []).map((reason) => {
+        const cls = reason.startsWith('Exposed') || reason.startsWith('Common')
+          ? 'pw-risk-pill risk-bad'
+          : (reason.startsWith('Reused') ? 'pw-risk-pill risk-warn' : 'pw-risk-pill');
+        return el('span', { className: cls, text: reason });
+      });
+      if (!pills.length) {
+        pills.push(el('span', { className: 'pw-risk-pill risk-good', text: `Strong • ${Math.round(f.entropyBits)} bits entropy` }));
+      }
+
+      const infoChildren = [
+        el('div', { className: 'list-card-title', text: f.siteName || f.siteUrl || 'Saved Login' }),
+        el('div', { className: 'list-card-sub', text: `${f.username} • Strength ${f.strengthScore}/100` }),
+        el('div', { className: 'pw-audit-reason-row' }, pills)
+      ];
+      if (Array.isArray(f.reusedWithSites) && f.reusedWithSites.length) {
+        infoChildren.push(el('div', {
+          className: 'list-card-sub',
+          style: 'color:#fbbf24; margin-top:4px;',
+          text: `Shared with: ${f.reusedWithSites.join(', ')}`
+        }));
+      }
+
+      const cardChildren = [el('div', { className: 'list-card-info' }, infoChildren)];
+      if (f.hasIssue) {
+        cardChildren.push(el('button', {
+          className: 'primary-btn',
+          text: 'Fix Password',
+          onClick: () => beginFixCredentialInForm(f)
+        }));
+      }
+
+      const row = el('div', { className: 'pw-audit-finding-card' }, cardChildren);
+      row.setAttribute('data-tone', fTone);
+      findingsList.appendChild(row);
+    }
+  }
+
+  async function refreshPasswordSecurityAudit() {
+    try {
+      const report = await velo.pwAudit();
+      renderPasswordSecurityAudit(report);
+      return report;
+    } catch {
+      return null;
+    }
+  }
+
   async function triggerWindowsHelloUnlock(isAutoPrompt) {
     if (pwHelloBusy) return;
     const helloBtn = $('btn-pw-hello-unlock');
     const hintEl = $('pw-hello-auth-hint');
     pwHelloBusy = true;
-    if (helloBtn) {
-      helloBtn.disabled = true;
-      helloBtn.textContent = 'Waiting for Windows Hello...';
-    }
+    if (helloBtn) helloBtn.disabled = true;
+    setHelloScannerState(
+      'scanning',
+      'Scanning with Windows Hello…',
+      'Waiting for Fingerprint, Face, or Windows PIN verification'
+    );
     if (hintEl) {
       hintEl.classList.remove('hidden');
       hintEl.textContent = 'Complete Windows Hello verification, or cancel to use your Master Passphrase.';
@@ -1587,21 +1842,28 @@
     try {
       const res = await velo.pwBioUnlock();
       if (res && res.ok) {
+        setHelloScannerState('verified', 'Identity Verified', 'Decrypting 3-Layer Password Vault…');
         toast(`Vault unlocked with Windows Hello (${res.keyFingerprint})`);
+        await new Promise((r) => setTimeout(r, 170));
         await openPasswordVaultModal({ skipAutoHello: true, animateReveal: true });
       } else if (res && !res.canceled && res.error) {
+        setHelloScannerState('error', 'Verification Failed — Tap to Retry', res.error);
         if (hintEl) {
           hintEl.classList.remove('hidden');
           hintEl.textContent = res.error;
         }
         if (!isAutoPrompt) toast(res.error);
-      } else if (hintEl) {
-        hintEl.classList.remove('hidden');
-        hintEl.textContent = 'Windows Hello dismissed. Enter your Master Passphrase or click above to retry.';
-        const masterInput = $('pw-master-input');
-        if (masterInput) masterInput.focus();
+      } else {
+        setHelloScannerState('error', 'Windows Hello Dismissed', 'Click the scanner pulse to try again or enter your passphrase');
+        if (hintEl) {
+          hintEl.classList.remove('hidden');
+          hintEl.textContent = 'Windows Hello dismissed. Enter your Master Passphrase or click above to retry.';
+          const masterInput = $('pw-master-input');
+          if (masterInput) masterInput.focus();
+        }
       }
     } catch (err) {
+      setHelloScannerState('error', 'Windows Hello Unavailable', 'Enter your Master Passphrase or click to retry');
       if (hintEl) {
         hintEl.classList.remove('hidden');
         hintEl.textContent = err.message || 'Windows Hello failed. Use your Master Passphrase.';
@@ -1610,7 +1872,13 @@
       pwHelloBusy = false;
       if (helloBtn) {
         helloBtn.disabled = false;
-        helloBtn.textContent = 'Unlock with Windows Hello (Fingerprint / Face / PIN)';
+        if (helloBtn.getAttribute('data-scan-state') === 'scanning') {
+          setHelloScannerState(
+            'idle',
+            'Unlock with Windows Hello',
+            'Fingerprint, Face, or Windows PIN ready — click to scan'
+          );
+        }
       }
     }
   }
@@ -1671,11 +1939,19 @@
         $('pw-auth-desc').textContent = `Key Fingerprint: ${status.keyFingerprint} • Screen capture protection active.`;
         $('pw-master-confirm').classList.add('hidden');
         if (genMasterBtn) genMasterBtn.classList.add('hidden');
-        if (helloBtn) helloBtn.classList.toggle('hidden', !status.windowsHelloEnabled);
+        if (helloBtn) {
+          helloBtn.classList.toggle('hidden', !status.windowsHelloEnabled);
+          setHelloScannerState(
+            'idle',
+            'Unlock with Windows Hello',
+            'Fingerprint, Face, or Windows PIN ready — click to scan'
+          );
+        }
         $('pw-auth-submit').textContent = 'Unlock Vault';
       }
     } else {
       pendingWindowsHelloReauth = false;
+      resetPasswordFormEditMode();
       if (inactivityBanner) inactivityBanner.classList.add('hidden');
       if (options.animateReveal) {
         unlockedView.classList.remove('vault-view-reveal');
@@ -1713,7 +1989,15 @@
     for (const timer of revealTimers.values()) clearTimeout(timer);
     revealTimers.clear();
 
-    const entries = await velo.pwList();
+    const [entries, auditReport] = await Promise.all([
+      velo.pwList(),
+      refreshPasswordSecurityAudit()
+    ]);
+    const findingById = new Map();
+    if (auditReport && Array.isArray(auditReport.findings)) {
+      for (const f of auditReport.findings) findingById.set(f.id, f);
+    }
+
     if (!entries.length) {
       list.appendChild(el('div', { className: 'empty-state', text: 'No saved logins yet. Add your first encrypted credential above.' }));
       return;
@@ -1722,6 +2006,7 @@
     for (const item of entries) {
       const secretSpan = el('span', { text: '••••••••••••' });
       let revealed = false;
+      const finding = findingById.get(item.id) || null;
 
       const toggleBtn = el('button', {
         className: 'small-btn',
@@ -1746,33 +2031,72 @@
         }
       });
 
-      list.appendChild(el('div', { className: 'list-card' }, [
-        el('div', { className: 'list-card-info' }, [
-          el('div', { className: 'list-card-title', text: item.siteName || item.siteUrl }),
-          el('div', { className: 'list-card-sub' }, [
-            document.createTextNode(`${item.username} • `),
-            secretSpan
-          ])
-        ]),
-        el('div', { className: 'list-card-actions' }, [
-          toggleBtn,
-          el('button', {
-            className: 'primary-btn',
-            text: 'Copy',
-            onClick: async () => {
-              await velo.pwCopySecret(item.password);
-              toast('Copied! Clipboard auto-clears in 30s.');
-            }
-          }),
-          el('button', {
-            className: 'small-btn danger-btn',
-            text: 'Delete',
-            onClick: async () => {
-              await velo.pwDelete(item.id);
-              await renderPasswordEntries();
-            }
-          })
+      const infoChildren = [
+        el('div', { className: 'list-card-title', text: item.siteName || item.siteUrl }),
+        el('div', { className: 'list-card-sub' }, [
+          document.createTextNode(`${item.username} • `),
+          secretSpan
         ])
+      ];
+
+      if (finding && finding.hasIssue) {
+        const badges = [];
+        if (finding.isCompromised) {
+          badges.push(el('span', {
+            className: 'pw-risk-pill risk-bad',
+            text: (finding.hibpBreachCount || 0) > 0 ? 'Breached' : 'Compromised'
+          }));
+        }
+        if (finding.isReused) {
+          badges.push(el('span', {
+            className: 'pw-risk-pill risk-warn',
+            text: `Reused ${finding.reuseCount}×`
+          }));
+        }
+        if (finding.isWeak) {
+          badges.push(el('span', {
+            className: 'pw-risk-pill risk-bad',
+            text: `Weak (${finding.strengthScore})`
+          }));
+        }
+        infoChildren.push(el('div', { className: 'pw-audit-reason-row' }, badges));
+      }
+
+      const actionButtons = [
+        toggleBtn,
+        el('button', {
+          className: 'primary-btn',
+          text: 'Copy',
+          onClick: async () => {
+            await velo.pwCopySecret(item.password);
+            toast('Copied! Clipboard auto-clears in 30s.');
+          }
+        })
+      ];
+      if (finding && finding.hasIssue) {
+        actionButtons.push(el('button', {
+          className: 'small-btn',
+          text: 'Fix',
+          onClick: () => beginFixCredentialInForm(item)
+        }));
+      }
+      actionButtons.push(el('button', {
+        className: 'small-btn danger-btn',
+        text: 'Delete',
+        onClick: async () => {
+          await velo.pwDelete(item.id);
+          if (pwEditingEntryId === item.id) {
+            $('pw-add-form').reset();
+            $('pw-secret').type = 'password';
+            resetPasswordFormEditMode();
+          }
+          await renderPasswordEntries();
+        }
+      }));
+
+      list.appendChild(el('div', { className: 'list-card' }, [
+        el('div', { className: 'list-card-info' }, infoChildren),
+        el('div', { className: 'list-card-actions' }, actionButtons)
       ]));
     }
   }
@@ -1823,8 +2147,15 @@
             onClick: async () => {
               try {
                 const decrypted = await velo.vaultOpenItem(item.id);
+                const opensInAppViewer = ['video', 'audio', 'image', 'pdf'].includes(decrypted.mediaType);
+                if (opensInAppViewer) {
+                  returnToSecretVaultOnViewerClose = true;
+                  // Temporarily hide vault modal while keeping content protection enabled
+                  $('modal-secret-vault').classList.add('hidden');
+                }
                 openFileInVelo(decrypted);
               } catch (err) {
+                returnToSecretVaultOnViewerClose = false;
                 toast(`Decrypt failed: ${err.message}`);
               }
             }
@@ -2201,17 +2532,76 @@
     $('pw-add-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
+        const wasUpdating = Boolean(pwEditingEntryId);
         await velo.pwSave({
+          id: pwEditingEntryId || undefined,
           siteName: $('pw-site-name').value,
           siteUrl: $('pw-site-url').value,
           username: $('pw-username').value,
           password: $('pw-secret').value
         });
         $('pw-add-form').reset();
+        $('pw-secret').type = 'password';
+        resetPasswordFormEditMode();
         await renderPasswordEntries();
-        toast('Password saved with 3-Layer MLV2 encryption');
+        toast(wasUpdating ? 'Password updated with 3-Layer MLV2 encryption' : 'Password saved with 3-Layer MLV2 encryption');
       } catch (err) {
         toast(err.message);
+      }
+    });
+    $('btn-pw-cancel-edit')?.addEventListener('click', () => {
+      $('pw-add-form').reset();
+      $('pw-secret').type = 'password';
+      resetPasswordFormEditMode();
+    });
+    $('btn-pw-audit-toggle')?.addEventListener('click', () => {
+      const body = $('pw-audit-body');
+      const btn = $('btn-pw-audit-toggle');
+      if (!body || !btn) return;
+      const expanded = body.classList.contains('hidden');
+      body.classList.toggle('hidden', !expanded);
+      btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    });
+    $('pw-audit-filters')?.querySelectorAll('.filter-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        pwAuditFilter = btn.getAttribute('data-audit-filter') || 'issues';
+        if (pwAuditReport) renderPasswordSecurityAudit(pwAuditReport);
+      });
+    });
+    $('btn-pw-audit-hibp')?.addEventListener('click', async () => {
+      if (pwAuditHibpBusy) return;
+      const btn = $('btn-pw-audit-hibp');
+      const statusEl = $('pw-audit-hibp-status');
+      pwAuditHibpBusy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Checking HIBP...';
+      }
+      if (statusEl) {
+        statusEl.textContent = 'Checking 5-character SHA-1 prefixes via Have I Been Pwned k-anonymity...';
+      }
+      try {
+        const res = await velo.pwAuditHibp();
+        if (res && res.report) {
+          renderPasswordSecurityAudit(res.report);
+          await renderPasswordEntries();
+        }
+        const exposed = res && typeof res.exposedCount === 'number' ? res.exposedCount : 0;
+        const msg = exposed === 0
+          ? 'Live HIBP check passed — 0 passwords matched known public breaches.'
+          : `Live HIBP check found ${exposed} breached password${exposed === 1 ? '' : 's'} — rotate immediately.`;
+        if (statusEl) statusEl.textContent = msg;
+        toast(msg);
+      } catch (err) {
+        if (statusEl) {
+          statusEl.textContent = `Live breach check unavailable offline (${err.message || 'network error'}).`;
+        }
+      } finally {
+        pwAuditHibpBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = pwAuditReport && pwAuditReport.hibpChecked ? 'Recheck Live Breaches' : 'Check Live Breaches';
+        }
       }
     });
 
@@ -2231,6 +2621,13 @@
       }
     });
     $('btn-vault-lock').addEventListener('click', async () => {
+      returnToSecretVaultOnViewerClose = false;
+      if (proPlayer && typeof proPlayer.stopAndReleaseFileHandles === 'function') {
+        proPlayer.stopAndReleaseFileHandles();
+      }
+      closeModal('modal-player');
+      closeModal('modal-image');
+      closeModal('modal-pdf');
       await velo.vaultLock();
       closeModal('modal-secret-vault');
       toast('Secret Vault locked & preview cache wiped');
@@ -2454,6 +2851,10 @@
       const isInactivityOrBg = reason === 'inactivity' || reason === 'minimize' || reason === 'lock-screen' || reason === 'suspend';
 
       if (!payload || !payload.passwordOnly) {
+        returnToSecretVaultOnViewerClose = false;
+        if (proPlayer && typeof proPlayer.stopAndReleaseFileHandles === 'function') {
+          proPlayer.stopAndReleaseFileHandles();
+        }
         closeModal('modal-secret-vault');
       }
 
@@ -2560,7 +2961,8 @@
       toast,
       openModal,
       closeModal,
-      getDownloads: () => state.downloads
+      getDownloads: () => state.downloads,
+      onMediaPlayStart: pauseActiveWebviewMedia
     });
 
     browserTools = window.createVeloBrowserTools({

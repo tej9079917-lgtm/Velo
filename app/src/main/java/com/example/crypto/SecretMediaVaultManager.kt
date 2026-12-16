@@ -240,7 +240,8 @@ class SecretMediaVaultManager(context: Context) {
             require(header.contentEquals(MAGIC_HEADER)) { "Corrupted or unsupported vault file format." }
 
             var chunkIndex = 0
-            while (dis.available() > 0) {
+            var totalWritten = 0L
+            while (true) {
                 val encLen = try {
                     dis.readInt()
                 } catch (_: java.io.EOFException) {
@@ -255,7 +256,9 @@ class SecretMediaVaultManager(context: Context) {
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, chunkIv))
                 val plainBytes = cipher.doFinal(encBytes)
                 output.write(plainBytes)
+                totalWritten += plainBytes.size
             }
+            require(totalWritten > 0L) { "Decrypted vault file is empty." }
         }
     }
 

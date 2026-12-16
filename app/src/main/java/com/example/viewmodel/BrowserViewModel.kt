@@ -35,6 +35,7 @@ import com.example.browser.FindInPageState
 import com.example.browser.FocusSessionState
 import com.example.browser.ImageDownloadFormat
 import com.example.browser.ImageViewerRequest
+import com.example.browser.MediaQueueItem
 import com.example.browser.NetworkRequestLog
 import com.example.browser.OfflinePageArchiver
 import com.example.browser.PageTranslationStatus
@@ -4028,20 +4029,22 @@ class BrowserViewModel(
             return
         }
 
-        val existingConfig = secretVaultConfig.value
-        if (existingConfig == null) {
-            if (trimmed == SecretMediaVaultManager.DEFAULT_SETUP_CODE) {
-                onSecretVaultTriggered()
-                _secretVaultError.value = null
-                _activeOverlay.value = ActiveOverlay.SECRET_VAULT_SETUP
-                return
-            }
-            onProceedToWebNavigation()
-            return
-        }
-
-        // Verify candidate code against PBKDF2 verifier off the main thread
+        // Always read authoritative persisted config (prevents cold-start race leaking secret code to search)
         viewModelScope.launch {
+            val existingConfig = secretVaultConfig.value ?: withContext(Dispatchers.IO) {
+                localPrefs.secretVaultConfigFlow.first()
+            }
+            if (existingConfig == null) {
+                if (trimmed == SecretMediaVaultManager.DEFAULT_SETUP_CODE) {
+                    onSecretVaultTriggered()
+                    _secretVaultError.value = null
+                    _activeOverlay.value = ActiveOverlay.SECRET_VAULT_SETUP
+                } else {
+                    onProceedToWebNavigation()
+                }
+                return@launch
+            }
+
             val derivedKey = withContext(Dispatchers.Default) {
                 secretVaultManager.verifyAndDeriveKey(trimmed, existingConfig)
             }
@@ -4052,6 +4055,39 @@ class BrowserViewModel(
                 _activeOverlay.value = ActiveOverlay.SECRET_MEDIA_VAULT
             } else {
                 onProceedToWebNavigation()
+            }
+        }
+    }
+
+    fun unlockSecretVaultWithCode(candidateCode: String) {
+        val trimmed = candidateCode.trim()
+        if (trimmed.length !in 4..24 || trimmed.contains(" ")) {
+            _secretVaultError.value = "Secret code must be 4–24 characters with no spaces."
+            return
+        }
+        viewModelScope.launch {
+            _secretVaultBusy.value = true
+            _secretVaultError.value = null
+            try {
+                val existingConfig = secretVaultConfig.value ?: withContext(Dispatchers.IO) {
+                    localPrefs.secretVaultConfigFlow.first()
+                }
+                if (existingConfig == null) {
+                    _secretVaultError.value = "Secret Vault is not set up yet."
+                    return@launch
+                }
+                val derivedKey = withContext(Dispatchers.Default) {
+                    secretVaultManager.verifyAndDeriveKey(trimmed, existingConfig)
+                }
+                if (derivedKey != null) {
+                    _secretVaultKey.value = derivedKey
+                    _secretVaultError.value = null
+                    _activeOverlay.value = ActiveOverlay.SECRET_MEDIA_VAULT
+                } else {
+                    _secretVaultError.value = "Incorrect secret code. Try again."
+                }
+            } finally {
+                _secretVaultBusy.value = false
             }
         }
     }
@@ -4156,17 +4192,22 @@ class BrowserViewModel(
             _secretVaultBusy.value = true
             var hiddenCount = 0
             var deletedOriginals = 0
+            var lastErrorMsg: String? = null
             val needsDeleteConsent = mutableListOf<Uri>()
             try {
                 for (uri in uris) {
-                    val mime = appContext.contentResolver.getType(uri).orEmpty()
+                    val mime = try { appContext.contentResolver.getType(uri).orEmpty() } catch (_: Exception) { "" }
                     val name = resolveUriDisplayName(uri) ?: "Hidden_File_${System.currentTimeMillis() % 10000}"
                     val mediaType = forcedType ?: inferSecretMediaType(mime, name)
 
                     val encResult = withContext(Dispatchers.IO) {
-                        appContext.contentResolver.openInputStream(uri)?.use { input ->
-                            secretVaultManager.encryptStreamToVault(input, key)
-                        } ?: Result.failure(IllegalStateException("Could not read selected file."))
+                        try {
+                            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                                secretVaultManager.encryptStreamToVault(input, key)
+                            } ?: Result.failure(IllegalStateException("Could not open selected file."))
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
                     }
 
                     encResult.onSuccess { enc ->
@@ -4196,13 +4237,18 @@ class BrowserViewModel(
                                 needsDeleteConsent.add(uri)
                             }
                         }
+                    }.onFailure { err ->
+                        lastErrorMsg = err.localizedMessage
                     }
                 }
                 if (needsDeleteConsent.isNotEmpty()) {
                     _pendingDeleteOriginalUris.value = needsDeleteConsent
                 }
                 when {
-                    hiddenCount == 0 -> showTransientBanner("Could not import selected media into Secret Vault.")
+                    hiddenCount == 0 -> showTransientBanner(
+                        lastErrorMsg?.let { "Could not import media: $it" }
+                            ?: "Could not import selected media into Secret Vault."
+                    )
                     deletedOriginals == hiddenCount -> showTransientBanner(
                         "Encrypted & moved $hiddenCount item(s) to Secret Vault — removed from Gallery & Files."
                     )
@@ -4301,24 +4347,42 @@ class BrowserViewModel(
                     SecretMediaType.IMAGE -> {
                         secretVaultManager.decryptVaultFileToBytes(item.encryptedFileName, item.ivBase64, key)
                             .onSuccess { bytes -> _secretImagePreview.value = item to bytes }
-                            .onFailure { showTransientBanner("Unable to decrypt image.") }
+                            .onFailure { err ->
+                                showTransientBanner(err.localizedMessage ?: "Unable to decrypt image.")
+                            }
                     }
                     SecretMediaType.VIDEO, SecretMediaType.AUDIO -> {
-                        val ext = extensionForMime(item.mimeType, item.type)
+                        val nameExt = item.displayName.substringAfterLast('.', "")
+                            .replace(Regex("[^a-zA-Z0-9]"), "")
+                            .lowercase()
+                            .takeIf { it.length in 2..5 }
+                        val ext = nameExt ?: extensionForMime(item.mimeType, item.type)
                         secretVaultManager.decryptVaultFileToTempPreview(item.encryptedFileName, item.ivBase64, ext, key)
                             .onSuccess { tempFile ->
+                                val isAudio = item.type == SecretMediaType.AUDIO
+                                val queueEntry = MediaQueueItem(
+                                    title = item.displayName,
+                                    source = tempFile.canonicalPath,
+                                    isLocalFile = true,
+                                    isAudioOnly = isAudio,
+                                    mimeType = item.mimeType,
+                                    deleteTempFileOnClose = true
+                                )
                                 openVideoPlayer(
                                     request = VideoPlayerRequest(
                                         title = item.displayName,
                                         primarySource = tempFile.canonicalPath,
                                         isLocalFile = true,
-                                        isAudioOnly = item.type == SecretMediaType.AUDIO,
+                                        isAudioOnly = isAudio,
+                                        queue = listOf(queueEntry),
                                         deleteTempFileOnClose = true
                                     ),
                                     returnTo = ActiveOverlay.SECRET_MEDIA_VAULT
                                 )
                             }
-                            .onFailure { showTransientBanner("Unable to decrypt media for playback.") }
+                            .onFailure { err ->
+                                showTransientBanner(err.localizedMessage ?: "Unable to decrypt media for playback.")
+                            }
                     }
                     SecretMediaType.PDF -> {
                         secretVaultManager.decryptVaultFileToTempPreview(item.encryptedFileName, item.ivBase64, "pdf", key)
@@ -4337,7 +4401,9 @@ class BrowserViewModel(
                                     returnTo = ActiveOverlay.SECRET_MEDIA_VAULT
                                 )
                             }
-                            .onFailure { showTransientBanner("Unable to decrypt PDF document.") }
+                            .onFailure { err ->
+                                showTransientBanner(err.localizedMessage ?: "Unable to decrypt PDF document.")
+                            }
                     }
                 }
             } finally {
@@ -4382,6 +4448,11 @@ class BrowserViewModel(
     }
 
     fun lockSecretMediaVault() {
+        if (_videoPlayerRequest.value?.deleteTempFileOnClose == true || _floatingPipRequest.value?.deleteTempFileOnClose == true) {
+            mediaCoordinator.pauseAll()
+            _videoPlayerRequest.value = null
+            _floatingPipRequest.value = null
+        }
         _secretVaultKey.value = null
         _secretImagePreview.value = null
         secretVaultManager.wipeAllTempPreviews()

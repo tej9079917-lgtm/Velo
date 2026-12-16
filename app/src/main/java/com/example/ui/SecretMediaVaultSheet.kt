@@ -65,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,6 +87,8 @@ import com.example.crypto.SecretMediaVaultManager
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * First-Time Secret Code Setup or Change Secret Code screen.
@@ -98,12 +101,17 @@ fun SecretVaultSetupSheet(
     isCurrentlyUnlocked: Boolean,
     isBusy: Boolean,
     errorMessage: String?,
+    onUnlockWithCode: (String) -> Unit = {},
     onSaveCode: (newCode: String, confirmCode: String, currentCode: String) -> Unit,
     onClearError: () -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
 
+    var isUnlockMode by remember(isAlreadyConfigured, isCurrentlyUnlocked) {
+        mutableStateOf(isAlreadyConfigured && !isCurrentlyUnlocked)
+    }
+    var unlockCode by remember { mutableStateOf("") }
     var currentCode by remember { mutableStateOf("") }
     var newCode by remember { mutableStateOf("") }
     var confirmCode by remember { mutableStateOf("") }
@@ -122,12 +130,16 @@ fun SecretVaultSetupSheet(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = if (isAlreadyConfigured) "Change Secret Code" else "Setup Secret Vault",
+                text = when {
+                    isUnlockMode -> "Unlock Secret Media Vault"
+                    isAlreadyConfigured -> "Change Secret Code"
+                    else -> "Setup Secret Vault"
+                },
                 style = MaterialTheme.typography.headlineSmall
             )
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(48.dp).testTag("close_secret_setup_button")
+                modifier = Modifier.testTag("close_secret_setup_button")
             ) {
                 Icon(Icons.Default.Close, contentDescription = "Close secret vault setup")
             }
@@ -147,14 +159,14 @@ fun SecretVaultSetupSheet(
                 ) {
                     Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Text(
-                        text = "Stealth Search-Bar Access",
+                        text = "Stealth Search-Bar & Direct Vault Access",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
                 }
                 Text(
-                    text = "Hide private Videos, Images, PDFs & Audios with AES-256-GCM encryption. " +
-                        "Once set, simply type your secret code into Velo's top search bar and press Go to unlock instantly — it is never sent to any search engine.",
+                    text = "Hide private Videos, Images, PDFs & Audios with chunked AES-256-GCM encryption. " +
+                        "You can unlock anytime here or by typing your secret code directly in Velo's search bar — it is never sent to any search engine.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -169,74 +181,140 @@ fun SecretVaultSetupSheet(
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
-
         if (isAlreadyConfigured && !isCurrentlyUnlocked) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = isUnlockMode,
+                    onClick = {
+                        isUnlockMode = true
+                        onClearError()
+                    },
+                    label = { Text("Unlock Vault") },
+                    modifier = Modifier.testTag("secret_vault_mode_unlock_chip")
+                )
+                FilterChip(
+                    selected = !isUnlockMode,
+                    onClick = {
+                        isUnlockMode = false
+                        onClearError()
+                    },
+                    label = { Text("Change Code") },
+                    modifier = Modifier.testTag("secret_vault_mode_change_chip")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        if (isUnlockMode) {
             OutlinedTextField(
-                value = currentCode,
+                value = unlockCode,
                 onValueChange = {
-                    currentCode = it
+                    unlockCode = it
                     onClearError()
                 },
-                label = { Text("Current Secret Code") },
+                label = { Text("Enter Secret Code") },
+                placeholder = { Text("e.g. #4829") },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("secret_current_code_input")
+                modifier = Modifier.fillMaxWidth().testTag("secret_unlock_code_input")
             )
+
+            if (errorMessage != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Button(
+                onClick = { onUnlockWithCode(unlockCode) },
+                enabled = !isBusy && unlockCode.trim().length >= 4,
+                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("unlock_secret_vault_button")
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Verifying Secret Code...")
+                } else {
+                    Icon(Icons.Default.EnhancedEncryption, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Unlock Secret Media Vault")
+                }
+            }
+        } else {
+            if (isAlreadyConfigured && !isCurrentlyUnlocked) {
+                OutlinedTextField(
+                    value = currentCode,
+                    onValueChange = {
+                        currentCode = it
+                        onClearError()
+                    },
+                    label = { Text("Current Secret Code") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("secret_current_code_input")
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            OutlinedTextField(
+                value = newCode,
+                onValueChange = {
+                    newCode = it
+                    onClearError()
+                },
+                label = { Text(if (isAlreadyConfigured) "New Secret Code" else "Create Secret Code") },
+                placeholder = { Text("e.g. #4829 or *9012") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("secret_new_code_input")
+            )
+
             Spacer(modifier = Modifier.height(12.dp))
-        }
 
-        OutlinedTextField(
-            value = newCode,
-            onValueChange = {
-                newCode = it
-                onClearError()
-            },
-            label = { Text(if (isAlreadyConfigured) "New Secret Code" else "Create Secret Code") },
-            placeholder = { Text("e.g. #4829 or *9012") },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("secret_new_code_input")
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = confirmCode,
-            onValueChange = {
-                confirmCode = it
-                onClearError()
-            },
-            label = { Text("Confirm Secret Code") },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("secret_confirm_code_input")
-        )
-
-        if (errorMessage != null) {
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = errorMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
+            OutlinedTextField(
+                value = confirmCode,
+                onValueChange = {
+                    confirmCode = it
+                    onClearError()
+                },
+                label = { Text("Confirm Secret Code") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("secret_confirm_code_input")
             )
-        }
 
-        Spacer(modifier = Modifier.height(20.dp))
+            if (errorMessage != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
 
-        Button(
-            onClick = { onSaveCode(newCode, confirmCode, currentCode) },
-            enabled = !isBusy && newCode.isNotBlank() && confirmCode.isNotBlank(),
-            modifier = Modifier.fillMaxWidth().height(52.dp).testTag("save_secret_code_button")
-        ) {
-            if (isBusy) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                Spacer(modifier = Modifier.width(10.dp))
-                Text("Securing Vault...")
-            } else {
-                Icon(Icons.Default.EnhancedEncryption, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (isAlreadyConfigured) "Update Code & Re-Encrypt" else "Activate Secret Vault")
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Button(
+                onClick = { onSaveCode(newCode, confirmCode, currentCode) },
+                enabled = !isBusy && newCode.isNotBlank() && confirmCode.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().height(52.dp).testTag("save_secret_code_button")
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Securing Vault...")
+                } else {
+                    Icon(Icons.Default.EnhancedEncryption, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isAlreadyConfigured) "Update Code & Re-Encrypt" else "Activate Secret Vault")
+                }
             }
         }
     }
@@ -377,13 +455,13 @@ fun SecretMediaVaultSheet(
             }
             IconButton(
                 onClick = onOpenChangeCode,
-                modifier = Modifier.size(44.dp).testTag("secret_vault_change_code_button")
+                modifier = Modifier.testTag("secret_vault_change_code_button")
             ) {
                 Icon(Icons.Default.Key, contentDescription = "Change secret code")
             }
             IconButton(
                 onClick = onLockAndClose,
-                modifier = Modifier.size(48.dp).testTag("secret_vault_lock_button")
+                modifier = Modifier.testTag("secret_vault_lock_button")
             ) {
                 Icon(Icons.Default.Lock, contentDescription = "Lock and close secret vault", tint = MaterialTheme.colorScheme.error)
             }
@@ -558,14 +636,14 @@ private fun SecretMediaRowCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(onClick = onOpen, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "Open hidden item", tint = MaterialTheme.colorScheme.primary)
+            IconButton(onClick = onOpen) {
+                Icon(Icons.Default.PlayArrow, contentDescription = "Open hidden item", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
             }
-            IconButton(onClick = onExport, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Default.FileDownload, contentDescription = "Export item")
+            IconButton(onClick = onExport) {
+                Icon(Icons.Default.FileDownload, contentDescription = "Export item", modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
-                Icon(Icons.Default.Delete, contentDescription = "Delete hidden item", tint = MaterialTheme.colorScheme.error)
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.Delete, contentDescription = "Delete hidden item", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
             }
         }
     }
@@ -579,9 +657,28 @@ private fun SecretInMemoryImageViewer(
 ) {
     BackHandler(onBack = onClose)
 
-    val bitmap = remember(imageBytes) {
-        BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+    val decodeState by produceState<Pair<Boolean, android.graphics.Bitmap?>>(initialValue = true to null, key1 = imageBytes) {
+        val decoded = withContext(Dispatchers.Default) {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+                var sampleSize = 1
+                val maxDim = 2048
+                while ((bounds.outWidth / sampleSize) > maxDim || (bounds.outHeight / sampleSize) > maxDim) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
+                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, opts)
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+        value = false to decoded
     }
+    val isDecoding = decodeState.first
+    val bitmap = decodeState.second
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
@@ -610,22 +707,24 @@ private fun SecretInMemoryImageViewer(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = item.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = offsetX,
-                            translationY = offsetY
-                        )
-                )
-            } else {
-                Text("Unable to decode encrypted image.", color = Color.White)
+            when {
+                isDecoding -> CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                bitmap != null -> {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offsetX,
+                                translationY = offsetY
+                            )
+                    )
+                }
+                else -> Text("Unable to decode encrypted image.", color = Color.White)
             }
         }
 

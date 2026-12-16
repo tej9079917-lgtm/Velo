@@ -25,6 +25,7 @@ const mediaInterceptorLib = require('./media-interceptor');
 const windowsHello = require('./windows-hello');
 const { createVpnManager } = require('./vpn-manager');
 const googleAuthCompat = require('./google-auth-compat');
+const passwordAuditor = require('./password-auditor');
 
 // Ensure single instance on Windows so double-clicking PDFs/MP4s/Images opens in existing Velo window
 const gotLock = app.requestSingleInstanceLock();
@@ -105,6 +106,7 @@ let pwLockReason = 'none';
 // In-memory cryptographic session keys (never written to disk)
 let passwordMasterKey = null;
 let mediaVaultMasterKey = null;
+const pwHibpBreachCache = new Map();
 let clipboardClearTimer = null;
 let lastCopiedSecret = null;
 let activeSpeedTestAbort = null;
@@ -798,6 +800,7 @@ function lockPasswordVaultOnly(reason = 'manual') {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  pwHibpBreachCache.clear();
   stopPwAutoLockTimer();
   if (wasUnlocked) {
     pwLockReason = reason === 'inactivity' ? 'inactivity' : 'manual';
@@ -820,6 +823,7 @@ function lockSensitiveVaultsOnBackground(reason = 'background') {
   if (vaultLockOnBackground && passwordMasterKey) {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
+    pwHibpBreachCache.clear();
     stopPwAutoLockTimer();
     pwLockReason = 'background';
     lockedPassword = true;
@@ -842,6 +846,7 @@ function lockAllSensitiveVaults(reason = 'system') {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  pwHibpBreachCache.clear();
   stopPwAutoLockTimer();
   if (hadPw) {
     pwLockReason = 'background';
@@ -2453,6 +2458,7 @@ ipcMain.handle('pw:lock', () => {
     passwordMasterKey.fill(0);
     passwordMasterKey = null;
   }
+  pwHibpBreachCache.clear();
   pwLockReason = 'manual';
   stopPwAutoLockTimer();
   return { ok: true };
@@ -2497,9 +2503,8 @@ ipcMain.handle('pw:touch-activity', () => {
   return { remainingSec: passwordMasterKey ? pwAutoLockRemainingSec : 0 };
 });
 
-ipcMain.handle('pw:list', () => {
+function readDecryptedPasswordEntries() {
   if (!passwordMasterKey) throw new Error('Vault is locked.');
-  restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   return (store.items || []).map((entry) => {
     const jsonStr = cryptoEngine.decryptMultiLayer(entry.ciphertext, entry.iv, passwordMasterKey);
@@ -2514,6 +2519,33 @@ ipcMain.handle('pw:list', () => {
       updatedAt: entry.updatedAt || Date.now()
     };
   });
+}
+
+ipcMain.handle('pw:list', () => {
+  if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
+  return readDecryptedPasswordEntries();
+});
+
+ipcMain.handle('pw:audit', () => {
+  if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
+  const entries = readDecryptedPasswordEntries();
+  return passwordAuditor.analyzeVault(entries, Object.fromEntries(pwHibpBreachCache.entries()));
+});
+
+ipcMain.handle('pw:audit-hibp', async () => {
+  if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
+  const entries = readDecryptedPasswordEntries();
+  const counts = await passwordAuditor.checkHibpBreaches(entries);
+  pwHibpBreachCache.clear();
+  for (const [id, count] of Object.entries(counts)) {
+    pwHibpBreachCache.set(id, count);
+  }
+  const report = passwordAuditor.analyzeVault(entries, counts);
+  const exposedCount = Object.values(counts).filter((c) => c > 0).length;
+  return { report, exposedCount };
 });
 
 ipcMain.handle('pw:save', (_event, item) => {
@@ -2539,6 +2571,7 @@ ipcMain.handle('pw:save', (_event, item) => {
   const idx = items.findIndex((x) => x.id === id);
   if (idx >= 0) items[idx] = record;
   else items.unshift(record);
+  pwHibpBreachCache.delete(id);
   writeJsonAtomic(PW_VAULT_PATH(), { ...store, items });
   return { ok: true, id };
 });
@@ -2548,6 +2581,7 @@ ipcMain.handle('pw:delete', (_event, id) => {
   restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   const items = (store.items || []).filter((x) => x.id !== id);
+  pwHibpBreachCache.delete(id);
   writeJsonAtomic(PW_VAULT_PATH(), { ...store, items });
   return { ok: true };
 });
@@ -2978,36 +3012,53 @@ ipcMain.handle('vault:change-code', (_event, newCode) => {
 
   // Re-encrypt every stored file & metadata record under the new master key
   const reEncryptedItems = [];
-  for (const item of (store.items || [])) {
-    const metaJson = cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey);
-    const tmpPlain = path.join(tmpDir, `rekey_${crypto.randomUUID()}.bin`);
-    try {
-      cryptoEngine.decryptVaultFileToPath(vaultDir, item.encryptedFileName, item.fileIv, tmpPlain, mediaVaultMasterKey);
-      const nextFile = cryptoEngine.encryptFileToVault(tmpPlain, vaultDir, newKey);
-      const nextMeta = cryptoEngine.encryptMultiLayer(metaJson, newKey);
-      // Remove old encrypted blob
-      try { fs.unlinkSync(path.join(vaultDir, path.basename(item.encryptedFileName))); } catch {}
-      reEncryptedItems.push({
-        id: item.id,
-        encryptedFileName: nextFile.encryptedFileName,
-        fileIv: nextFile.ivBase64,
-        byteSize: nextFile.byteSize,
-        metaCiphertext: nextMeta.ciphertext,
-        metaIv: nextMeta.iv,
-        addedAt: item.addedAt
-      });
-    } finally {
-      try { fs.unlinkSync(tmpPlain); } catch {}
+  const oldBlobsToDelete = [];
+  const newlyCreatedBlobs = [];
+  try {
+    for (const item of (store.items || [])) {
+      const metaJson = cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey);
+      const tmpPlain = path.join(tmpDir, `rekey_${crypto.randomUUID()}.bin`);
+      try {
+        cryptoEngine.decryptVaultFileToPath(vaultDir, item.encryptedFileName, item.fileIv, tmpPlain, mediaVaultMasterKey);
+        const nextFile = cryptoEngine.encryptFileToVault(tmpPlain, vaultDir, newKey);
+        newlyCreatedBlobs.push(path.join(vaultDir, path.basename(nextFile.encryptedFileName)));
+        const nextMeta = cryptoEngine.encryptMultiLayer(metaJson, newKey);
+        oldBlobsToDelete.push(path.join(vaultDir, path.basename(item.encryptedFileName)));
+        reEncryptedItems.push({
+          id: item.id,
+          encryptedFileName: nextFile.encryptedFileName,
+          fileIv: nextFile.ivBase64,
+          byteSize: nextFile.byteSize,
+          metaCiphertext: nextMeta.ciphertext,
+          metaIv: nextMeta.iv,
+          addedAt: item.addedAt
+        });
+      } finally {
+        try { fs.unlinkSync(tmpPlain); } catch {}
+      }
     }
+
+    writeJsonAtomic(MEDIA_VAULT_PATH(), {
+      config: newConfig,
+      isDefaultCode: false,
+      items: reEncryptedItems
+    });
+  } catch (err) {
+    // Roll back any newly created blobs so the previous vault remains intact
+    for (const createdPath of newlyCreatedBlobs) {
+      try { fs.unlinkSync(createdPath); } catch {}
+    }
+    newKey.fill(0);
+    throw err;
+  }
+
+  // Only remove old encrypted blobs after the new vault metadata is safely committed
+  for (const oldPath of oldBlobsToDelete) {
+    try { fs.unlinkSync(oldPath); } catch {}
   }
 
   mediaVaultMasterKey.fill(0);
   mediaVaultMasterKey = newKey;
-  writeJsonAtomic(MEDIA_VAULT_PATH(), {
-    config: newConfig,
-    isDefaultCode: false,
-    items: reEncryptedItems
-  });
   return { ok: true };
 });
 
@@ -3126,8 +3177,10 @@ ipcMain.handle('vault:open-item', (_event, id) => {
   const meta = JSON.parse(
     cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey)
   );
-  const ext = path.extname(meta.displayName || '') || '.bin';
-  const previewPath = path.join(getVaultPreviewDir(), `${item.id}${ext}`);
+  const rawExt = path.extname(meta.displayName || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
+  const ext = rawExt && rawExt.startsWith('.') && rawExt.length > 1 ? rawExt : '.bin';
+  const safeId = String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '') || crypto.randomUUID();
+  const previewPath = path.join(getVaultPreviewDir(), `${safeId}${ext}`);
   cryptoEngine.decryptVaultFileToPath(
     getVaultFilesDir(),
     item.encryptedFileName,

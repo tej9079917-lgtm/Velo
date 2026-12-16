@@ -70,6 +70,8 @@ contextBridge.exposeInMainWorld('velo', {
   pwGetAutoLock: () => ipcRenderer.invoke('pw:get-autolock'),
   pwSetAutoLock: (payload) => ipcRenderer.invoke('pw:set-autolock', payload),
   pwTouchActivity: () => ipcRenderer.invoke('pw:touch-activity'),
+  pwAudit: () => ipcRenderer.invoke('pw:audit'),
+  pwAuditHibp: () => ipcRenderer.invoke('pw:audit-hibp'),
 
   // In-Browser Country VPN & Random Location Rotation Buffer
   vpnGetState: () => ipcRenderer.invoke('vpn:get-state'),

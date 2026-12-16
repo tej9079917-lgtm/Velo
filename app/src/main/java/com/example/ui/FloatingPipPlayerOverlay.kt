@@ -100,6 +100,15 @@ fun FloatingPipPlayerOverlay(
 
     val exoPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
     val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
+    val attachedSurfacePair = remember { mutableStateOf<Pair<ExoPlayer?, TextureView?>>(null to null) }
+
+    fun bindTextureViewIfNeeded(player: ExoPlayer?, tv: TextureView?) {
+        if (player == null || tv == null) return
+        val current = attachedSurfacePair.value
+        if (current.first === player && current.second === tv) return
+        player.setVideoTextureView(tv)
+        attachedSurfacePair.value = player to tv
+    }
 
     LaunchedEffect(isPlaying, videoW, videoH) {
         onPlaybackStateChanged(isPlaying, videoW, videoH)
@@ -170,7 +179,7 @@ fun FloatingPipPlayerOverlay(
                     isPlaying = playing
                     if (playing) {
                         mediaCoordinator.claimPlayback(PlaybackOwner.FLOATING_PIP, isAudioOnly = false)
-                    } else {
+                    } else if (!player.playWhenReady || player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE) {
                         mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
                     }
                 }
@@ -188,7 +197,7 @@ fun FloatingPipPlayerOverlay(
                 }
             }
             player.addListener(listener)
-            textureViewRef.value?.let { player.setVideoTextureView(it) }
+            bindTextureViewIfNeeded(player, textureViewRef.value)
             mediaCoordinator.claimPlayback(PlaybackOwner.FLOATING_PIP, isAudioOnly = false)
             player.setMediaItem(VeloExoPlayerFactory.buildMediaItem(src))
             if (request.initialPositionMs > 0) {
@@ -201,6 +210,9 @@ fun FloatingPipPlayerOverlay(
                 mediaCoordinator.releasePlayback(PlaybackOwner.FLOATING_PIP)
                 player.removeListener(listener)
                 player.clearVideoTextureView(textureViewRef.value)
+                if (attachedSurfacePair.value.first === player) {
+                    attachedSurfacePair.value = null to null
+                }
                 player.release()
                 if (exoPlayerRef.value === player) exoPlayerRef.value = null
             }
@@ -229,12 +241,12 @@ fun FloatingPipPlayerOverlay(
                 factory = { ctx ->
                     TextureView(ctx).also { tv ->
                         textureViewRef.value = tv
-                        exoPlayerRef.value?.setVideoTextureView(tv)
+                        bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                     }
                 },
                 update = { tv ->
                     textureViewRef.value = tv
-                    exoPlayerRef.value?.setVideoTextureView(tv)
+                    bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -286,12 +298,12 @@ fun FloatingPipPlayerOverlay(
                         factory = { ctx ->
                             TextureView(ctx).also { tv ->
                                 textureViewRef.value = tv
-                                exoPlayerRef.value?.setVideoTextureView(tv)
+                                bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                             }
                         },
                         update = { tv ->
                             textureViewRef.value = tv
-                            exoPlayerRef.value?.setVideoTextureView(tv)
+                            bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                         },
                         modifier = Modifier.fillMaxSize()
                     )

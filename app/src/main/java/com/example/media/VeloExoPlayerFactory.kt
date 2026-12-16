@@ -10,6 +10,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -28,21 +30,31 @@ data class ExoAudioTrackOption(
  * Shared high-compatibility Jetpack Media3 ExoPlayer builder for Velo Video Player & Floating PiP.
  * Enables all built-in Media3 extractors (MP4/M4V/M4P, MOV/QT, MKV/Matroska, WebM, AVI,
  * MPEG-TS/MTS/M2TS, MPEG-PS/MPG/MPEG/M2V/VOB, FLV/F4V, 3GP/3G2, OGG/OGV, HLS, DASH)
- * plus automatic hardware-to-software decoder fallback for H.264/AVC, H.265/HEVC, AV1,
- * VP8/VP9, MPEG-2, and MPEG-4 Part 2 / DivX.
+ * plus cross-protocol HTTP redirects, local content/file URI handling, and automatic
+ * hardware-to-software decoder fallback.
  */
 object VeloExoPlayerFactory {
+
+    private const val STREAM_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     @OptIn(UnstableApi::class)
     fun create(context: Context, isAudioOnly: Boolean): ExoPlayer {
         val renderersFactory = DefaultRenderersFactory(context)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(STREAM_USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -62,8 +74,16 @@ object VeloExoPlayerFactory {
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) ||
                 trimmed.startsWith("content://", ignoreCase = true) ||
-                trimmed.startsWith("file://", ignoreCase = true) ||
                 trimmed.startsWith("rtsp://", ignoreCase = true) -> trimmed.toUri()
+            trimmed.startsWith("file://", ignoreCase = true) -> {
+                val parsed = trimmed.toUri()
+                val path = parsed.path
+                if (!path.isNullOrBlank() && File(path).exists()) {
+                    Uri.fromFile(File(path))
+                } else {
+                    parsed
+                }
+            }
             else -> Uri.fromFile(File(trimmed))
         }
         return MediaItem.fromUri(uri)

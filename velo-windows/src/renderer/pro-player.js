@@ -12,7 +12,7 @@
  * - Drag-and-Drop media & subtitle files + Full Keyboard & Mouse Wheel Gestures
  * - Seamless handoff to Floating Always-on-Top PiP Window & In-Browser Mini-Player Dock
  */
-window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearChildren, toast, openModal, closeModal, getDownloads }) {
+window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearChildren, toast, openModal, closeModal, getDownloads, onMediaPlayStart }) {
   const videoEl = $('velo-video-el');
   const stageEl = $('pro-player-stage');
   const musicOverlay = $('music-stage-overlay');
@@ -97,12 +97,32 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   }
 
   // --- Web Audio API 5-Band EQ + Bass Boost + 200% Gain + Spectrum Analyser ---
+  // Only connect createMediaElementSource lazily on local file:// or blob: media when
+  // EQ / Bass Boost / >100% Volume Boost is actually engaged so remote streams without
+  // CORS headers are never silenced by Chromium's Web Audio security policy.
+  function isLocalMediaUrl(url) {
+    const s = String(url || '').trim().toLowerCase();
+    return s.startsWith('file://') || s.startsWith('blob:');
+  }
+
+  function needsWebAudioDsp() {
+    return Boolean(
+      pState.eqEnabled ||
+      (Number(pState.bassBoostDb) || 0) > 0 ||
+      (Number(pState.volumePercent) || 100) > 100
+    );
+  }
+
   function ensureAudioGraph() {
     if (pState.audioCtx) {
       if (pState.audioCtx.state === 'suspended') {
         pState.audioCtx.resume().catch(() => {});
       }
-      return;
+      return true;
+    }
+    const cur = getCurrentItem();
+    if (!cur || !isLocalMediaUrl(cur.url)) {
+      return false;
     }
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -146,11 +166,22 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
       pState.gainNode = gainNode;
       pState.analyser = analyser;
 
-      applyAudioDsp();
-    } catch {}
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function applyAudioDsp() {
+    if (needsWebAudioDsp() && !pState.audioCtx) {
+      ensureAudioGraph();
+    } else if (pState.audioCtx && pState.audioCtx.state === 'suspended') {
+      pState.audioCtx.resume().catch(() => {});
+    }
+
     if (pState.eqNodes.length) {
       pState.eqNodes.forEach((node, idx) => {
         node.gain.value = pState.eqEnabled ? (Number(pState.eqBands[idx]) || 0) : 0;
@@ -581,6 +612,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     if (idx < 0 || idx >= pState.queue.length) return;
     stopRawYuvLoop();
     yuvState.active = false;
+    pState.seeking = false;
     if (rawYuvCanvas) rawYuvCanvas.classList.add('hidden');
     $('raw-yuv-controls')?.classList.add('hidden');
 
@@ -597,6 +629,9 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     $('player-active-format-badge').textContent = (item.title || '').split('.').pop()?.toUpperCase() || 'MEDIA';
     $('music-stage-title').textContent = item.title || 'Audio Track';
     $('mini-music-title').textContent = item.title || 'Audio Track';
+    $('player-seek-slider').value = '0';
+    $('player-time-current').textContent = '00:00';
+    $('player-time-total').textContent = '00:00';
 
     if (!pState.isAudioMode && (isRawYuvName(item.title) || isRawYuvName(item.url))) {
       renderQueue();
@@ -607,8 +642,12 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     musicOverlay.classList.toggle('hidden', !pState.isAudioMode);
     videoEl.classList.toggle('hidden', pState.isAudioMode);
 
-    ensureAudioGraph();
+    if (typeof onMediaPlayStart === 'function') {
+      try { onMediaPlayStart(); } catch {}
+    }
+
     videoEl.src = item.url;
+    videoEl.load();
     videoEl.playbackRate = Number($('player-speed-select').value) || 1;
     applyAudioDsp();
     applyVideoPresentation();
@@ -627,12 +666,24 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   function nextTrack(manual = false) {
     if (!pState.queue.length) return false;
     if (!manual && pState.repeatMode === 'one') {
+      if (yuvState.active) {
+        yuvState.frameIndex = 0;
+        yuvState.playing = true;
+        scheduleRawYuvTick();
+        return true;
+      }
       videoEl.currentTime = 0;
       videoEl.play().catch(() => {});
       return true;
     }
     if (pState.queue.length === 1) {
       if (pState.repeatMode === 'all' || pState.repeatMode === 'one') {
+        if (yuvState.active) {
+          yuvState.frameIndex = 0;
+          yuvState.playing = true;
+          scheduleRawYuvTick();
+          return true;
+        }
         videoEl.currentTime = 0;
         videoEl.play().catch(() => {});
         return true;
@@ -656,7 +707,13 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   }
 
   function prevTrack() {
-    if ((videoEl.currentTime || 0) > 4) {
+    if (yuvState.active) {
+      if (yuvState.frameIndex > yuvState.fps * 4) {
+        yuvState.frameIndex = 0;
+        renderRawYuvFrame(0);
+        return;
+      }
+    } else if ((videoEl.currentTime || 0) > 4) {
       videoEl.currentTime = 0;
       return;
     }
@@ -825,6 +882,12 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   });
 
   videoEl.addEventListener('play', () => {
+    if (pState.audioCtx && pState.audioCtx.state === 'suspended') {
+      pState.audioCtx.resume().catch(() => {});
+    }
+    if (typeof onMediaPlayStart === 'function') {
+      try { onMediaPlayStart(); } catch {}
+    }
     $('btn-player-playpause').textContent = 'Pause';
     if (pState.isAudioMode) startMusicVisualizer();
     syncMiniMusicBar();
@@ -853,24 +916,29 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
 
   // Automatic FFmpeg compatibility remux/transcode fallback for legacy/broadcast containers on Windows
   videoEl.addEventListener('error', async () => {
+    // Ignore spurious error events fired when src is intentionally cleared on close or clear-queue
+    if (!videoEl.getAttribute('src')) return;
+    if (videoEl.error && videoEl.error.code === 1) return; // MEDIA_ERR_ABORTED
     const cur = getCurrentItem();
-    if (!cur || pState.isAudioMode || yuvState.active || cur._compatTried) return;
+    if (!cur || yuvState.active || cur._compatTried) return;
     cur._compatTried = true;
     const srcPath = cur.filePath || cur.url || '';
-    if (srcPath.startsWith('file://') && typeof velo.transcodeCompatVideo === 'function') {
+    const isLocalPath = srcPath.startsWith('file://') || /^[a-zA-Z]:[\\/]/.test(srcPath);
+    if (!pState.isAudioMode && isLocalPath && typeof velo.transcodeCompatVideo === 'function') {
       showHud('Converting format via FFmpeg...');
       toast(`Container needs compatibility decoding (${cur.title}). Checking FFmpeg...`);
       try {
         const res = await velo.transcodeCompatVideo(srcPath);
         if (res && res.ok && res.fileUrl) {
           videoEl.src = res.fileUrl;
+          videoEl.load();
           videoEl.play().catch(() => {});
           showHud('FFmpeg Compat Ready');
           return;
         }
       } catch {}
     }
-    toast(`Format "${cur.title}" needs FFmpeg on PATH or external system codec. Open Formats panel for details.`);
+    toast(`Could not play "${cur.title}". Format may need FFmpeg on PATH or a supported codec.`);
   });
 
   // Stage mouse gestures: click to play/pause, dblclick fullscreen, wheel for volume (right) / brightness (left)
@@ -990,19 +1058,24 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
   $('btn-player-lock').addEventListener('click', () => setLocked(true));
   unlockBtn.addEventListener('click', () => setLocked(false));
 
-  $('player-seek-slider').addEventListener('input', () => {
+  const seekSlider = $('player-seek-slider');
+  seekSlider.addEventListener('input', () => {
     pState.seeking = true;
     if (yuvState.active && yuvState.frameCount > 0) {
-      yuvState.frameIndex = Math.round((Number($('player-seek-slider').value) / 1000) * (yuvState.frameCount - 1));
+      yuvState.frameIndex = Math.round((Number(seekSlider.value) / 1000) * (yuvState.frameCount - 1));
       renderRawYuvFrame(yuvState.frameIndex);
       return;
     }
     const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
     if (dur > 0) {
-      videoEl.currentTime = (Number($('player-seek-slider').value) / 1000) * dur;
+      videoEl.currentTime = (Number(seekSlider.value) / 1000) * dur;
     }
   });
-  $('player-seek-slider').addEventListener('change', () => { pState.seeking = false; });
+  const endSeekDrag = () => { pState.seeking = false; };
+  seekSlider.addEventListener('change', endSeekDrag);
+  seekSlider.addEventListener('pointerup', endSeekDrag);
+  seekSlider.addEventListener('mouseup', endSeekDrag);
+  seekSlider.addEventListener('blur', endSeekDrag);
 
   $('btn-player-mute').addEventListener('click', () => {
     videoEl.muted = !videoEl.muted;
@@ -1246,7 +1319,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     const files = await velo.pickLocalFiles({ kind: 'video', multiple: true });
     if (files && files.length) {
       const start = pState.queue.length;
-      files.forEach((f) => pState.queue.push({ title: f.filename, url: f.fileUrl, mimeType: f.mimeType, mediaType: 'video' }));
+      files.forEach((f) => pState.queue.push({ title: f.filename, url: f.fileUrl, filePath: f.filePath || '', mimeType: f.mimeType, mediaType: 'video' }));
       renderQueue();
       if (pState.currentIndex < 0) playQueueIndex(start);
       else toast(`Added ${files.length} video(s) to queue`);
@@ -1256,7 +1329,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     const files = await velo.pickLocalFiles({ kind: 'audio', multiple: true });
     if (files && files.length) {
       const start = pState.queue.length;
-      files.forEach((f) => pState.queue.push({ title: f.filename, url: f.fileUrl, mimeType: f.mimeType, mediaType: 'audio' }));
+      files.forEach((f) => pState.queue.push({ title: f.filename, url: f.fileUrl, filePath: f.filePath || '', mimeType: f.mimeType, mediaType: 'audio' }));
       renderQueue();
       if (pState.currentIndex < 0) playQueueIndex(start);
       else toast(`Added ${files.length} music track(s) to queue`);
@@ -1273,7 +1346,7 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     const start = pState.queue.length;
     for (const d of dls) {
       if (d.fileUrl && !existingUrls.has(d.fileUrl)) {
-        pState.queue.push({ title: d.filename, url: d.fileUrl, mimeType: d.mimeType, mediaType: d.mediaType });
+        pState.queue.push({ title: d.filename, url: d.fileUrl, filePath: d.filePath || '', mimeType: d.mimeType, mediaType: d.mediaType });
         added += 1;
       }
     }
@@ -1282,11 +1355,16 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
     toast(added > 0 ? `Added ${added} downloaded media file(s) to queue` : 'All downloads are already in queue');
   });
   $('btn-queue-clear').addEventListener('click', () => {
+    stopRawYuvLoop();
+    yuvState.active = false;
+    pState.backgroundAudioMode = false;
     videoEl.pause();
     videoEl.removeAttribute('src');
+    videoEl.load();
     pState.queue = [];
     pState.currentIndex = -1;
     renderQueue();
+    syncMiniMusicBar();
   });
 
   // Sleep Timer buttons
@@ -1385,6 +1463,18 @@ window.createVeloProPlayer = function createVeloProPlayer({ velo, $, el, clearCh
       } else if (!pState.backgroundAudioMode) {
         videoEl.pause();
       }
+      syncMiniMusicBar();
+    },
+    stopAndReleaseFileHandles() {
+      stopRawYuvLoop();
+      yuvState.active = false;
+      yuvState.bytes = null;
+      pState.backgroundAudioMode = false;
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+      pState.queue = [];
+      pState.currentIndex = -1;
       syncMiniMusicBar();
     },
     popOutToFloatingPip

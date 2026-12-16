@@ -2,9 +2,18 @@ package com.example.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,9 +69,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.filled.LockClock
-import androidx.compose.ui.graphics.Color
 import com.example.R
 import com.example.crypto.E2EECryptoEngine
 import com.example.data.local.LocalVaultConfigEntity
@@ -77,6 +91,7 @@ fun VaultUnlockScreen(
     isBusy: Boolean,
     errorMessage: String?,
     isBiometricEnabled: Boolean = false,
+    isBiometricScanning: Boolean = false,
     lockReason: VaultLockReason = VaultLockReason.NONE,
     lockEventId: Int = 0,
     isAppInForeground: Boolean = true,
@@ -404,30 +419,187 @@ fun VaultUnlockScreen(
             }
 
             if (!isSetupMode && isBiometricEnabled && onTriggerBiometricUnlock != null) {
-                FilledTonalButton(
+                BiometricFingerprintPulseCard(
+                    isScanning = isBiometricScanning || isBusy,
+                    hasError = errorMessage != null && !isBiometricScanning,
+                    enabled = !isBusy,
                     onClick = {
                         onClearError()
                         onTriggerBiometricUnlock()
-                    },
-                    enabled = !isBusy,
-                    shape = RoundedCornerShape(16.dp),
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BiometricFingerprintPulseCard(
+    isScanning: Boolean,
+    hasError: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val accentColor = when {
+        hasError -> MaterialTheme.colorScheme.error
+        isScanning -> ShieldEmerald
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    val ringDurationMs = if (isScanning) 1450 else 2400
+    val sweepDurationMs = if (isScanning) 1050 else 1900
+
+    val infiniteTransition = rememberInfiniteTransition(label = "biometric_sonar_pulse")
+    val ring1 by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = ringDurationMs, easing = CubicBezierEasing(0.16f, 0.84f, 0.44f, 1f)),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "sonar_ring_1"
+    )
+    val ring2 = (ring1 + 0.333f) % 1f
+    val ring3 = (ring1 + 0.666f) % 1f
+
+    val scanSweep by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = sweepDurationMs, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "fingerprint_scan_sweep"
+    )
+
+    val coreBreath by infiniteTransition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isScanning) 750 else 1400),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "fingerprint_core_breath"
+    )
+
+    Surface(
+        color = accentColor.copy(alpha = if (isScanning) 0.14f else 0.08f),
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .border(
+                width = if (isScanning) 1.5.dp else 1.dp,
+                color = accentColor.copy(alpha = if (isScanning) 0.72f else 0.4f),
+                shape = RoundedCornerShape(20.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .testTag("vault_biometric_unlock_button")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Concentric Radial Sonar Rings + Horizontal Scan-Sweep Medallion
+            Box(
+                modifier = Modifier.size(76.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val maxRadius = size.minDimension / 2f
+                    val innerRadius = maxRadius * 0.52f
+
+                    val ringBaseAlpha = if (isScanning) 0.65f else 0.38f
+                    listOf(ring1, ring2, ring3).forEach { progress ->
+                        val radius = innerRadius + (maxRadius - innerRadius) * progress
+                        val alpha = ((1f - progress) * ringBaseAlpha).coerceIn(0f, 1f)
+                        drawCircle(
+                            color = accentColor.copy(alpha = alpha),
+                            radius = radius,
+                            center = center,
+                            style = Stroke(width = if (isScanning) 2.2.dp.toPx() else 1.6.dp.toPx())
+                        )
+                    }
+
+                    // Inner medallion backdrop
+                    drawCircle(
+                        color = accentColor.copy(alpha = 0.16f * coreBreath),
+                        radius = innerRadius,
+                        center = center
+                    )
+                    drawCircle(
+                        color = accentColor.copy(alpha = 0.72f),
+                        radius = innerRadius,
+                        center = center,
+                        style = Stroke(width = 1.5.dp.toPx())
+                    )
+                }
+
+                // Fingerprint Icon + Clipped Horizontal Laser Scan Sweep
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("vault_biometric_unlock_button")
+                        .size(40.dp)
+                        .clip(CircleShape),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Fingerprint,
-                        contentDescription = null,
-                        tint = ShieldEmerald,
-                        modifier = Modifier.size(22.dp)
+                        contentDescription = stringResource(R.string.vault_biometric_unlock_action),
+                        tint = accentColor,
+                        modifier = Modifier.size(30.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.vault_biometric_unlock_action),
-                        style = MaterialTheme.typography.labelLarge
-                    )
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val beamY = size.height * (0.12f + 0.76f * scanSweep)
+                        val glowHalf = size.height * 0.22f
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    accentColor.copy(alpha = if (isScanning) 0.42f else 0.24f),
+                                    Color.Transparent
+                                ),
+                                startY = beamY - glowHalf,
+                                endY = beamY + glowHalf
+                            )
+                        )
+                        drawLine(
+                            color = accentColor.copy(alpha = if (isScanning) 0.95f else 0.65f),
+                            start = Offset(0f, beamY),
+                            end = Offset(size.width, beamY),
+                            strokeWidth = 2.dp.toPx()
+                        )
+                    }
                 }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = if (isScanning) {
+                        stringResource(R.string.vault_biometric_scanning_title)
+                    } else {
+                        stringResource(R.string.vault_biometric_unlock_action)
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = when {
+                        isScanning -> stringResource(R.string.vault_biometric_prompt_subtitle)
+                        hasError -> stringResource(R.string.vault_biometric_retry_subtitle)
+                        else -> stringResource(R.string.vault_biometric_ready_subtitle)
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (hasError) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

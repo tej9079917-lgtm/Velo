@@ -726,13 +726,115 @@
               <input id="pw-master-confirm" type="password" class="text-input hidden" placeholder="Confirm Master Passphrase" />
               <button type="button" id="btn-pw-gen-master" class="small-btn hidden">Generate Strong Master Passphrase</button>
               <button type="submit" id="pw-auth-submit" class="primary-btn">Unlock</button>
-              <button type="button" id="btn-pw-hello-unlock" class="hello-unlock-btn hidden">Unlock with Windows Hello (Fingerprint / Face / PIN)</button>
+              <button type="button" id="btn-pw-hello-unlock" class="hello-scanner-card hidden" data-scan-state="idle">
+                <span class="hello-scanner-medallion" aria-hidden="true">
+                  <span class="hello-sonar-ring ring-1"></span>
+                  <span class="hello-sonar-ring ring-2"></span>
+                  <span class="hello-sonar-ring ring-3"></span>
+                  <span class="hello-scanner-core">
+                    <svg class="hello-fp-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4" />
+                      <path d="M14 13.12c0 2.38 0 6.38-1 8.88" />
+                      <path d="M17.29 21.02c.12-.6.43-2.3.5-3.02" />
+                      <path d="M2 12a10 10 0 0 1 18-6" />
+                      <path d="M2 16h.01" />
+                      <path d="M21.8 16c.2-2 .131-5.354 0-6" />
+                      <path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2" />
+                      <path d="M8.65 22c.21-.66.45-1.32.57-2" />
+                      <path d="M9 6.8a6 6 0 0 1 9 5.2v2" />
+                    </svg>
+                    <span class="hello-scan-sweep"></span>
+                  </span>
+                </span>
+                <span class="hello-scanner-copy">
+                  <strong id="pw-hello-btn-title">Unlock with Windows Hello</strong>
+                  <span id="pw-hello-btn-sub">Fingerprint, Face, or Windows PIN ready — click to scan</span>
+                </span>
+              </button>
               <p id="pw-hello-auth-hint" class="modal-sub hidden" style="text-align:center; margin-top:4px;"></p>
             </form>
           </div>
 
           <!-- Unlocked State -->
           <div id="pw-unlocked-view" class="hidden">
+            <!-- Password Vault Security Audit Dashboard -->
+            <div id="pw-audit-card" class="pw-audit-card">
+              <button type="button" id="btn-pw-audit-toggle" class="pw-audit-header-btn" aria-expanded="false">
+                <div class="pw-audit-header-left">
+                  <span id="pw-audit-mini-score" class="pw-audit-mini-score">--</span>
+                  <div class="pw-audit-header-meta">
+                    <div class="pw-audit-title-row">
+                      <strong>Password Security Audit</strong>
+                      <span id="pw-audit-rating-pill" class="pw-audit-rating-pill">Scanning...</span>
+                    </div>
+                    <span id="pw-audit-summary-text" class="modal-sub" style="margin:0;">Analyzing weak, reused, and compromised passwords...</span>
+                  </div>
+                </div>
+                <span id="pw-audit-chevron" class="pw-audit-chevron" aria-hidden="true">&#9662;</span>
+              </button>
+
+              <div id="pw-audit-body" class="pw-audit-body hidden">
+                <div class="pw-audit-overview">
+                  <div class="pw-audit-ring-wrap">
+                    <svg class="pw-audit-ring-svg" viewBox="0 0 84 84">
+                      <circle class="pw-audit-ring-track" cx="42" cy="42" r="35" />
+                      <circle id="pw-audit-ring-arc" class="pw-audit-ring-arc" cx="42" cy="42" r="35" stroke-dasharray="219.91" stroke-dashoffset="219.91" />
+                    </svg>
+                    <div class="pw-audit-ring-center">
+                      <strong id="pw-audit-ring-score">--</strong>
+                      <span>/100</span>
+                    </div>
+                  </div>
+                  <div class="pw-audit-breakdown-col">
+                    <div class="pw-audit-breakdown-title">Strength Score Breakdown</div>
+                    <div class="pw-audit-bar-track" id="pw-audit-breakdown-bar">
+                      <div id="pw-audit-bar-strong" class="pw-audit-bar-seg seg-strong" style="width:0%"></div>
+                      <div id="pw-audit-bar-fair" class="pw-audit-bar-seg seg-fair" style="width:0%"></div>
+                      <div id="pw-audit-bar-weak" class="pw-audit-bar-seg seg-weak" style="width:0%"></div>
+                    </div>
+                    <div class="pw-audit-legend">
+                      <span class="pw-audit-legend-item"><i class="dot-strong"></i>Strong <b id="pw-audit-cnt-strong">0</b></span>
+                      <span class="pw-audit-legend-item"><i class="dot-fair"></i>Fair <b id="pw-audit-cnt-fair">0</b></span>
+                      <span class="pw-audit-legend-item"><i class="dot-weak"></i>Weak <b id="pw-audit-cnt-weak">0</b></span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pw-audit-metrics-grid">
+                  <div class="pw-audit-metric-tile" id="pw-metric-compromised">
+                    <strong id="pw-audit-cnt-compromised">0</strong>
+                    <span>Compromised</span>
+                  </div>
+                  <div class="pw-audit-metric-tile" id="pw-metric-reused">
+                    <strong id="pw-audit-cnt-reused">0</strong>
+                    <span>Reused</span>
+                  </div>
+                  <div class="pw-audit-metric-tile" id="pw-metric-weak">
+                    <strong id="pw-audit-cnt-weak-tile">0</strong>
+                    <span>Weak</span>
+                  </div>
+                </div>
+
+                <div class="pw-audit-hibp-bar">
+                  <div>
+                    <strong>Live Breach Check (HIBP k-Anonymity)</strong>
+                    <p id="pw-audit-hibp-status" class="modal-sub" style="margin:2px 0 0;">Only the first 5 characters of each SHA-1 hash are checked — passwords never leave this PC.</p>
+                  </div>
+                  <button type="button" id="btn-pw-audit-hibp" class="small-btn">Check Live Breaches</button>
+                </div>
+
+                <div class="filter-pills" id="pw-audit-filters">
+                  <button type="button" class="filter-chip active" data-audit-filter="issues">All Issues (0)</button>
+                  <button type="button" class="filter-chip" data-audit-filter="compromised">Compromised (0)</button>
+                  <button type="button" class="filter-chip" data-audit-filter="reused">Reused (0)</button>
+                  <button type="button" class="filter-chip" data-audit-filter="weak">Weak (0)</button>
+                  <button type="button" class="filter-chip" data-audit-filter="strong">Strong (0)</button>
+                </div>
+
+                <div id="pw-audit-findings" class="pw-audit-findings-list"></div>
+              </div>
+            </div>
+
             <!-- Windows Hello Quick Unlock Control -->
             <div id="pw-hello-bar" class="pw-hello-bar">
               <div>
@@ -834,12 +936,16 @@
               </div>
             </div>
 
+            <div id="pw-editing-banner" class="pw-editing-banner hidden">
+              <span id="pw-editing-banner-text">Updating existing login with a freshly generated password</span>
+              <button type="button" id="btn-pw-cancel-edit" class="small-btn">Cancel Edit</button>
+            </div>
             <form id="pw-add-form" class="pw-grid-form" autocomplete="off">
               <input id="pw-site-name" type="text" class="text-input" placeholder="Site Name (e.g. GitHub)" required />
               <input id="pw-site-url" type="text" class="text-input" placeholder="Website URL" />
               <input id="pw-username" type="text" class="text-input" placeholder="Username / Email" required />
               <input id="pw-secret" type="password" class="text-input" placeholder="Password" required />
-              <button type="submit" class="primary-btn">Encrypt &amp; Save</button>
+              <button type="submit" id="btn-pw-save-submit" class="primary-btn">Encrypt &amp; Save</button>
             </form>
             <div id="pw-entries-list" class="item-list"></div>
           </div>

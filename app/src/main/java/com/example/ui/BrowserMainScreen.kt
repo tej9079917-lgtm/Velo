@@ -2390,7 +2390,10 @@ fun BrowserMainScreen(
                     onOpenSpeedTest = { viewModel.setOverlay(ActiveOverlay.SPEED_TEST) },
                     onOpenSecretVaultSetup = {
                         viewModel.clearSecretVaultError()
-                        viewModel.setOverlay(ActiveOverlay.SECRET_VAULT_SETUP)
+                        viewModel.setOverlay(
+                            if (isSecretVaultUnlocked) ActiveOverlay.SECRET_MEDIA_VAULT
+                            else ActiveOverlay.SECRET_VAULT_SETUP
+                        )
                     },
                     onOpenPageControls = {
                         viewModel.setOverlay(ActiveOverlay.NONE)
@@ -2740,6 +2743,9 @@ fun BrowserMainScreen(
                     isCurrentlyUnlocked = isSecretVaultUnlocked,
                     isBusy = secretVaultBusy,
                     errorMessage = secretVaultError,
+                    onUnlockWithCode = { code ->
+                        viewModel.unlockSecretVaultWithCode(code)
+                    },
                     onSaveCode = { newCode, confirm, current ->
                         viewModel.setupOrChangeSecretCode(newCode, confirm, current)
                     },
@@ -2926,43 +2932,51 @@ fun BrowserMainScreen(
                                 onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
                             )
 
-                            is VaultGateState.Locked -> VaultUnlockScreen(
-                                isSetupMode = false,
-                                vaultConfig = gate.config,
-                                isBusy = vaultBusy,
-                                errorMessage = vaultError,
-                                isBiometricEnabled = isVaultBiometricEnabled,
-                                lockReason = vaultLockReason,
-                                lockEventId = vaultLockEventId,
-                                isAppInForeground = isAppInForeground,
-                                onTriggerBiometricUnlock = {
-                                    val hostActivity = context.findFragmentActivity()
-                                    if (hostActivity == null) {
-                                        viewModel.reportVaultBiometricError(
-                                            "Biometric prompt unavailable in current window.",
-                                            isUserCanceled = false
-                                        )
-                                    } else {
-                                        val isResumeAfterIdle = vaultLockReason == VaultLockReason.INACTIVITY ||
-                                            vaultLockReason == VaultLockReason.BACKGROUND
-                                        BiometricVaultManager.authenticate(
-                                            activity = hostActivity,
-                                            title = biometricPromptTitle,
-                                            subtitle = if (isResumeAfterIdle) biometricResumeSubtitle else biometricPromptSubtitle,
-                                            onSuccess = {
-                                                viewModel.unlockVaultWithBiometricsAfterAuth(gate.config)
-                                            },
-                                            onError = { msg, canceled ->
-                                                viewModel.reportVaultBiometricError(msg, canceled)
-                                            }
-                                        )
-                                    }
-                                },
-                                onCreateVault = { _, _ -> },
-                                onUnlockVault = { passphrase, cfg -> viewModel.unlockExistingVault(passphrase, cfg) },
-                                onClearError = { viewModel.clearVaultError() },
-                                onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
-                            )
+                            is VaultGateState.Locked -> {
+                                var isBiometricPromptScanning by remember(vaultLockEventId) { mutableStateOf(false) }
+                                VaultUnlockScreen(
+                                    isSetupMode = false,
+                                    vaultConfig = gate.config,
+                                    isBusy = vaultBusy,
+                                    errorMessage = vaultError,
+                                    isBiometricEnabled = isVaultBiometricEnabled,
+                                    isBiometricScanning = isBiometricPromptScanning,
+                                    lockReason = vaultLockReason,
+                                    lockEventId = vaultLockEventId,
+                                    isAppInForeground = isAppInForeground,
+                                    onTriggerBiometricUnlock = {
+                                        val hostActivity = context.findFragmentActivity()
+                                        if (hostActivity == null) {
+                                            isBiometricPromptScanning = false
+                                            viewModel.reportVaultBiometricError(
+                                                "Biometric prompt unavailable in current window.",
+                                                isUserCanceled = false
+                                            )
+                                        } else {
+                                            isBiometricPromptScanning = true
+                                            val isResumeAfterIdle = vaultLockReason == VaultLockReason.INACTIVITY ||
+                                                vaultLockReason == VaultLockReason.BACKGROUND
+                                            BiometricVaultManager.authenticate(
+                                                activity = hostActivity,
+                                                title = biometricPromptTitle,
+                                                subtitle = if (isResumeAfterIdle) biometricResumeSubtitle else biometricPromptSubtitle,
+                                                onSuccess = {
+                                                    isBiometricPromptScanning = false
+                                                    viewModel.unlockVaultWithBiometricsAfterAuth(gate.config)
+                                                },
+                                                onError = { msg, canceled ->
+                                                    isBiometricPromptScanning = false
+                                                    viewModel.reportVaultBiometricError(msg, canceled)
+                                                }
+                                            )
+                                        }
+                                    },
+                                    onCreateVault = { _, _ -> },
+                                    onUnlockVault = { passphrase, cfg -> viewModel.unlockExistingVault(passphrase, cfg) },
+                                    onClearError = { viewModel.clearVaultError() },
+                                    onClose = { viewModel.setOverlay(ActiveOverlay.NONE) }
+                                )
+                            }
 
                             is VaultGateState.Error -> {
                                 BackHandler { viewModel.setOverlay(ActiveOverlay.NONE) }

@@ -232,15 +232,17 @@ fun VideoPlayerSheet(
     var activeQualityLabel by remember(activeQueueItem?.id) {
         mutableStateOf(currentVariants.firstOrNull()?.first ?: "Auto")
     }
-    var isPrepared by remember(activeSource) { mutableStateOf(false) }
-    var isPlaying by remember(activeSource) { mutableStateOf(false) }
-    var errorMessage by remember(activeSource) { mutableStateOf<String?>(null) }
-    var durationMs by remember(activeSource) { mutableIntStateOf(0) }
-    var positionMs by remember(activeSource) {
+    var isPrepared by remember(activeQueueItem?.id, activeSource) { mutableStateOf(false) }
+    var isPlaying by remember(activeQueueItem?.id, activeSource) { mutableStateOf(false) }
+    var errorMessage by remember(activeQueueItem?.id, activeSource) { mutableStateOf<String?>(null) }
+    var durationMs by remember(activeQueueItem?.id, activeSource) { mutableIntStateOf(0) }
+    var positionMs by remember(activeQueueItem?.id, activeSource) {
         mutableIntStateOf(if (currentIndex == (request?.initialQueueIndex ?: 0)) request?.initialPositionMs ?: 0 else 0)
     }
-    var videoWidth by remember(activeSource) { mutableIntStateOf(16) }
-    var videoHeight by remember(activeSource) { mutableIntStateOf(9) }
+    var isScrubbing by remember(activeQueueItem?.id, activeSource) { mutableStateOf(false) }
+    var scrubPreviewMs by remember(activeQueueItem?.id, activeSource) { mutableIntStateOf(0) }
+    var videoWidth by remember(activeQueueItem?.id, activeSource) { mutableIntStateOf(16) }
+    var videoHeight by remember(activeQueueItem?.id, activeSource) { mutableIntStateOf(9) }
 
     // Live Stream Format & Codec Inspector state
     var activeStreamInfo by remember(activeSource) {
@@ -329,6 +331,28 @@ fun VideoPlayerSheet(
 
     val exoPlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
     val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
+    val attachedSurfacePair = remember { mutableStateOf<Pair<ExoPlayer?, TextureView?>>(null to null) }
+    var retryCounter by remember(activeSource) { mutableIntStateOf(0) }
+
+    fun bindTextureViewIfNeeded(player: ExoPlayer?, tv: TextureView?) {
+        if (player == null || tv == null) return
+        val current = attachedSurfacePair.value
+        if (current.first === player && current.second === tv) return
+        player.setVideoTextureView(tv)
+        attachedSurfacePair.value = player to tv
+    }
+
+    fun attachDspIfNeeded(state: AudioDspState) {
+        val needsDsp = state.eqEnabled || state.bassBoostPercent > 0 || state.volumeBoostPercent > 100
+        if (!needsDsp) return
+        val sessionId = exoPlayerRef.value?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET
+        if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+            val labels = dspController.attach(sessionId, state)
+            if (labels != dspState.bandLabels) {
+                dspState = state.copy(bandLabels = labels)
+            }
+        }
+    }
 
     fun showHud(msg: String) {
         gestureHudText = msg
@@ -379,7 +403,11 @@ fun VideoPlayerSheet(
         val baseVol = (clamped.coerceAtMost(100) / 100f)
         exoPlayerRef.value?.volume = baseVol
         val boostPct = clamped.coerceAtLeast(100)
-        dspState = dspState.copy(volumeBoostPercent = boostPct)
+        val updatedDsp = dspState.copy(volumeBoostPercent = boostPct)
+        dspState = updatedDsp
+        if (boostPct > 100) {
+            attachDspIfNeeded(updatedDsp)
+        }
         dspController.setVolumeBoostPercent(boostPct)
     }
 
@@ -698,7 +726,7 @@ fun VideoPlayerSheet(
     }
 
     // Engine B: Jetpack Media3 ExoPlayer for all container formats & adaptive streams
-    DisposableEffect(activeQueueItem?.id, activeSource, isRawYuvMode, isAudioOnly) {
+    DisposableEffect(activeQueueItem?.id, activeSource, isRawYuvMode, isAudioOnly, retryCounter) {
         val src = activeSource.trim()
         val activeOwner = if (isAudioOnly) {
             com.example.media.PlaybackOwner.FULL_AUDIO
@@ -708,6 +736,7 @@ fun VideoPlayerSheet(
         if (isAudioOnly) {
             // Detach any stale video TextureView immediately when switching to Music/Audio mode
             textureViewRef.value = null
+            attachedSurfacePair.value = null to null
         }
         if (isRawYuvMode || src.isEmpty()) {
             onDispose { }
@@ -722,7 +751,8 @@ fun VideoPlayerSheet(
             audioTracks = emptyList()
 
             val attachDsp: (Int) -> Unit = { sessionId ->
-                if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                val needsDsp = dspState.eqEnabled || dspState.bassBoostPercent > 0 || dspState.volumeBoostPercent > 100
+                if (needsDsp && sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
                     val labels = dspController.attach(sessionId, dspState)
                     dspState = dspState.copy(bandLabels = labels)
                 }
@@ -766,7 +796,7 @@ fun VideoPlayerSheet(
                     isPlaying = playing
                     if (playing) {
                         mediaCoordinator.claimPlayback(activeOwner, isAudioOnly = isAudioOnly)
-                    } else {
+                    } else if (!player.playWhenReady || player.playbackState == Player.STATE_ENDED || player.playbackState == Player.STATE_IDLE) {
                         mediaCoordinator.releasePlayback(activeOwner)
                     }
                 }
@@ -798,7 +828,7 @@ fun VideoPlayerSheet(
                     )
                     val fmtTag = containerSpec?.name ?: VideoFormatRegistry.extractExtension(currentTitle.ifBlank { src }).uppercase().ifBlank { "Stream" }
                     errorMessage = "Unable to decode $fmtTag on this device (${error.errorCodeName}). " +
-                        "You can inspect device codec support or open this file in an external player."
+                        "Tap Retry, inspect device codec support, or open in an external player."
                     isPrepared = false
                     isPlaying = false
                     mediaCoordinator.releasePlayback(activeOwner)
@@ -807,7 +837,7 @@ fun VideoPlayerSheet(
 
             player.addListener(listener)
             if (!isAudioOnly) {
-                textureViewRef.value?.let { player.setVideoTextureView(it) }
+                bindTextureViewIfNeeded(player, textureViewRef.value)
             }
             try {
                 player.setMediaItem(VeloExoPlayerFactory.buildMediaItem(src))
@@ -826,6 +856,9 @@ fun VideoPlayerSheet(
                 dspController.release()
                 player.removeListener(listener)
                 player.clearVideoTextureView(textureViewRef.value)
+                if (attachedSurfacePair.value.first === player) {
+                    attachedSurfacePair.value = null to null
+                }
                 player.release()
                 if (exoPlayerRef.value === player) {
                     exoPlayerRef.value = null
@@ -841,12 +874,14 @@ fun VideoPlayerSheet(
             val player = exoPlayerRef.value
             if (player != null) {
                 val pos = player.currentPosition.coerceAtLeast(0L).toInt()
-                positionMs = pos
+                if (!isScrubbing) {
+                    positionMs = pos
+                }
                 val dur = player.duration
                 if (dur > 0L) durationMs = dur.toInt()
                 val a = abPointAMs
                 val b = abPointBMs
-                if (a != null && b != null && b > a + 500 && pos >= b) {
+                if (!isScrubbing && a != null && b != null && b > a + 500 && pos >= b) {
                     player.seekTo(a.toLong())
                     positionMs = a
                 }
@@ -1087,12 +1122,12 @@ fun VideoPlayerSheet(
                         factory = { ctx ->
                             TextureView(ctx).also { tv ->
                                 textureViewRef.value = tv
-                                exoPlayerRef.value?.setVideoTextureView(tv)
+                                bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                             }
                         },
                         update = { tv ->
                             textureViewRef.value = tv
-                            exoPlayerRef.value?.setVideoTextureView(tv)
+                            bindTextureViewIfNeeded(exoPlayerRef.value, tv)
                         },
                         modifier = baseModifier.graphicsLayer(
                             scaleX = effectiveScale,
@@ -1128,16 +1163,25 @@ fun VideoPlayerSheet(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
+                                    errorMessage = null
+                                    retryCounter += 1
+                                },
+                                modifier = Modifier.testTag("player_retry_button")
+                            ) {
+                                Text("Retry")
+                            }
+                            OutlinedButton(
+                                onClick = {
                                     try {
                                         val inferredMime = VideoFormatRegistry.inferVideoFormat(
                                             currentTitle.ifBlank { activeSource },
                                             activeQueueItem?.mimeType.orEmpty()
-                                        )?.second ?: "video/*"
+                                        )?.second ?: if (isAudioOnly) "audio/*" else "video/*"
                                         val intent = Intent(Intent.ACTION_VIEW).apply {
                                             setDataAndType(activeSource.toUri(), inferredMime)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Open video with"))
+                                        context.startActivity(Intent.createChooser(intent, "Open media with"))
                                     } catch (_: Exception) {
                                         onShowNotice("No external player available for this file.")
                                     }
@@ -1146,14 +1190,16 @@ fun VideoPlayerSheet(
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("External Player")
-                            }
-                            OutlinedButton(onClick = { showFormatsDialog = true }) {
-                                Text("Codecs Info", color = Color.White)
+                                Text("External", color = Color.White)
                             }
                         }
-                        TextButton(onClick = { showOpenUrlDialog = true }) {
-                            Text("Try Another Stream URL")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { showFormatsDialog = true }) {
+                                Text("Codecs Info", color = Color.White)
+                            }
+                            TextButton(onClick = { showOpenUrlDialog = true }) {
+                                Text("Try Another URL")
+                            }
                         }
                     }
                 }
@@ -1368,21 +1414,30 @@ fun VideoPlayerSheet(
                     }
                 }
 
-                // Scrubber Bar
+                // Scrubber Bar (buffered scrub state prevents ticker snap-back while dragging)
+                val displayPosMs = if (isScrubbing) scrubPreviewMs else positionMs
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = formatMillis(positionMs),
+                        text = formatMillis(displayPosMs),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFontFamily,
                         color = Color.White
                     )
                     Slider(
-                        value = if (durationMs > 0) positionMs.toFloat().coerceIn(0f, durationMs.toFloat()) else 0f,
-                        onValueChange = { target -> seekActivePlayback(target.toInt()) },
+                        value = if (durationMs > 0) displayPosMs.toFloat().coerceIn(0f, durationMs.toFloat()) else 0f,
+                        onValueChange = { target ->
+                            isScrubbing = true
+                            scrubPreviewMs = target.toInt()
+                        },
+                        onValueChangeFinished = {
+                            val target = scrubPreviewMs
+                            isScrubbing = false
+                            seekActivePlayback(target)
+                        },
                         valueRange = 0f..(durationMs.coerceAtLeast(1).toFloat()),
                         modifier = Modifier.weight(1f).testTag("player_scrubber_slider")
                     )
@@ -1686,7 +1741,9 @@ fun VideoPlayerSheet(
         EqualizerAndBoostDialog(
             dspState = dspState,
             onToggleEq = { enabled ->
-                dspState = dspState.copy(eqEnabled = enabled)
+                val updated = dspState.copy(eqEnabled = enabled)
+                dspState = updated
+                if (enabled) attachDspIfNeeded(updated)
                 dspController.setEqEnabled(enabled)
             },
             onSelectPreset = { preset ->
@@ -1696,18 +1753,23 @@ fun VideoPlayerSheet(
                     bandLevelsNormalized = preset.normalizedBands
                 )
                 dspState = updated
+                attachDspIfNeeded(updated)
                 dspController.applyFullState(updated)
             },
             onBandChanged = { idx, norm ->
                 val mutable = dspState.bandLevelsNormalized.toMutableList()
                 while (mutable.size <= idx) mutable.add(0f)
                 mutable[idx] = norm
-                dspState = dspState.copy(eqEnabled = true, bandLevelsNormalized = mutable)
+                val updated = dspState.copy(eqEnabled = true, bandLevelsNormalized = mutable)
+                dspState = updated
+                attachDspIfNeeded(updated)
                 dspController.setEqEnabled(true)
                 dspController.setBandNormalized(idx, norm)
             },
             onBassBoostChanged = { pct ->
-                dspState = dspState.copy(bassBoostPercent = pct)
+                val updated = dspState.copy(bassBoostPercent = pct)
+                dspState = updated
+                if (pct > 0) attachDspIfNeeded(updated)
                 dspController.setBassBoostPercent(pct)
             },
             onVolumeBoostChanged = { pct ->
@@ -1880,7 +1942,24 @@ fun VideoPlayerSheet(
     if (showOpenUrlDialog) {
         OpenStreamUrlDialog(
             onOpenUrl = { url ->
-                onOpenStreamUrl(url)
+                val cleanUrl = url.trim()
+                if (cleanUrl.isNotEmpty()) {
+                    val ext = VideoFormatRegistry.extractExtension(cleanUrl)
+                    val isAudioStream = !VideoFormatRegistry.isVideoSource(cleanUrl, null) && ext in VideoFormatRegistry.allAudioExtensions
+                    val streamItem = MediaQueueItem(
+                        title = cleanUrl.substringAfterLast('/').substringBefore('?').ifBlank {
+                            if (isAudioStream) "Network Audio Stream" else "Network Media Stream"
+                        },
+                        source = cleanUrl,
+                        isLocalFile = false,
+                        isAudioOnly = isAudioStream
+                    )
+                    activeSourceOverride = null
+                    queue = queue + streamItem
+                    currentIndex = queue.lastIndex
+                } else {
+                    onOpenStreamUrl(url)
+                }
                 showOpenUrlDialog = false
             },
             onDismiss = { showOpenUrlDialog = false }

@@ -68,4 +68,8 @@
     <string name="google_auth_external_action">Chrome Tab</string>
     <string name="appearance_studio_action">UI &amp; Wallpaper Studio</string>
     <string name="customize_ui_cd">Customize browser UI style and wallpaper</string>
+    <string name="vault_security_audit_title">Password Security Audit</string>
+    <string name="vault_biometric_scanning_title">Scanning Fingerprint / Biometrics…</string>
+    <string name="vault_biometric_ready_subtitle">Tap the sensor pulse to verify with Fingerprint, Face, or Device PIN</string>
+    <string name="vault_biometric_retry_subtitle">Verification interrupted — tap to scan again</string>
 </resources>

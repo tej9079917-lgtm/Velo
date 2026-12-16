@@ -90,6 +90,8 @@ import com.example.browser.VaultCredential
 import com.example.crypto.BiometricAvailability
 import com.example.crypto.E2EECryptoEngine
 import com.example.crypto.E2EECryptoEngine.PasswordGeneratorMode
+import com.example.crypto.PasswordAuditFinding
+import com.example.crypto.PasswordSecurityAuditor
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
@@ -127,8 +129,34 @@ fun PasswordVaultSheet(
     var searchQuery by remember { mutableStateOf("") }
     var editingCredential by remember { mutableStateOf<VaultCredential?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
-    var prefilledPasswordForCreate by remember { mutableStateOf("") }
+    var prefilledPasswordForEditor by remember { mutableStateOf<String?>(null) }
     var isGeneratorExpanded by remember { mutableStateOf(false) }
+    var isAuditExpanded by remember { mutableStateOf(false) }
+    var isCheckingHibp by remember { mutableStateOf(false) }
+    var hibpBreachCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var hibpStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    val auditReport = remember(credentials, hibpBreachCounts) {
+        PasswordSecurityAuditor.analyzeVault(credentials, hibpBreachCounts)
+    }
+    val findingById = remember(auditReport) {
+        auditReport.findings.associateBy { it.credential.id }
+    }
+
+    val openFixCredential: (VaultCredential) -> Unit = { cred ->
+        onVaultUserActivity()
+        val freshStrong = E2EECryptoEngine.generateRandomPasswordResult(
+            length = 20,
+            includeUppercase = true,
+            includeLowercase = true,
+            includeDigits = true,
+            includeSymbols = true,
+            excludeAmbiguous = true
+        ).value
+        prefilledPasswordForEditor = freshStrong
+        editingCredential = cred
+        showCreateDialog = false
+    }
 
     val filtered = remember(credentials, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -210,7 +238,50 @@ fun PasswordVaultSheet(
                 }
             }
 
-            // Biometric / Device PIN Quick Unlock Card
+            LazyColumn(
+                contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            ) {
+                item(key = "vault_security_audit") {
+                    // Password Security Audit Dashboard (Weak / Reused / Compromised + Strength Breakdown)
+                    PasswordSecurityAuditSection(
+                report = auditReport,
+                isExpanded = isAuditExpanded,
+                isCheckingHibp = isCheckingHibp,
+                hibpStatusMessage = hibpStatusMessage,
+                onToggleExpanded = {
+                    onVaultUserActivity()
+                    isAuditExpanded = !isAuditExpanded
+                },
+                onRunHibpCheck = {
+                    if (isCheckingHibp || credentials.isEmpty()) return@PasswordSecurityAuditSection
+                    onVaultUserActivity()
+                    isCheckingHibp = true
+                    hibpStatusMessage = "Checking 5-char SHA-1 prefixes via HIBP k-anonymity..."
+                    scope.launch {
+                        val result = PasswordSecurityAuditor.checkHibpBreaches(credentials)
+                        isCheckingHibp = false
+                        result.onSuccess { counts ->
+                            hibpBreachCounts = counts
+                            val exposed = counts.values.count { it > 0 }
+                            hibpStatusMessage = if (exposed == 0) {
+                                "Live HIBP check passed — 0 passwords matched known public breaches."
+                            } else {
+                                "Live HIBP check found $exposed breached password${if (exposed == 1) "" else "s"} — rotate immediately."
+                            }
+                            onCopiedNotice(hibpStatusMessage.orEmpty())
+                        }.onFailure { err ->
+                            hibpStatusMessage = "Live breach check unavailable offline (${err.message ?: "network error"})."
+                        }
+                    }
+                },
+                onFixCredential = openFixCredential
+                    )
+                }
+
+                item(key = "vault_biometric_card") {
+                    // Biometric / Device PIN Quick Unlock Card
             val canToggleBiometrics = biometricAvailability is BiometricAvailability.Available || isBiometricEnabled
             val bioSubtitle = when {
                 isBiometricEnabled -> stringResource(R.string.vault_biometric_enabled_desc)
@@ -271,8 +342,10 @@ fun PasswordVaultSheet(
                     )
                 }
             }
+                }
 
-            // Password Vault Inactivity & Background Auto-Lock Card
+                item(key = "vault_autolock_card") {
+                    // Password Vault Inactivity & Background Auto-Lock Card
             val autoLockOptions = remember {
                 listOf(1 to "1m", 5 to "5m", 15 to "15m", 30 to "30m", 0 to "Off")
             }
@@ -382,8 +455,10 @@ fun PasswordVaultSheet(
                     }
                 }
             }
+                }
 
-            // Collapsible Secure Password & Passphrase Generator Studio Header + Body
+                item(key = "vault_generator_card") {
+                    // Collapsible Secure Password & Passphrase Generator Studio Header + Body
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(16.dp),
@@ -450,7 +525,7 @@ fun PasswordVaultSheet(
                                     onCopiedNotice("Generated secret copied (auto-clears in 30s).")
                                 },
                                 onUseGenerated = { generated ->
-                                    prefilledPasswordForCreate = generated
+                                    prefilledPasswordForEditor = generated
                                     editingCredential = null
                                     showCreateDialog = true
                                 }
@@ -459,77 +534,81 @@ fun PasswordVaultSheet(
                     }
                 }
             }
-
-            // Search Input
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search encrypted local logins...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                    .testTag("vault_search_input")
-            )
-
-            // Vault List
-            if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Key,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Text(
-                            text = if (credentials.isEmpty()) "Your Local Encrypted Vault is Empty"
-                            else "No Matching Logins",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = "All credentials are encrypted on-device with 3-Layer AES-256-GCM + HKDF + HMAC and never leave your phone.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                 }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
+
+                item(key = "vault_search_bar") {
+                    // Search Input
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search encrypted local logins...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .testTag("vault_search_input")
+                    )
+                }
+
+                // Vault List
+                if (filtered.isEmpty()) {
+                    item(key = "vault_empty_state") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 32.dp, vertical = 40.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(44.dp)
+                                )
+                                Text(
+                                    text = if (credentials.isEmpty()) "Your Local Encrypted Vault is Empty"
+                                    else "No Matching Logins",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                Text(
+                                    text = "All credentials are encrypted on-device with 3-Layer AES-256-GCM + HKDF + HMAC and never leave your phone.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
                     items(filtered, key = { it.id }) { cred ->
-                        CredentialCard(
-                            credential = cred,
-                            canAutofillOnPage = activePageUrl.startsWith("http"),
-                            onCopyUsername = {
-                                copyTextSecurely(context, scope, "Username", cred.username, sensitive = false)
-                                onCopiedNotice("Username copied.")
-                            },
-                            onCopyPassword = {
-                                copyTextSecurely(context, scope, "Password", cred.password, sensitive = true)
-                                onCopiedNotice("Password copied (auto-clears clipboard in 30s).")
-                            },
-                            onAutofill = { onAutofillCredential(cred) },
-                            onEdit = {
-                                prefilledPasswordForCreate = ""
-                                editingCredential = cred
-                            },
-                            onDelete = { onDeleteCredential(cred.id) }
-                        )
+                        val finding = findingById[cred.id]
+                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                            CredentialCard(
+                                credential = cred,
+                                auditFinding = finding,
+                                canAutofillOnPage = activePageUrl.startsWith("http"),
+                                onCopyUsername = {
+                                    copyTextSecurely(context, scope, "Username", cred.username, sensitive = false)
+                                    onCopiedNotice("Username copied.")
+                                },
+                                onCopyPassword = {
+                                    copyTextSecurely(context, scope, "Password", cred.password, sensitive = true)
+                                    onCopiedNotice("Password copied (auto-clears clipboard in 30s).")
+                                },
+                                onAutofill = { onAutofillCredential(cred) },
+                                onQuickFix = { openFixCredential(cred) },
+                                onEdit = {
+                                    prefilledPasswordForEditor = null
+                                    editingCredential = cred
+                                },
+                                onDelete = { onDeleteCredential(cred.id) }
+                            )
+                        }
                     }
                 }
             }
@@ -537,7 +616,7 @@ fun PasswordVaultSheet(
 
         FloatingActionButton(
             onClick = {
-                prefilledPasswordForCreate = ""
+                prefilledPasswordForEditor = null
                 editingCredential = null
                 showCreateDialog = true
             },
@@ -556,18 +635,18 @@ fun PasswordVaultSheet(
     if (showCreateDialog || editingCredential != null) {
         CredentialEditorDialog(
             existing = editingCredential,
-            initialPassword = if (editingCredential == null) prefilledPasswordForCreate else editingCredential!!.password,
+            initialPassword = prefilledPasswordForEditor ?: editingCredential?.password.orEmpty(),
             suggestedUrl = if (editingCredential == null) activePageUrl else editingCredential!!.siteUrl,
             onDismiss = {
                 showCreateDialog = false
                 editingCredential = null
-                prefilledPasswordForCreate = ""
+                prefilledPasswordForEditor = null
             },
             onSave = { siteName, siteUrl, username, password, notes ->
                 onSaveCredential(editingCredential?.id, siteName, siteUrl, username, password, notes)
                 showCreateDialog = false
                 editingCredential = null
-                prefilledPasswordForCreate = ""
+                prefilledPasswordForEditor = null
             }
         )
     }
@@ -683,7 +762,7 @@ fun PasswordGeneratorStudioPanel(
                 )
                 IconButton(
                     onClick = { regenerateNonce++ },
-                    modifier = Modifier.size(40.dp).testTag("regenerate_secret_button")
+                    modifier = Modifier.testTag("regenerate_secret_button")
                 ) {
                     Icon(
                         Icons.Default.Refresh,
@@ -877,10 +956,12 @@ fun PasswordGeneratorStudioPanel(
 @Composable
 private fun CredentialCard(
     credential: VaultCredential,
+    auditFinding: PasswordAuditFinding?,
     canAutofillOnPage: Boolean,
     onCopyUsername: () -> Unit,
     onCopyPassword: () -> Unit,
     onAutofill: () -> Unit,
+    onQuickFix: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -894,12 +975,19 @@ private fun CredentialCard(
         }
     }
 
+    val cardBorderColor = when {
+        auditFinding?.isCompromised == true -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+        auditFinding?.isReused == true -> WarningAmber.copy(alpha = 0.5f)
+        auditFinding?.isWeak == true -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+            .border(1.dp, cardBorderColor, RoundedCornerShape(18.dp))
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -929,10 +1017,10 @@ private fun CredentialCard(
                     }
                 }
                 Row {
-                    IconButton(onClick = onEdit, modifier = Modifier.size(40.dp)) {
+                    IconButton(onClick = onEdit) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit credential", modifier = Modifier.size(18.dp))
                     }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
+                    IconButton(onClick = onDelete) {
                         Icon(
                             Icons.Default.Delete,
                             contentDescription = "Delete credential",
@@ -941,6 +1029,13 @@ private fun CredentialCard(
                         )
                     }
                 }
+            }
+
+            if (auditFinding != null && auditFinding.hasIssue) {
+                CredentialAuditRiskBadges(
+                    finding = auditFinding,
+                    onQuickFix = onQuickFix
+                )
             }
 
             // Username Row
@@ -957,7 +1052,7 @@ private fun CredentialCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                IconButton(onClick = onCopyUsername, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onCopyUsername) {
                     Icon(Icons.Default.ContentCopy, contentDescription = "Copy username", modifier = Modifier.size(16.dp))
                 }
             }
@@ -981,14 +1076,14 @@ private fun CredentialCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    IconButton(onClick = { revealPassword = !revealPassword }, modifier = Modifier.size(40.dp)) {
+                    IconButton(onClick = { revealPassword = !revealPassword }) {
                         Icon(
                             imageVector = if (revealPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
                             contentDescription = if (revealPassword) "Hide password" else "Reveal password",
                             modifier = Modifier.size(16.dp)
                         )
                     }
-                    IconButton(onClick = onCopyPassword, modifier = Modifier.size(40.dp)) {
+                    IconButton(onClick = onCopyPassword) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy password", modifier = Modifier.size(16.dp))
                     }
                 }
@@ -998,7 +1093,7 @@ private fun CredentialCard(
                 FilledTonalButton(
                     onClick = onAutofill,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
                     Icon(Icons.Default.Password, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
