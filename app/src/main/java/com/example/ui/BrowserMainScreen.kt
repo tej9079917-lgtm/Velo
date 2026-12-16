@@ -228,6 +228,8 @@ fun BrowserMainScreen(
     val findState by viewModel.findState.collectAsStateWithLifecycle()
 
     val detectedVideos by viewModel.detectedVideosForActiveTab.collectAsStateWithLifecycle()
+    val deviceStorageState by viewModel.deviceStorageState.collectAsStateWithLifecycle()
+    val textFilePreview by viewModel.textFilePreview.collectAsStateWithLifecycle()
     val downloadedMedia by viewModel.downloadedMedia.collectAsStateWithLifecycle()
     val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val ongoingDownloads = remember(activeDownloads) {
@@ -385,6 +387,7 @@ fun BrowserMainScreen(
     val webFileChooserLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        viewModel.clearAwaitingSystemPicker()
         val callback = pendingWebFileCallback
         pendingWebFileCallback = null
         if (callback == null) return@rememberLauncherForActivityResult
@@ -454,18 +457,21 @@ fun BrowserMainScreen(
         }
 
         return try {
+            viewModel.markAwaitingSystemPicker()
             webFileChooserLauncher.launch(docIntent)
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             try {
                 val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
                 }
+                viewModel.markAwaitingSystemPicker()
                 webFileChooserLauncher.launch(Intent.createChooser(fallbackIntent, "Select file"))
                 true
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
+                viewModel.clearAwaitingSystemPicker()
                 pendingWebFileCallback = null
                 filePathCallback.onReceiveValue(null)
                 viewModel.showTransientBanner("No file picker available on this device.")
@@ -478,25 +484,36 @@ fun BrowserMainScreen(
     val localStorageFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
+        viewModel.clearAwaitingSystemPicker()
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (_: Exception) {
-            }
-            val mime = try {
-                context.contentResolver.getType(uri)
-            } catch (_: Exception) {
-                null
+            } catch (_: Throwable) {
             }
             viewModel.openExternalFile(
                 ExternalOpenRequest(
                     uriString = uri.toString(),
-                    mimeType = mime
-                )
+                    mimeType = null
+                ),
+                returnTo = if (activeOverlay == ActiveOverlay.VIDEO_DOWNLOADER) {
+                    ActiveOverlay.VIDEO_DOWNLOADER
+                } else {
+                    ActiveOverlay.NONE
+                }
             )
+        }
+    }
+
+    // Zero-permission SAF Folder Connector (ACTION_OPEN_DOCUMENT_TREE) for browsing internal storage folders inside Velo
+    val connectFolderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        viewModel.clearAwaitingSystemPicker()
+        if (treeUri != null) {
+            viewModel.connectStorageFolder(treeUri)
         }
     }
 
@@ -2696,6 +2713,7 @@ fun BrowserMainScreen(
                     onUpdateConfig = { viewModel.updateAppearanceConfig(it) },
                     onImportCustomWallpaper = { viewModel.importCustomWallpaper(it) },
                     onResetDefaults = { viewModel.resetAppearanceToStyleDefaults() },
+                    onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2708,11 +2726,13 @@ fun BrowserMainScreen(
                     activeDownloads = activeDownloads,
                     onRequestStoragePermission = { requestLegacyStorageIfNeeded() },
                     onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
-                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
+                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder(context) },
                     onBrowseDeviceFile = {
                         try {
+                            viewModel.markAwaitingSystemPicker()
                             localStorageFileLauncher.launch(arrayOf("*/*"))
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
+                            viewModel.clearAwaitingSystemPicker()
                             viewModel.showTransientBanner("Unable to launch device file picker.")
                         }
                     },
@@ -2769,6 +2789,26 @@ fun BrowserMainScreen(
                         viewModel.hideDownloadedItemInVault(item)
                     },
                     onDeleteDownloaded = { viewModel.deleteDownloadedMedia(it) },
+                    deviceStorageState = deviceStorageState,
+                    textFilePreview = textFilePreview,
+                    onConnectStorageFolder = {
+                        try {
+                            viewModel.markAwaitingSystemPicker()
+                            connectFolderTreeLauncher.launch(null)
+                        } catch (_: Throwable) {
+                            viewModel.clearAwaitingSystemPicker()
+                            viewModel.showTransientBanner("No folder connector available on this device. Use System Picker instead.")
+                        }
+                    },
+                    onDisconnectStorageFolder = { viewModel.disconnectStorageFolder() },
+                    onRefreshStorageFolder = { viewModel.refreshConnectedStorageFolder() },
+                    onToggleMirrorDownloads = { enabled -> viewModel.setMirrorDownloadsToConnectedFolder(enabled) },
+                    onNavigateStorageBreadcrumb = { idx -> viewModel.navigateStorageBreadcrumb(idx) },
+                    onOpenStorageEntry = { entry -> viewModel.openStorageEntry(entry) },
+                    onShareStorageEntry = { entry -> viewModel.shareStorageEntry(entry, context) },
+                    onHideStorageEntryInVault = { entry -> viewModel.hideStorageEntryInVault(entry) },
+                    onDeleteStorageEntry = { entry -> viewModel.deleteStorageEntry(entry) },
+                    onCloseTextPreview = { viewModel.closeTextFilePreview() },
                     onDismiss = { viewModel.setOverlay(ActiveOverlay.NONE) }
                 )
 
@@ -2810,6 +2850,7 @@ fun BrowserMainScreen(
                         viewModel.setMediaBackgroundAudioRunning(active, title, subtitle)
                     },
                     onShowNotice = { msg -> viewModel.showTransientBanner(msg) },
+                    onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
                     onDismiss = { viewModel.closeVideoPlayer() }
                 )
 
@@ -2850,7 +2891,7 @@ fun BrowserMainScreen(
                     onOpenExportedImage = { img -> viewModel.openDownloadedItem(img) },
                     onShareExportedImage = { img -> viewModel.shareDownloadedItem(img) },
                     onClearExportedImages = { viewModel.clearLastExportedPdfImages() },
-                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder() },
+                    onOpenDownloadsFolder = { viewModel.openSystemDownloadsFolder(context) },
                     onExportPdfToUri = { doc, uri -> viewModel.exportPdfToUri(doc, uri) },
                     onHidePdfInVault = { doc ->
                         viewModel.hideLocalFileInSecretVault(
@@ -2862,6 +2903,7 @@ fun BrowserMainScreen(
                         )
                     },
                     onDeletePdf = { viewModel.deletePdfDocument(it) },
+                    onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
                     onDismiss = {
                         viewModel.closeActivePdfDocument()
                         viewModel.setOverlay(ActiveOverlay.NONE)
@@ -2918,6 +2960,7 @@ fun BrowserMainScreen(
                                 viewModel.clearSecretVaultError()
                                 viewModel.setOverlay(ActiveOverlay.SECRET_VAULT_SETUP)
                             },
+                            onBeforeLaunchSystemPicker = { viewModel.markAwaitingSystemPicker() },
                             onLockAndClose = { viewModel.lockSecretMediaVault() }
                         )
                     } else {

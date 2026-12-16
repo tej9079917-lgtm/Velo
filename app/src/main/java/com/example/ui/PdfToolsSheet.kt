@@ -121,6 +121,7 @@ fun PdfToolsSheet(
     onExportPdfToUri: (PdfDocumentItem, Uri) -> Unit,
     onHidePdfInVault: (PdfDocumentItem) -> Unit,
     onDeletePdf: (PdfDocumentItem) -> Unit,
+    onBeforeLaunchSystemPicker: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var pendingExportDoc by remember { mutableStateOf<Pair<PdfDocumentItem, Int>?>(null) }
@@ -138,6 +139,7 @@ fun PdfToolsSheet(
             onOpenExportedImage = onOpenExportedImage,
             onShareExportedImage = onShareExportedImage,
             onHideInVault = { onHidePdfInVault(activePdf) },
+            onBeforeLaunchSystemPicker = onBeforeLaunchSystemPicker,
             onClose = onCloseActivePdf
         )
         pendingExportDoc?.let { (doc, curPage) ->
@@ -252,7 +254,12 @@ fun PdfToolsSheet(
                         accent = ShieldEmerald,
                         enabled = !isBusy,
                         onClick = {
-                            pickPdfForImagesLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                            onBeforeLaunchSystemPicker()
+                            try {
+                                pickPdfForImagesLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                            } catch (_: Throwable) {
+                                try { pickPdfForImagesLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
+                            }
                         },
                         tag = "pdf_to_images_pick_button",
                         modifier = Modifier.weight(1f)
@@ -264,7 +271,12 @@ fun PdfToolsSheet(
                         accent = MaterialTheme.colorScheme.primary,
                         enabled = !isBusy,
                         onClick = {
-                            openPdfLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                            onBeforeLaunchSystemPicker()
+                            try {
+                                openPdfLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
+                            } catch (_: Throwable) {
+                                try { openPdfLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
+                            }
                         },
                         tag = "pdf_open_file_button",
                         modifier = Modifier.weight(1f)
@@ -294,12 +306,13 @@ fun PdfToolsSheet(
                         accent = WarningAmber,
                         enabled = !isBusy,
                         onClick = {
+                            onBeforeLaunchSystemPicker()
                             try {
                                 pickImagesLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
-                            } catch (_: Exception) {
-                                pickImagesFallbackLauncher.launch(arrayOf("image/*"))
+                            } catch (_: Throwable) {
+                                try { pickImagesFallbackLauncher.launch(arrayOf("image/*")) } catch (_: Throwable) {}
                             }
                         },
                         tag = "pdf_images_convert_button",
@@ -682,6 +695,7 @@ private fun PdfReaderView(
     onOpenExportedImage: (DownloadedMediaItem) -> Unit,
     onShareExportedImage: (DownloadedMediaItem) -> Unit,
     onHideInVault: () -> Unit,
+    onBeforeLaunchSystemPicker: () -> Unit = {},
     onClose: () -> Unit
 ) {
     BackHandler(onBack = onClose)
@@ -750,7 +764,7 @@ private fun PdfReaderView(
             }
             IconButton(
                 onClick = { invertColors = !invertColors },
-                modifier = Modifier.size(44.dp).testTag("pdf_invert_toggle_button")
+                modifier = Modifier.size(48.dp).testTag("pdf_invert_toggle_button")
             ) {
                 Icon(
                     imageVector = if (invertColors) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -758,15 +772,21 @@ private fun PdfReaderView(
                 )
             }
             IconButton(
-                onClick = { exportLauncher.launch("${document.title}.pdf") },
-                modifier = Modifier.size(44.dp).testTag("pdf_export_button")
+                onClick = {
+                    onBeforeLaunchSystemPicker()
+                    try {
+                        exportLauncher.launch("${document.title}.pdf")
+                    } catch (_: Throwable) {
+                    }
+                },
+                modifier = Modifier.size(48.dp).testTag("pdf_export_button")
             ) {
                 Icon(Icons.Default.FileDownload, contentDescription = "Export PDF")
             }
             if (!document.deleteTempFileOnClose) {
                 IconButton(
                     onClick = onHideInVault,
-                    modifier = Modifier.size(44.dp).testTag("pdf_hide_vault_button")
+                    modifier = Modifier.size(48.dp).testTag("pdf_hide_vault_button")
                 ) {
                     Icon(Icons.Default.EnhancedEncryption, contentDescription = "Hide PDF in Secret Vault")
                 }

@@ -171,8 +171,8 @@ class VeloDownloadManagerWrapper(private val context: Context) {
                     savedToPublicDownloads = canWritePublic
                 )
             )
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(if (t is Exception) t else IllegalStateException(t.localizedMessage ?: "DownloadManager unavailable."))
         }
     }
 
@@ -180,7 +180,7 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         val dm = downloadManager ?: return false
         return try {
             dm.remove(downloadId) > 0
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
@@ -189,7 +189,7 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         val dm = downloadManager ?: return null
         return try {
             dm.getUriForDownloadedFile(downloadId)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -238,7 +238,7 @@ class VeloDownloadManagerWrapper(private val context: Context) {
                 }
             }
             results
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             results
         }
     }
@@ -335,6 +335,7 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         val lowerMime = resolvedMime.lowercase()
         val isImage = lowerMime.startsWith("image/") && !lowerMime.contains("svg")
         val isVideo = lowerMime.startsWith("video/")
+        val isAudio = lowerMime.startsWith("audio/")
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val downloadsUri = insertIntoMediaStore(
@@ -371,6 +372,13 @@ class VeloDownloadManagerWrapper(private val context: Context) {
                     displayName = safeName,
                     mimeType = resolvedMime,
                     relativePath = "${Environment.DIRECTORY_MOVIES}/Velo/"
+                )
+                isAudio -> insertIntoMediaStore(
+                    sourceFile = sourceFile,
+                    collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    displayName = safeName,
+                    mimeType = resolvedMime,
+                    relativePath = "${Environment.DIRECTORY_MUSIC}/Velo/"
                 )
                 else -> null
             }
@@ -540,14 +548,14 @@ class VeloDownloadManagerWrapper(private val context: Context) {
                 }
                 resolver.update(uri, doneValues, null, null)
                 uri
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 try {
                     resolver.delete(uri, null, null)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
                 null
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -588,43 +596,37 @@ class VeloDownloadManagerWrapper(private val context: Context) {
         }
 
         fun openSystemDownloadsFolder(context: Context): Result<Unit> {
+            val isActivity = context is android.app.Activity
             val candidates = listOf(
                 Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (!isActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 },
-                Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(
-                        DocumentsContract.buildDocumentUri(
-                            "com.android.externalstorage.documents",
-                            "primary:${Environment.DIRECTORY_DOWNLOADS}"
-                        ),
-                        DocumentsContract.Document.MIME_TYPE_DIR
-                    )
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                },
-                Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(
-                        DocumentsContract.buildRootUri("com.android.externalstorage.documents", "primary"),
-                        DocumentsContract.Document.MIME_TYPE_DIR
-                    )
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                },
-                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                Intent.createChooser(
+                    Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    },
+                    "Open Files"
+                ).apply {
+                    if (!isActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
-            var lastError: Exception? = null
+            var lastError: Throwable? = null
             for (intent in candidates) {
                 try {
-                    context.startActivity(intent)
-                    return Result.success(Unit)
-                } catch (e: Exception) {
-                    lastError = e
+                    val resolvable = intent.resolveActivity(context.packageManager) != null
+                    if (resolvable || intent.action == Intent.ACTION_CHOOSER) {
+                        context.startActivity(intent)
+                        return Result.success(Unit)
+                    }
+                } catch (t: Throwable) {
+                    lastError = t
                 }
             }
-            return Result.failure(lastError ?: IllegalStateException("No system Downloads or Files app available."))
+            return Result.failure(
+                (lastError as? Exception)
+                    ?: IllegalStateException("Use the Device Storage tab inside Velo to browse your phone's folders.")
+            )
         }
     }
 }

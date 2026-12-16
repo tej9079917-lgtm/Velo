@@ -73,4 +73,13 @@
     <string name="vault_biometric_scanning_title">Scanning Fingerprint / Biometrics…</string>
     <string name="vault_biometric_ready_subtitle">Tap the sensor pulse to verify with Fingerprint, Face, or Device PIN</string>
     <string name="vault_biometric_retry_subtitle">Verification interrupted — tap to scan again</string>
+    <string name="storage_tab_label">Device Storage</string>
+    <string name="storage_connect_title">Connect Internal Storage Folder</string>
+    <string name="storage_permission_revoked_title">Folder Access Needs Reconnection</string>
+    <string name="storage_connect_subtitle">Pick Downloads, Documents, Movies, or any folder on your phone to browse subfolders, open media or PDFs, and manage files right inside Velo.</string>
+    <string name="storage_connect_folder_action">Connect Internal Folder</string>
+    <string name="storage_reconnect_folder_action">Reconnect Folder</string>
+    <string name="storage_system_picker_action">Open with System File Picker</string>
+    <string name="storage_mirror_downloads_title">Also mirror new downloads here</string>
+    <string name="storage_mirror_downloads_subtitle">Keep a copy of every download inside your connected folder</string>
 </resources>

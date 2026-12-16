@@ -188,6 +188,7 @@ fun VideoPlayerSheet(
     onSaveFrameSnapshot: (Bitmap, String) -> Unit,
     onToggleBackgroundAudio: (Boolean, String, String) -> Unit,
     onShowNotice: (String) -> Unit,
+    onBeforeLaunchSystemPicker: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1036,12 +1037,17 @@ fun VideoPlayerSheet(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
+                                onBeforeLaunchSystemPicker()
                                 try {
                                     multiVideoPicker.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                                     )
-                                } catch (_: Exception) {
-                                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                                } catch (_: Throwable) {
+                                    try {
+                                        allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                                    } catch (_: Throwable) {
+                                        onShowNotice("Unable to open video picker on this device.")
+                                    }
                                 }
                             },
                             modifier = Modifier.testTag("player_pick_video_button")
@@ -1052,7 +1058,12 @@ fun VideoPlayerSheet(
                         }
                         Button(
                             onClick = {
-                                allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                                onBeforeLaunchSystemPicker()
+                                try {
+                                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                                } catch (_: Throwable) {
+                                    onShowNotice("Unable to open file picker on this device.")
+                                }
                             },
                             modifier = Modifier.testTag("player_pick_all_formats_button")
                         ) {
@@ -1064,7 +1075,12 @@ fun VideoPlayerSheet(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
                             onClick = {
-                                multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
+                                onBeforeLaunchSystemPicker()
+                                try {
+                                    multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
+                                } catch (_: Throwable) {
+                                    onShowNotice("Unable to open audio picker on this device.")
+                                }
                             },
                             modifier = Modifier.testTag("player_pick_audio_button")
                         ) {
@@ -1186,17 +1202,16 @@ fun VideoPlayerSheet(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    try {
-                                        val inferredMime = VideoFormatRegistry.inferVideoFormat(
-                                            currentTitle.ifBlank { activeSource },
-                                            activeQueueItem?.mimeType.orEmpty()
-                                        )?.second ?: if (isAudioOnly) "audio/*" else "video/*"
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(activeSource.toUri(), inferredMime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "Open media with"))
-                                    } catch (_: Exception) {
+                                    val inferredMime = VideoFormatRegistry.inferVideoFormat(
+                                        currentTitle.ifBlank { activeSource },
+                                        activeQueueItem?.mimeType.orEmpty()
+                                    )?.second ?: if (isAudioOnly) "audio/*" else "video/*"
+                                    com.example.system.VeloFileSharing.openSourceExternally(
+                                        context = context,
+                                        rawSource = activeSource,
+                                        mimeType = inferredMime,
+                                        title = currentTitle
+                                    ).onFailure {
                                         onShowNotice("No external player available for this file.")
                                     }
                                 },
@@ -1809,7 +1824,12 @@ fun VideoPlayerSheet(
             stylePreset = subtitleStyle,
             syncOffsetMs = subtitleOffsetMs,
             onPickSubtitleFile = {
-                subtitlePicker.launch(arrayOf("*/*"))
+                onBeforeLaunchSystemPicker()
+                try {
+                    subtitlePicker.launch(arrayOf("*/*"))
+                } catch (_: Throwable) {
+                    onShowNotice("Unable to open subtitle file picker.")
+                }
             },
             onToggleEnabled = { subtitlesEnabled = it },
             onFontSizeChanged = { subtitleFontSizeSp = it },
@@ -1851,19 +1871,34 @@ fun VideoPlayerSheet(
                 repeatMode = entries[(repeatMode.ordinal + 1) % entries.size]
             },
             onAddLocalVideos = {
+                onBeforeLaunchSystemPicker()
                 try {
                     multiVideoPicker.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                     )
-                } catch (_: Exception) {
-                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                } catch (_: Throwable) {
+                    try {
+                        allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                    } catch (_: Throwable) {
+                        onShowNotice("Unable to open video picker.")
+                    }
                 }
             },
             onAddAllFormatVideos = {
-                allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                onBeforeLaunchSystemPicker()
+                try {
+                    allFormatsVideoPicker.launch(arrayOf("video/*", "application/octet-stream", "*/*"))
+                } catch (_: Throwable) {
+                    onShowNotice("Unable to open file picker.")
+                }
             },
             onAddLocalAudio = {
-                multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
+                onBeforeLaunchSystemPicker()
+                try {
+                    multiAudioPicker.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream", "*/*"))
+                } catch (_: Throwable) {
+                    onShowNotice("Unable to open audio picker.")
+                }
             },
             onAddDownloadedItem = { dl ->
                 val isAudio = !VideoFormatRegistry.isVideoSource(dl.localPath, dl.mimeType) && (

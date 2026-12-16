@@ -337,6 +337,7 @@ fun SecretMediaVaultSheet(
     onExportItem: (SecretMediaItem, Uri) -> Unit,
     onDeleteItem: (SecretMediaItem) -> Unit,
     onOpenChangeCode: () -> Unit,
+    onBeforeLaunchSystemPicker: () -> Unit = {},
     onLockAndClose: () -> Unit
 ) {
     if (imagePreview != null) {
@@ -372,11 +373,12 @@ fun SecretMediaVaultSheet(
     LaunchedEffect(pendingDeleteUris) {
         if (pendingDeleteUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
+                onBeforeLaunchSystemPicker()
                 val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, pendingDeleteUris)
                 deleteOriginalLauncher.launch(
                     IntentSenderRequest.Builder(pendingIntent.intentSender).build()
                 )
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 onClearPendingDeleteUris()
             }
         }
@@ -477,10 +479,11 @@ fun SecretMediaVaultSheet(
         ) {
             Button(
                 onClick = {
+                    onBeforeLaunchSystemPicker()
                     try {
                         pickVideosLauncher.launch(arrayOf("video/*", "application/octet-stream"))
-                    } catch (_: Exception) {
-                        try { pickVideosLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    } catch (_: Throwable) {
+                        try { pickVideosLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
                     }
                 },
                 enabled = !isBusy,
@@ -492,10 +495,11 @@ fun SecretMediaVaultSheet(
             }
             Button(
                 onClick = {
+                    onBeforeLaunchSystemPicker()
                     try {
                         pickImagesLauncher.launch(arrayOf("image/*"))
-                    } catch (_: Exception) {
-                        try { pickImagesLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    } catch (_: Throwable) {
+                        try { pickImagesLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
                     }
                 },
                 enabled = !isBusy,
@@ -507,10 +511,11 @@ fun SecretMediaVaultSheet(
             }
             OutlinedButton(
                 onClick = {
+                    onBeforeLaunchSystemPicker()
                     try {
                         pickPdfLauncher.launch(arrayOf("application/pdf", "application/octet-stream"))
-                    } catch (_: Exception) {
-                        try { pickPdfLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    } catch (_: Throwable) {
+                        try { pickPdfLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
                     }
                 },
                 enabled = !isBusy,
@@ -522,10 +527,11 @@ fun SecretMediaVaultSheet(
             }
             OutlinedButton(
                 onClick = {
+                    onBeforeLaunchSystemPicker()
                     try {
                         pickAudioLauncher.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
-                    } catch (_: Exception) {
-                        try { pickAudioLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                    } catch (_: Throwable) {
+                        try { pickAudioLauncher.launch(arrayOf("*/*")) } catch (_: Throwable) {}
                     }
                 },
                 enabled = !isBusy,
@@ -596,7 +602,12 @@ fun SecretMediaVaultSheet(
                         onOpen = { onOpenItem(item) },
                         onExport = {
                             pendingExportItem = item
-                            exportDocLauncher.launch(item.displayName)
+                            onBeforeLaunchSystemPicker()
+                            try {
+                                exportDocLauncher.launch(item.displayName)
+                            } catch (_: Throwable) {
+                                pendingExportItem = null
+                            }
                         },
                         onDelete = { onDeleteItem(item) }
                     )

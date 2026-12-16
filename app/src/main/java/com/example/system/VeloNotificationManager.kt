@@ -100,91 +100,92 @@ class VeloNotificationManager(private val context: Context) {
     ) {
         if (!hasNotificationPermission()) return
 
-        val safeMime = mimeType.ifBlank { "*/*" }
-        val lowerMime = safeMime.lowercase()
-        val handledByVeloIntentFilter = lowerMime == "application/pdf" ||
-            lowerMime.startsWith("video/") ||
-            lowerMime.startsWith("image/") ||
-            lowerMime.startsWith("audio/")
+        try {
+            val safeMime = mimeType.ifBlank { "*/*" }
+            val lowerMime = safeMime.lowercase()
+            val handledByVeloIntentFilter = lowerMime == "application/pdf" ||
+                lowerMime.startsWith("video/") ||
+                lowerMime.startsWith("image/") ||
+                lowerMime.startsWith("audio/")
 
-        val baseRequestCode = 20000 + (downloadKey.hashCode() and 0x7FFF)
+            // Only attach content:// URIs to PendingIntents (never file:// to prevent FileUriExposedException)
+            val safeContentUri = contentUri?.takeIf { it.scheme.equals("content", ignoreCase = true) }
+            val baseRequestCode = 20000 + (downloadKey.hashCode() and 0x7FFF)
 
-        val openIntent = if (contentUri != null) {
-            Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, safeMime)
-                clipData = ClipData.newRawUri(title, contentUri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                if (handledByVeloIntentFilter) {
-                    // Explicitly route through Velo Browser's registered ACTION_VIEW intent filters
-                    setPackage(context.packageName)
+            val openIntent = if (safeContentUri != null) {
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(safeContentUri, safeMime)
+                    clipData = ClipData.newRawUri(title, safeContentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    if (handledByVeloIntentFilter) {
+                        setPackage(context.packageName)
+                    }
+                }
+            } else {
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
             }
-        } else {
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-        }
 
-        val openPendingIntent = PendingIntent.getActivity(
-            context,
-            baseRequestCode,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val sizeLabel = when {
-            byteSize >= 1024L * 1024L -> "${"%.1f".format(byteSize / (1024.0 * 1024.0))} MB"
-            byteSize > 0L -> "${(byteSize / 1024L).coerceAtLeast(1L)} KB"
-            else -> "Saved"
-        }
-        val locationLabel = if (savedToGallery) "Downloads/Velo & Gallery" else "Downloads/Velo"
-        val bodyText = "$sizeLabel • $locationLabel • Tap to open in Velo"
-
-        val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOADS)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("Download complete: $title")
-            .setContentText(bodyText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$sizeLabel • Saved to $locationLabel"))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setAutoCancel(true)
-            .setContentIntent(openPendingIntent)
-            .addAction(
-                android.R.drawable.ic_menu_view,
-                if (handledByVeloIntentFilter) "Open in Velo" else "Open",
-                openPendingIntent
-            )
-
-        if (contentUri != null) {
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = safeMime
-                putExtra(Intent.EXTRA_STREAM, contentUri)
-                putExtra(Intent.EXTRA_SUBJECT, title)
-                clipData = ClipData.newRawUri(title, contentUri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val chooserIntent = Intent.createChooser(sendIntent, "Share $title").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val sharePendingIntent = PendingIntent.getActivity(
+            val openPendingIntent = PendingIntent.getActivity(
                 context,
-                baseRequestCode + 1,
-                chooserIntent,
+                baseRequestCode,
+                openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            builder.addAction(
-                android.R.drawable.ic_menu_share,
-                "Share",
-                sharePendingIntent
-            )
-        }
 
-        try {
+            val sizeLabel = when {
+                byteSize >= 1024L * 1024L -> "${"%.1f".format(byteSize / (1024.0 * 1024.0))} MB"
+                byteSize > 0L -> "${(byteSize / 1024L).coerceAtLeast(1L)} KB"
+                else -> "Saved"
+            }
+            val locationLabel = if (savedToGallery) "Downloads/Velo & Gallery" else "Downloads/Velo"
+            val bodyText = "$sizeLabel • $locationLabel • Tap to open in Velo"
+
+            val builder = NotificationCompat.Builder(context, CHANNEL_DOWNLOADS)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Download complete: $title")
+                .setContentText(bodyText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText("$title\n$sizeLabel • Saved to $locationLabel"))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setAutoCancel(true)
+                .setContentIntent(openPendingIntent)
+                .addAction(
+                    android.R.drawable.ic_menu_view,
+                    if (handledByVeloIntentFilter) "Open in Velo" else "Open",
+                    openPendingIntent
+                )
+
+            if (safeContentUri != null) {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = safeMime
+                    putExtra(Intent.EXTRA_STREAM, safeContentUri)
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    clipData = ClipData.newRawUri(title, safeContentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooserIntent = Intent.createChooser(sendIntent, "Share $title").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val sharePendingIntent = PendingIntent.getActivity(
+                    context,
+                    baseRequestCode + 1,
+                    chooserIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(
+                    android.R.drawable.ic_menu_share,
+                    "Share",
+                    sharePendingIntent
+                )
+            }
+
             NotificationManagerCompat.from(context).notify(baseRequestCode, builder.build())
-        } catch (_: SecurityException) {
-            // Permission revoked at runtime
+        } catch (_: Throwable) {
+            // Permission revoked or OEM notification restriction — never crash the app
         }
     }
 

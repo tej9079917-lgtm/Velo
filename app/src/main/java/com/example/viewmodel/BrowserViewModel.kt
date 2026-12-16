@@ -88,11 +88,16 @@ import com.example.data.local.SecretMediaEntity
 import com.example.data.local.SecretVaultConfig
 import com.example.data.local.SpeedTestHistoryDao
 import com.example.data.local.SpeedTestHistoryEntity
+import com.example.media.DeviceStorageEntry
+import com.example.media.DeviceStorageUiState
 import com.example.media.PdfEngine
 import com.example.media.PlaybackOwner
 import com.example.media.SpeedTestEngine
+import com.example.media.StorageBreadcrumb
+import com.example.media.StorageConnectionStatus
 import com.example.media.VeloDownloadManagerWrapper
 import com.example.media.VeloMediaPlaybackCoordinator
+import com.example.media.VeloStorageEngine
 import com.example.media.VideoDownloadEngine
 import com.example.system.MediaPlaybackForegroundService
 import com.example.system.NetworkConnectivityObserver
@@ -350,9 +355,255 @@ class BrowserViewModel(
 
     fun hasNotificationPermission(): Boolean = notificationManager.hasNotificationPermission()
 
-    fun openSystemDownloadsFolder() {
-        VeloDownloadManagerWrapper.openSystemDownloadsFolder(appContext).onFailure {
-            showTransientBanner("Files are saved in your phone's Downloads/Velo folder.")
+    fun openSystemDownloadsFolder(callerContext: Context = appContext) {
+        VeloDownloadManagerWrapper.openSystemDownloadsFolder(callerContext).onFailure {
+            showTransientBanner("Files are saved in your phone's Downloads/Velo folder. Use Device Storage to browse folders.")
+        }
+    }
+
+    // --- CONNECTED INTERNAL STORAGE BROWSER (ZERO-PERMISSION SAF) ---
+    private val storageEngine by lazy { VeloStorageEngine(appContext) }
+    private val _deviceStorageState = MutableStateFlow(DeviceStorageUiState())
+    val deviceStorageState: StateFlow<DeviceStorageUiState> = _deviceStorageState.asStateFlow()
+    private val _textFilePreview = MutableStateFlow<Pair<String, String>?>(null)
+    val textFilePreview: StateFlow<Pair<String, String>?> = _textFilePreview.asStateFlow()
+    private var storageLoadJob: Job? = null
+
+    fun closeTextFilePreview() {
+        _textFilePreview.value = null
+    }
+
+    fun connectStorageFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _deviceStorageState.update { it.copy(isLoading = true, errorMessage = null) }
+            val result = withContext(Dispatchers.IO) {
+                val granted = storageEngine.takeTreePermission(treeUri)
+                if (!granted) {
+                    return@withContext Result.failure<Pair<String, String>>(
+                        IllegalStateException("Android did not grant persistent access to that folder. Try choosing Downloads, Documents, Movies, or a subfolder.")
+                    )
+                }
+                val rootDocId = storageEngine.getRootDocumentId(treeUri)
+                    ?: return@withContext Result.failure(
+                        IllegalStateException("Selected location is not a browsable storage folder.")
+                    )
+                val label = storageEngine.resolveTreeRootLabel(treeUri)
+                Result.success(rootDocId to label)
+            }
+            result.onSuccess { (rootDocId, label) ->
+                val uriStr = treeUri.toString()
+                localPrefs.saveConnectedStorageFolder(uriStr, label)
+                val crumbs = listOf(StorageBreadcrumb(documentId = rootDocId, label = label))
+                loadStorageDirectory(
+                    treeUriString = uriStr,
+                    breadcrumbs = crumbs,
+                    rootLabel = label,
+                    mirrorEnabled = _deviceStorageState.value.mirrorDownloadsToConnectedFolder
+                )
+                showTransientBanner("Connected internal storage folder: $label")
+            }.onFailure { err ->
+                _deviceStorageState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = err.localizedMessage ?: "Unable to connect folder."
+                    )
+                }
+                showTransientBanner(err.localizedMessage ?: "Unable to connect selected folder.")
+            }
+        }
+    }
+
+    fun disconnectStorageFolder() {
+        val currentUri = _deviceStorageState.value.treeUriString
+        storageLoadJob?.cancel()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                storageEngine.releaseTreePermission(currentUri)
+            }
+            localPrefs.clearConnectedStorageFolder()
+            _deviceStorageState.value = DeviceStorageUiState(
+                status = StorageConnectionStatus.NOT_CONNECTED,
+                mirrorDownloadsToConnectedFolder = false
+            )
+            showTransientBanner("Disconnected internal storage folder.")
+        }
+    }
+
+    fun setMirrorDownloadsToConnectedFolder(enabled: Boolean) {
+        viewModelScope.launch {
+            localPrefs.setMirrorDownloadsToConnectedFolder(enabled)
+            _deviceStorageState.update { it.copy(mirrorDownloadsToConnectedFolder = enabled) }
+            showTransientBanner(
+                if (enabled) "New downloads will also be mirrored to your connected folder."
+                else "Mirroring to connected folder disabled."
+            )
+        }
+    }
+
+    fun openStorageDirectory(entry: DeviceStorageEntry) {
+        if (!entry.isDirectory) return
+        val cur = _deviceStorageState.value
+        if (cur.status != StorageConnectionStatus.CONNECTED || cur.treeUriString.isBlank()) return
+        val nextCrumbs = cur.breadcrumbs + StorageBreadcrumb(
+            documentId = entry.documentId,
+            label = entry.displayName
+        )
+        loadStorageDirectory(
+            treeUriString = cur.treeUriString,
+            breadcrumbs = nextCrumbs,
+            rootLabel = cur.rootLabel,
+            mirrorEnabled = cur.mirrorDownloadsToConnectedFolder
+        )
+    }
+
+    fun navigateStorageBreadcrumb(index: Int) {
+        val cur = _deviceStorageState.value
+        if (cur.status != StorageConnectionStatus.CONNECTED || cur.treeUriString.isBlank()) return
+        if (index !in cur.breadcrumbs.indices) return
+        val nextCrumbs = cur.breadcrumbs.take(index + 1)
+        loadStorageDirectory(
+            treeUriString = cur.treeUriString,
+            breadcrumbs = nextCrumbs,
+            rootLabel = cur.rootLabel,
+            mirrorEnabled = cur.mirrorDownloadsToConnectedFolder
+        )
+    }
+
+    fun refreshConnectedStorageFolder() {
+        val cur = _deviceStorageState.value
+        if (cur.treeUriString.isBlank()) return
+        viewModelScope.launch {
+            val hasPerm = withContext(Dispatchers.IO) {
+                storageEngine.hasPersistedTreePermission(cur.treeUriString)
+            }
+            if (!hasPerm) {
+                _deviceStorageState.update {
+                    it.copy(
+                        status = StorageConnectionStatus.PERMISSION_REVOKED,
+                        entries = emptyList(),
+                        isLoading = false,
+                        errorMessage = "Folder access expired. Tap Reconnect Folder to restore access."
+                    )
+                }
+                return@launch
+            }
+            val crumbs = cur.breadcrumbs.ifEmpty {
+                val rootId = storageEngine.getRootDocumentId(cur.treeUriString.toUri())
+                if (rootId != null) {
+                    listOf(StorageBreadcrumb(rootId, cur.rootLabel.ifBlank { "Internal Storage" }))
+                } else {
+                    emptyList()
+                }
+            }
+            if (crumbs.isEmpty()) return@launch
+            loadStorageDirectory(
+                treeUriString = cur.treeUriString,
+                breadcrumbs = crumbs,
+                rootLabel = cur.rootLabel,
+                mirrorEnabled = cur.mirrorDownloadsToConnectedFolder
+            )
+        }
+    }
+
+    private fun loadStorageDirectory(
+        treeUriString: String,
+        breadcrumbs: List<StorageBreadcrumb>,
+        rootLabel: String,
+        mirrorEnabled: Boolean
+    ) {
+        val targetCrumb = breadcrumbs.lastOrNull() ?: return
+        storageLoadJob?.cancel()
+        storageLoadJob = viewModelScope.launch {
+            _deviceStorageState.update {
+                it.copy(
+                    status = StorageConnectionStatus.CONNECTED,
+                    treeUriString = treeUriString,
+                    rootLabel = rootLabel.ifBlank { "Internal Storage" },
+                    mirrorDownloadsToConnectedFolder = mirrorEnabled,
+                    breadcrumbs = breadcrumbs,
+                    isLoading = true,
+                    errorMessage = null
+                )
+            }
+            val listResult = storageEngine.listChildren(treeUriString.toUri(), targetCrumb.documentId)
+            listResult.onSuccess { entries ->
+                _deviceStorageState.update {
+                    it.copy(
+                        status = StorageConnectionStatus.CONNECTED,
+                        entries = entries,
+                        isLoading = false,
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                if (err is SecurityException) {
+                    _deviceStorageState.update {
+                        it.copy(
+                            status = StorageConnectionStatus.PERMISSION_REVOKED,
+                            entries = emptyList(),
+                            isLoading = false,
+                            errorMessage = "Folder permission was revoked by Android. Tap Reconnect Folder."
+                        )
+                    }
+                } else {
+                    _deviceStorageState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = err.localizedMessage ?: "Unable to load folder contents."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openStorageEntry(entry: DeviceStorageEntry) {
+        if (entry.isDirectory) {
+            openStorageDirectory(entry)
+            return
+        }
+        openExternalFile(
+            request = ExternalOpenRequest(
+                uriString = entry.contentUri.toString(),
+                mimeType = entry.mimeType.ifBlank { null },
+                displayNameHint = entry.displayName
+            ),
+            returnTo = ActiveOverlay.VIDEO_DOWNLOADER
+        )
+    }
+
+    fun shareStorageEntry(entry: DeviceStorageEntry, callerContext: Context = appContext) {
+        if (entry.isDirectory) return
+        val res = VeloFileSharing.shareContentUri(
+            context = callerContext,
+            contentUri = entry.contentUri,
+            mimeType = entry.mimeType.ifBlank { "*/*" },
+            title = entry.displayName
+        )
+        res.onFailure { err ->
+            showTransientBanner(err.localizedMessage ?: "Unable to share \"${entry.displayName}\".")
+        }
+    }
+
+    fun hideStorageEntryInVault(entry: DeviceStorageEntry) {
+        if (entry.isDirectory) return
+        val mediaType = inferSecretMediaType(entry.mimeType, entry.displayName)
+        hideUrisInSecretVault(
+            uris = listOf(entry.contentUri),
+            forcedType = mediaType,
+            removeOriginalsFromDevice = false
+        )
+    }
+
+    fun deleteStorageEntry(entry: DeviceStorageEntry) {
+        viewModelScope.launch {
+            val deleted = storageEngine.deleteDocumentUri(entry.contentUri)
+            if (deleted) {
+                showTransientBanner("Deleted \"${entry.displayName}\".")
+                refreshConnectedStorageFolder()
+            } else {
+                showTransientBanner("Could not delete \"${entry.displayName}\". Android may restrict deletion in this folder.")
+            }
         }
     }
 
@@ -638,6 +889,61 @@ class BrowserViewModel(
                 _vpnState.update { it.copy(customServers = custom) }
             }
         }
+        viewModelScope.launch {
+            combine(
+                localPrefs.connectedStorageUriFlow,
+                localPrefs.connectedStorageLabelFlow,
+                localPrefs.mirrorDownloadsToConnectedFolderFlow
+            ) { uriStr, label, mirror ->
+                Triple(uriStr, label, mirror)
+            }.collect { (uriStr, label, mirror) ->
+                if (uriStr.isBlank()) {
+                    _deviceStorageState.value = DeviceStorageUiState(
+                        status = StorageConnectionStatus.NOT_CONNECTED,
+                        mirrorDownloadsToConnectedFolder = mirror
+                    )
+                } else {
+                    val hasPerm = withContext(Dispatchers.IO) {
+                        storageEngine.hasPersistedTreePermission(uriStr)
+                    }
+                    if (!hasPerm) {
+                        _deviceStorageState.value = DeviceStorageUiState(
+                            status = StorageConnectionStatus.PERMISSION_REVOKED,
+                            treeUriString = uriStr,
+                            rootLabel = label.ifBlank { "Internal Storage" },
+                            mirrorDownloadsToConnectedFolder = mirror,
+                            errorMessage = "Folder access expired. Tap Reconnect Folder to restore access."
+                        )
+                    } else {
+                        val cur = _deviceStorageState.value
+                        val sameTreeLoaded = cur.status == StorageConnectionStatus.CONNECTED &&
+                            cur.treeUriString == uriStr &&
+                            cur.breadcrumbs.isNotEmpty()
+                        if (sameTreeLoaded) {
+                            _deviceStorageState.update {
+                                it.copy(
+                                    rootLabel = label.ifBlank { it.rootLabel },
+                                    mirrorDownloadsToConnectedFolder = mirror
+                                )
+                            }
+                        } else {
+                            val rootDocId = storageEngine.getRootDocumentId(uriStr.toUri())
+                            if (rootDocId != null) {
+                                val resolvedLabel = label.ifBlank {
+                                    storageEngine.resolveTreeRootLabel(uriStr.toUri())
+                                }
+                                loadStorageDirectory(
+                                    treeUriString = uriStr,
+                                    breadcrumbs = listOf(StorageBreadcrumb(rootDocId, resolvedLabel)),
+                                    rootLabel = resolvedLabel,
+                                    mirrorEnabled = mirror
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
         try {
             ContextCompat.registerReceiver(
                 appContext,
@@ -880,7 +1186,26 @@ class BrowserViewModel(
         }
     }
 
+    @Volatile
+    private var awaitingSystemPickerUntilMs: Long = 0L
+    private var clearPickerFlagJob: Job? = null
+
+    fun markAwaitingSystemPicker() {
+        clearPickerFlagJob?.cancel()
+        clearPickerFlagJob = null
+        awaitingSystemPickerUntilMs = System.currentTimeMillis() + 120_000L
+    }
+
+    fun clearAwaitingSystemPicker() {
+        clearPickerFlagJob?.cancel()
+        clearPickerFlagJob = null
+        awaitingSystemPickerUntilMs = 0L
+    }
+
     fun onAppMovedToBackground() {
+        if (System.currentTimeMillis() < awaitingSystemPickerUntilMs) {
+            return
+        }
         lockSecretMediaVault()
         if (vaultLockOnBackground.value && _vaultKey.value != null) {
             val vaultWasOpen = _activeOverlay.value == ActiveOverlay.PASSWORD_VAULT
@@ -894,6 +1219,13 @@ class BrowserViewModel(
     }
 
     fun onAppResumedToForeground() {
+        if (awaitingSystemPickerUntilMs > 0L) {
+            clearPickerFlagJob?.cancel()
+            clearPickerFlagJob = viewModelScope.launch {
+                delay(1500L)
+                awaitingSystemPickerUntilMs = 0L
+            }
+        }
         if (pendingBiometricReauthOnResume && _vaultKey.value == null) {
             pendingBiometricReauthOnResume = false
             if (_activeOverlay.value == ActiveOverlay.PASSWORD_VAULT) {
@@ -2727,24 +3059,9 @@ class BrowserViewModel(
             return
         }
 
-        val isHls = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
-            mimeType.lowercase().contains("mpegurl")
-
-        if (!isHls) {
-            enqueueTrackedSystemDownload(
-                url = cleanUrl,
-                suggestedTitle = suggestedTitle,
-                qualityLabel = qualityLabel,
-                userAgent = userAgent,
-                contentDisposition = contentDisposition,
-                mimeType = mimeType,
-                referer = referer,
-                autoOpenIfPdf = autoOpenIfPdf,
-                fallbackToInApp = true
-            )
-            return
-        }
-
+        // Always route through Velo's crash-safe IO Stream Engine + MediaStore publisher first.
+        // This avoids OEM Android DownloadManager crashes/SecurityExceptions on Android 10-16,
+        // guarantees a readable app-private copy, and publishes directly to Downloads/Velo & Gallery.
         startInAppStreamingDownload(
             cleanUrl = cleanUrl,
             suggestedTitle = suggestedTitle,
@@ -2764,11 +3081,10 @@ class BrowserViewModel(
     ) {
         val effectiveReferer = referer ?: activeTab.value.url.takeIf { it.startsWith("http") }
         val seenUrls = LinkedHashSet<String>()
-        var queuedSystemCount = 0
-        var queuedHlsCount = 0
+        var queuedCount = 0
         var skippedRestrictedCount = 0
 
-        // Queue all detected video & audio streams simultaneously (images are intentionally excluded from Video Downloader)
+        // Queue all detected video & audio streams simultaneously through Velo's crash-safe stream engine
         for (video in videos) {
             val cleanUrl = video.url.trim()
             if (cleanUrl.isBlank() || !seenUrls.add(cleanUrl)) continue
@@ -2782,41 +3098,32 @@ class BrowserViewModel(
             val isHls = cleanUrl.substringBefore('?').substringBefore('#').lowercase().endsWith(".m3u8") ||
                 video.formatLabel.equals("HLS", ignoreCase = true) ||
                 video.mimeType.lowercase().contains("mpegurl")
-            if (isHls) {
-                queuedHlsCount++
-                startInAppStreamingDownload(
-                    cleanUrl = cleanUrl,
-                    suggestedTitle = video.title,
-                    qualityLabel = video.qualityLabel.ifBlank { "HLS" },
-                    userAgent = "",
-                    contentDisposition = "",
-                    mimeType = "application/vnd.apple.mpegurl",
-                    referer = effectiveReferer,
-                    autoOpenIfPdf = false,
-                    silentBanner = true
-                )
-                continue
-            }
-            val enqueued = enqueueTrackedSystemDownload(
-                url = cleanUrl,
+            queuedCount++
+            startInAppStreamingDownload(
+                cleanUrl = cleanUrl,
                 suggestedTitle = video.fileName.ifBlank { video.title },
-                qualityLabel = video.qualityLabel.ifBlank { video.formatLabel.ifBlank { if (video.isAudio) "Audio" else "Video" } },
+                qualityLabel = if (isHls) {
+                    video.qualityLabel.ifBlank { "HLS" }
+                } else {
+                    video.qualityLabel.ifBlank { video.formatLabel.ifBlank { if (video.isAudio) "Audio" else "Video" } }
+                },
                 userAgent = "",
                 contentDisposition = "",
-                mimeType = video.mimeType.ifBlank { VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second },
+                mimeType = if (isHls) {
+                    "application/vnd.apple.mpegurl"
+                } else {
+                    video.mimeType.ifBlank { VideoDownloadEngine.inferFormatAndMime(cleanUrl, "").second }
+                },
                 referer = effectiveReferer,
                 autoOpenIfPdf = false,
-                fallbackToInApp = true,
                 silentBanner = true
             )
-            if (enqueued) queuedSystemCount++
         }
 
-        val totalQueued = queuedSystemCount + queuedHlsCount
         when {
-            totalQueued > 0 -> {
+            queuedCount > 0 -> {
                 val skipNote = if (skippedRestrictedCount > 0) " ($skippedRestrictedCount DRM/restricted skipped)" else ""
-                showTransientBanner("Queued $totalQueued video/audio stream(s) simultaneously$skipNote.")
+                showTransientBanner("Queued $queuedCount video/audio stream(s) to Downloads/Velo$skipNote.")
             }
             skippedRestrictedCount > 0 -> {
                 showTransientBanner("Detected videos are on DRM-restricted hosts and cannot be downloaded.")
@@ -2827,6 +3134,7 @@ class BrowserViewModel(
         }
     }
 
+    @Suppress("unused")
     private fun enqueueTrackedSystemDownload(
         url: String,
         suggestedTitle: String,
@@ -2838,71 +3146,75 @@ class BrowserViewModel(
         autoOpenIfPdf: Boolean,
         fallbackToInApp: Boolean,
         silentBanner: Boolean = false
-    ): Boolean {
-        val result = systemDownloadManager.enqueueSystemDownload(
-            url = url,
-            suggestedFileName = suggestedTitle,
-            contentDisposition = contentDisposition,
-            mimeType = mimeType,
-            referer = referer,
-            userAgent = userAgent
-        )
-        var succeeded = false
-        result.onSuccess { enq ->
-            succeeded = true
-            val transferId = "dm_${enq.downloadId}"
-            val meta = TrackedSystemDownload(
-                downloadId = enq.downloadId,
-                url = url,
-                title = enq.fileName.substringBeforeLast('.').ifBlank { enq.fileName },
-                mimeType = enq.mimeType,
-                qualityLabel = qualityLabel.ifBlank { "File" },
-                referer = referer,
-                userAgent = userAgent,
-                contentDisposition = contentDisposition,
-                fallbackToInApp = fallbackToInApp,
-                autoOpenIfPdf = autoOpenIfPdf,
-                savedToPublicDownloads = enq.savedToPublicDownloads
-            )
-            trackedSystemDownloads[enq.downloadId] = meta
-            upsertActiveDownload(
-                ActiveDownloadProgress(
-                    transferId = transferId,
-                    url = url,
-                    title = enq.fileName,
-                    downloadedBytes = 0L,
-                    totalBytes = -1L,
-                    mimeType = enq.mimeType,
-                    systemDownloadId = enq.downloadId,
-                    status = DownloadTransferStatus.QUEUED,
-                    statusDetail = "Queued in Android DownloadManager",
-                    isSystemManaged = true
-                )
-            )
-            ensureSystemDownloadPollerRunning()
-            if (!silentBanner) {
-                val destNote = if (enq.savedToPublicDownloads) "Downloads" else "Velo Downloads"
-                showTransientBanner("Downloading \"${enq.fileName}\" to $destNote...")
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    systemDownloadManager.enqueueSystemDownload(
+                        url = url,
+                        suggestedFileName = suggestedTitle,
+                        contentDisposition = contentDisposition,
+                        mimeType = mimeType,
+                        referer = referer,
+                        userAgent = userAgent
+                    )
+                } catch (t: Throwable) {
+                    Result.failure(IllegalStateException(t.localizedMessage ?: "DownloadManager unavailable"))
+                }
             }
-        }.onFailure { err ->
-            if (fallbackToInApp && !VideoDownloadEngine.isRestrictedVideoHost(url)) {
-                succeeded = true
-                startInAppStreamingDownload(
-                    cleanUrl = url,
-                    suggestedTitle = suggestedTitle,
-                    qualityLabel = qualityLabel,
+            result.onSuccess { enq ->
+                val transferId = "dm_${enq.downloadId}"
+                val meta = TrackedSystemDownload(
+                    downloadId = enq.downloadId,
+                    url = url,
+                    title = enq.fileName.substringBeforeLast('.').ifBlank { enq.fileName },
+                    mimeType = enq.mimeType,
+                    qualityLabel = qualityLabel.ifBlank { "File" },
+                    referer = referer,
                     userAgent = userAgent,
                     contentDisposition = contentDisposition,
-                    mimeType = mimeType,
-                    referer = referer,
+                    fallbackToInApp = fallbackToInApp,
                     autoOpenIfPdf = autoOpenIfPdf,
-                    silentBanner = silentBanner
+                    savedToPublicDownloads = enq.savedToPublicDownloads
                 )
-            } else if (!silentBanner) {
-                showTransientBanner(err.localizedMessage ?: "Unable to start download.")
+                trackedSystemDownloads[enq.downloadId] = meta
+                upsertActiveDownload(
+                    ActiveDownloadProgress(
+                        transferId = transferId,
+                        url = url,
+                        title = enq.fileName,
+                        downloadedBytes = 0L,
+                        totalBytes = -1L,
+                        mimeType = enq.mimeType,
+                        systemDownloadId = enq.downloadId,
+                        status = DownloadTransferStatus.QUEUED,
+                        statusDetail = "Queued in Android DownloadManager",
+                        isSystemManaged = true
+                    )
+                )
+                ensureSystemDownloadPollerRunning()
+                if (!silentBanner) {
+                    val destNote = if (enq.savedToPublicDownloads) "Downloads" else "Velo Downloads"
+                    showTransientBanner("Downloading \"${enq.fileName}\" to $destNote...")
+                }
+            }.onFailure { err ->
+                if (fallbackToInApp && !VideoDownloadEngine.isRestrictedVideoHost(url)) {
+                    startInAppStreamingDownload(
+                        cleanUrl = url,
+                        suggestedTitle = suggestedTitle,
+                        qualityLabel = qualityLabel,
+                        userAgent = userAgent,
+                        contentDisposition = contentDisposition,
+                        mimeType = mimeType,
+                        referer = referer,
+                        autoOpenIfPdf = autoOpenIfPdf,
+                        silentBanner = silentBanner
+                    )
+                } else if (!silentBanner) {
+                    showTransientBanner(err.localizedMessage ?: "Unable to start download.")
+                }
             }
         }
-        return succeeded
     }
 
     private fun startInAppStreamingDownload(
@@ -3049,76 +3361,81 @@ class BrowserViewModel(
         trackedSystemDownloads.remove(meta.downloadId)
         removeActiveDownload("dm_${meta.downloadId}")
 
-        val resolvedTitle = status.title.ifBlank { meta.title }
-        val cleanDisplayTitle = resolvedTitle.substringBeforeLast('.').trim().ifBlank { resolvedTitle }
-        val effectiveMime = status.mimeType.ifBlank { meta.mimeType }.ifBlank {
-            VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, "").second
-        }
-        val formatLabel = VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, effectiveMime).first
-        val contentUri = withContext(Dispatchers.IO) {
-            status.contentUri ?: systemDownloadManager.getDownloadedContentUri(meta.downloadId)
-        }
-        val savedToGallery = if (contentUri != null) {
-            withContext(Dispatchers.IO) {
-                systemDownloadManager.mirrorContentUriToGalleryIfMedia(contentUri, resolvedTitle, effectiveMime)
+        try {
+            val resolvedTitle = status.title.ifBlank { meta.title }
+            val cleanDisplayTitle = resolvedTitle.substringBeforeLast('.').trim().ifBlank { resolvedTitle }
+            val effectiveMime = status.mimeType.ifBlank { meta.mimeType }.ifBlank {
+                VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, "").second
             }
-        } else {
-            false
-        }
-        val finalSize = maxOf(status.bytesDownloaded, status.totalBytes.coerceAtLeast(0L))
-        val storedLocation = contentUri?.toString() ?: status.localUri.orEmpty()
+            val formatLabel = VideoDownloadEngine.inferFormatAndMime(resolvedTitle.ifBlank { meta.url }, effectiveMime).first
+            val contentUri = withContext(Dispatchers.IO) {
+                status.contentUri ?: systemDownloadManager.getDownloadedContentUri(meta.downloadId)
+            }
+            val savedToGallery = if (contentUri != null) {
+                withContext(Dispatchers.IO) {
+                    systemDownloadManager.mirrorContentUriToGalleryIfMedia(contentUri, resolvedTitle, effectiveMime)
+                }
+            } else {
+                false
+            }
+            val finalSize = maxOf(status.bytesDownloaded, status.totalBytes.coerceAtLeast(0L))
+            val storedLocation = contentUri?.toString() ?: status.localUri.orEmpty()
 
-        downloadedMediaDao.upsert(
-            DownloadedMediaEntity(
-                id = "dm_${meta.downloadId}",
-                title = cleanDisplayTitle,
-                sourceUrl = meta.url,
-                localPath = storedLocation,
-                mimeType = effectiveMime,
-                formatLabel = formatLabel,
-                qualityLabel = meta.qualityLabel.ifBlank { formatLabel },
-                byteSize = finalSize
+            downloadedMediaDao.upsert(
+                DownloadedMediaEntity(
+                    id = "dm_${meta.downloadId}",
+                    title = cleanDisplayTitle,
+                    sourceUrl = meta.url,
+                    localPath = storedLocation,
+                    mimeType = effectiveMime,
+                    formatLabel = formatLabel,
+                    qualityLabel = meta.qualityLabel.ifBlank { formatLabel },
+                    byteSize = finalSize
+                )
             )
-        )
 
-        if (settings.value.notificationsEnabled) {
-            notificationManager.notifyDownloadComplete(
-                downloadKey = "dm_${meta.downloadId}",
-                title = cleanDisplayTitle,
-                mimeType = effectiveMime,
-                byteSize = finalSize,
-                contentUri = contentUri,
-                savedToGallery = savedToGallery
-            )
-        }
+            if (settings.value.notificationsEnabled) {
+                notificationManager.notifyDownloadComplete(
+                    downloadKey = "dm_${meta.downloadId}",
+                    title = cleanDisplayTitle,
+                    mimeType = effectiveMime,
+                    byteSize = finalSize,
+                    contentUri = contentUri,
+                    savedToGallery = savedToGallery
+                )
+            }
 
-        val sizeStr = if (finalSize >= 1024L * 1024L) {
-            "${"%.1f".format(finalSize / (1024.0 * 1024.0))} MB"
-        } else {
-            "${(finalSize / 1024L).coerceAtLeast(1L)} KB"
-        }
-        val locNote = when {
-            meta.savedToPublicDownloads && savedToGallery -> " • Saved in Downloads/Velo & Gallery"
-            meta.savedToPublicDownloads -> " • Saved in Downloads/Velo"
-            else -> ""
-        }
+            val sizeStr = if (finalSize >= 1024L * 1024L) {
+                "${"%.1f".format(finalSize / (1024.0 * 1024.0))} MB"
+            } else {
+                "${(finalSize / 1024L).coerceAtLeast(1L)} KB"
+            }
+            val locNote = when {
+                meta.savedToPublicDownloads && savedToGallery -> " • Saved in Downloads/Velo & Gallery"
+                meta.savedToPublicDownloads -> " • Saved in Downloads/Velo"
+                else -> ""
+            }
 
-        val isPdf = effectiveMime.equals("application/pdf", ignoreCase = true) || formatLabel.equals("PDF", ignoreCase = true)
-        if (isPdf && contentUri != null) {
-            pdfEngine.importPdfFromUri(contentUri)
-                .onSuccess { pdfDoc ->
-                    refreshSavedPdfs()
-                    if (meta.autoOpenIfPdf) {
-                        _activePdfDocument.value = pdfDoc
-                        _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+            val isPdf = effectiveMime.equals("application/pdf", ignoreCase = true) || formatLabel.equals("PDF", ignoreCase = true)
+            if (isPdf && contentUri != null) {
+                pdfEngine.importPdfFromUri(contentUri)
+                    .onSuccess { pdfDoc ->
+                        refreshSavedPdfs()
+                        if (meta.autoOpenIfPdf) {
+                            _activePdfDocument.value = pdfDoc
+                            _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+                        }
+                        showTransientBanner("Downloaded PDF \"${pdfDoc.title}\" ($sizeStr)$locNote")
                     }
-                    showTransientBanner("Downloaded PDF \"${pdfDoc.title}\" ($sizeStr)$locNote")
-                }
-                .onFailure {
-                    showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
-                }
-        } else {
-            showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
+                    .onFailure {
+                        showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
+                    }
+            } else {
+                showTransientBanner("Downloaded \"$cleanDisplayTitle\" ($sizeStr)$locNote")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "finalizeSystemDownload failed safely", t)
+            showTransientBanner("Downloaded \"${meta.title}\".")
         }
     }
 
@@ -3195,59 +3512,90 @@ class BrowserViewModel(
         done: com.example.media.DownloadedVideoResult,
         autoOpenIfPdf: Boolean
     ) {
-        downloadedMediaDao.upsert(
-            DownloadedMediaEntity(
-                id = done.id,
-                title = done.title,
-                sourceUrl = done.sourceUrl,
-                localPath = done.localPath,
-                mimeType = done.mimeType,
-                formatLabel = done.formatLabel,
-                qualityLabel = done.qualityLabel,
-                byteSize = done.byteSize
+        try {
+            downloadedMediaDao.upsert(
+                DownloadedMediaEntity(
+                    id = done.id,
+                    title = done.title,
+                    sourceUrl = done.sourceUrl,
+                    localPath = done.localPath,
+                    mimeType = done.mimeType,
+                    formatLabel = done.formatLabel,
+                    qualityLabel = done.qualityLabel,
+                    byteSize = done.byteSize
+                )
             )
-        )
-        if (settings.value.notificationsEnabled) {
-            val shareUri = VeloFileSharing.getShareableUri(appContext, java.io.File(done.localPath))
-            notificationManager.notifyDownloadComplete(
-                downloadKey = done.id,
-                title = done.title,
-                mimeType = done.mimeType,
-                byteSize = done.byteSize,
-                contentUri = shareUri,
-                savedToGallery = done.savedToGallery
-            )
-        }
-        val sizeStr = if (done.byteSize >= 1024L * 1024L) {
-            "${"%.1f".format(done.byteSize / (1024.0 * 1024.0))} MB"
-        } else {
-            "${(done.byteSize / 1024L).coerceAtLeast(1L)} KB"
-        }
-        val publicNote = when {
-            done.savedToPublicDownloads && done.savedToGallery -> " • Saved in Downloads/Velo & Gallery"
-            done.savedToPublicDownloads -> " • Saved in Downloads/Velo"
-            done.savedToGallery -> " • Saved in Gallery"
-            !hasPublicStorageAccess() -> " • Allow Storage in Downloads to save in Downloads/Velo"
-            else -> ""
-        }
+            val localFile = java.io.File(done.localPath)
+            val storageState = _deviceStorageState.value
+            val mirroredToFolder = if (
+                storageState.status == StorageConnectionStatus.CONNECTED &&
+                storageState.mirrorDownloadsToConnectedFolder &&
+                storageState.treeUriString.isNotBlank() &&
+                localFile.exists()
+            ) {
+                storageEngine.mirrorFileToConnectedFolder(
+                    treeUriString = storageState.treeUriString,
+                    sourceFile = localFile,
+                    displayName = localFile.name.ifBlank { done.title },
+                    mimeType = done.mimeType
+                )
+            } else {
+                false
+            }
+            if (mirroredToFolder && storageState.breadcrumbs.size == 1) {
+                refreshConnectedStorageFolder()
+            }
 
-        if (done.mimeType.equals("application/pdf", ignoreCase = true) ||
-            done.formatLabel.equals("PDF", ignoreCase = true)
-        ) {
-            pdfEngine.importPdfFromFile(java.io.File(done.localPath), done.title)
-                .onSuccess { pdfDoc ->
-                    refreshSavedPdfs()
-                    if (autoOpenIfPdf) {
-                        _activePdfDocument.value = pdfDoc
-                        _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+            if (settings.value.notificationsEnabled) {
+                val shareUri = try {
+                    VeloFileSharing.getShareableUri(appContext, localFile)
+                } catch (_: Throwable) {
+                    null
+                }
+                notificationManager.notifyDownloadComplete(
+                    downloadKey = done.id,
+                    title = done.title,
+                    mimeType = done.mimeType,
+                    byteSize = done.byteSize,
+                    contentUri = shareUri,
+                    savedToGallery = done.savedToGallery
+                )
+            }
+            val sizeStr = if (done.byteSize >= 1024L * 1024L) {
+                "${"%.1f".format(done.byteSize / (1024.0 * 1024.0))} MB"
+            } else {
+                "${(done.byteSize / 1024L).coerceAtLeast(1L)} KB"
+            }
+            val publicNote = when {
+                mirroredToFolder && done.savedToPublicDownloads -> " • Saved in Downloads/Velo & ${storageState.rootLabel}"
+                mirroredToFolder -> " • Saved in ${storageState.rootLabel}"
+                done.savedToPublicDownloads && done.savedToGallery -> " • Saved in Downloads/Velo & Gallery"
+                done.savedToPublicDownloads -> " • Saved in Downloads/Velo"
+                done.savedToGallery -> " • Saved in Gallery"
+                else -> " • Saved in Velo Downloads"
+            }
+
+            if (done.mimeType.equals("application/pdf", ignoreCase = true) ||
+                done.formatLabel.equals("PDF", ignoreCase = true)
+            ) {
+                pdfEngine.importPdfFromFile(localFile, done.title)
+                    .onSuccess { pdfDoc ->
+                        refreshSavedPdfs()
+                        if (autoOpenIfPdf) {
+                            _activePdfDocument.value = pdfDoc
+                            _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+                        }
+                        showTransientBanner("Downloaded PDF \"${pdfDoc.title}\" ($sizeStr)$publicNote")
                     }
-                    showTransientBanner("Downloaded PDF \"${pdfDoc.title}\" ($sizeStr)$publicNote")
-                }
-                .onFailure {
-                    showTransientBanner("Downloaded \"${done.title}\" ($sizeStr)$publicNote")
-                }
-        } else {
-            showTransientBanner("Downloaded \"${done.title}\" ($sizeStr)$publicNote")
+                    .onFailure {
+                        showTransientBanner("Downloaded \"${done.title}\" ($sizeStr)$publicNote")
+                    }
+            } else {
+                showTransientBanner("Downloaded \"${done.title}\" ($sizeStr)$publicNote")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "handleCompletedDownload error handled safely", t)
+            showTransientBanner("Downloaded \"${done.title}\".")
         }
     }
 
@@ -3305,21 +3653,12 @@ class BrowserViewModel(
                 )
             }
             else -> {
-                val res = if (isContentUri) {
-                    VeloFileSharing.openContentUriExternally(
-                        context = appContext,
-                        contentUri = item.localPath.toUri(),
-                        mimeType = item.mimeType,
-                        title = item.title
-                    )
-                } else {
-                    VeloFileSharing.openWithExternalApp(
-                        context = appContext,
-                        file = java.io.File(item.localPath),
-                        mimeType = item.mimeType,
-                        title = item.title
-                    )
-                }
+                val res = VeloFileSharing.openSourceExternally(
+                    context = appContext,
+                    rawSource = item.localPath,
+                    mimeType = item.mimeType,
+                    title = item.title
+                )
                 res.onFailure {
                     showTransientBanner("Saved in Downloads/Velo (${item.title}). Use Share to send it to another app.")
                 }
@@ -3327,77 +3666,110 @@ class BrowserViewModel(
         }
     }
 
-    fun openExternalFile(request: ExternalOpenRequest) {
+    fun openExternalFile(
+        request: ExternalOpenRequest,
+        returnTo: ActiveOverlay = ActiveOverlay.NONE
+    ) {
         val uri = try {
             request.uriString.toUri()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             showTransientBanner("Unable to open selected file.")
             return
         }
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        val rawMime = request.mimeType?.lowercase().orEmpty()
-        val displayName = resolveUriDisplayName(uri)
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.take(64)
-            ?: "External File"
-        val nameLower = displayName.lowercase()
-        val pathLower = uri.path?.lowercase().orEmpty()
+        viewModelScope.launch {
+            val (displayName, resolvedMime) = withContext(Dispatchers.IO) {
+                val mime = request.mimeType?.takeIf { it.isNotBlank() && it != "*/*" }
+                    ?: try { appContext.contentResolver.getType(uri) } catch (_: Throwable) { null }
+                    ?: ""
+                val name = request.displayNameHint?.takeIf { it.isNotBlank() }
+                    ?: resolveUriDisplayName(uri)
+                    ?: uri.lastPathSegment?.substringAfterLast('/')?.take(64)
+                    ?: "External File"
+                name to mime.lowercase(Locale.US)
+            }
+            val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+            val nameLower = displayName.lowercase(Locale.US)
+            val pathLower = uri.path?.lowercase(Locale.US).orEmpty()
 
-        val isPdf = rawMime == "application/pdf" || nameLower.endsWith(".pdf") || pathLower.endsWith(".pdf")
-        val isVideo = com.example.media.VideoFormatRegistry.isVideoSource(displayName, rawMime) ||
-            com.example.media.VideoFormatRegistry.isVideoSource(uri.toString(), rawMime)
-        val isImage = rawMime.startsWith("image/") ||
-            listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic").any { nameLower.endsWith(it) || pathLower.endsWith(it) }
-        val isAudio = !isVideo && (rawMime.startsWith("audio/") ||
-            listOf(".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus").any { nameLower.endsWith(it) || pathLower.endsWith(it) })
-
-        when {
-            isPdf -> {
-                if (scheme == "http" || scheme == "https") {
-                    startWebFileDownload(
-                        url = uri.toString(),
-                        suggestedTitle = displayName.removeSuffix(".pdf"),
-                        mimeType = "application/pdf",
-                        autoOpenIfPdf = true
-                    )
-                } else {
-                    _activeOverlay.value = ActiveOverlay.PDF_TOOLS
-                    importPdfFromUri(uri)
+            val isPdf = resolvedMime == "application/pdf" || nameLower.endsWith(".pdf") || pathLower.endsWith(".pdf")
+            val isVideo = com.example.media.VideoFormatRegistry.isVideoSource(displayName, resolvedMime) ||
+                com.example.media.VideoFormatRegistry.isVideoSource(uri.toString(), resolvedMime)
+            val isImage = resolvedMime.startsWith("image/") ||
+                listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif").any { nameLower.endsWith(it) || pathLower.endsWith(it) }
+            val isAudio = !isVideo && (resolvedMime.startsWith("audio/") ||
+                listOf(".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus").any { nameLower.endsWith(it) || pathLower.endsWith(it) })
+            val isText = resolvedMime.startsWith("text/") ||
+                resolvedMime == "application/json" ||
+                resolvedMime == "application/xml" ||
+                listOf(".txt", ".json", ".md", ".csv", ".log", ".xml", ".html", ".htm", ".yaml", ".yml", ".ini", ".kt", ".js").any {
+                    nameLower.endsWith(it) || pathLower.endsWith(it)
                 }
-            }
-            isVideo -> {
-                openVideoPlayer(
-                    request = VideoPlayerRequest(
-                        title = displayName,
-                        primarySource = uri.toString(),
-                        isLocalFile = scheme != "http" && scheme != "https",
-                        isAudioOnly = false
-                    ),
-                    returnTo = ActiveOverlay.NONE
-                )
-            }
-            isAudio -> {
-                openVideoPlayer(
-                    request = VideoPlayerRequest(
-                        title = displayName,
-                        primarySource = uri.toString(),
-                        isLocalFile = scheme != "http" && scheme != "https",
-                        isAudioOnly = true
-                    ),
-                    returnTo = ActiveOverlay.NONE
-                )
-            }
-            isImage -> {
-                openImageViewer(
-                    request = ImageViewerRequest(
-                        title = displayName,
-                        source = uri.toString(),
-                        isContentUri = scheme == "content"
-                    ),
-                    returnTo = ActiveOverlay.NONE
-                )
-            }
-            else -> {
-                showTransientBanner("Unsupported external file type ($displayName).")
+
+            when {
+                isPdf -> {
+                    if (scheme == "http" || scheme == "https") {
+                        startWebFileDownload(
+                            url = uri.toString(),
+                            suggestedTitle = displayName.removeSuffix(".pdf"),
+                            mimeType = "application/pdf",
+                            autoOpenIfPdf = true
+                        )
+                    } else {
+                        _activeOverlay.value = ActiveOverlay.PDF_TOOLS
+                        importPdfFromUri(uri)
+                    }
+                }
+                isVideo -> {
+                    openVideoPlayer(
+                        request = VideoPlayerRequest(
+                            title = displayName,
+                            primarySource = uri.toString(),
+                            isLocalFile = scheme != "http" && scheme != "https",
+                            isAudioOnly = false
+                        ),
+                        returnTo = returnTo
+                    )
+                }
+                isAudio -> {
+                    openVideoPlayer(
+                        request = VideoPlayerRequest(
+                            title = displayName,
+                            primarySource = uri.toString(),
+                            isLocalFile = scheme != "http" && scheme != "https",
+                            isAudioOnly = true
+                        ),
+                        returnTo = returnTo
+                    )
+                }
+                isImage -> {
+                    openImageViewer(
+                        request = ImageViewerRequest(
+                            title = displayName,
+                            source = uri.toString(),
+                            isContentUri = scheme == "content"
+                        ),
+                        returnTo = returnTo
+                    )
+                }
+                isText && scheme == "content" -> {
+                    val preview = storageEngine.readTextPreview(uri)
+                    preview.onSuccess { content ->
+                        _textFilePreview.value = displayName to content
+                    }.onFailure { err ->
+                        showTransientBanner(err.localizedMessage ?: "Unable to preview \"$displayName\".")
+                    }
+                }
+                else -> {
+                    val res = VeloFileSharing.openSourceExternally(
+                        context = appContext,
+                        rawSource = uri.toString(),
+                        mimeType = resolvedMime.ifBlank { "*/*" },
+                        title = displayName
+                    )
+                    res.onFailure {
+                        showTransientBanner("No app found to open \"$displayName\". Try sharing it instead.")
+                    }
+                }
             }
         }
     }
@@ -4198,8 +4570,11 @@ class BrowserViewModel(
             val needsDeleteConsent = mutableListOf<Uri>()
             try {
                 for (uri in uris) {
-                    val mime = try { appContext.contentResolver.getType(uri).orEmpty() } catch (_: Exception) { "" }
-                    val name = resolveUriDisplayName(uri) ?: "Hidden_File_${System.currentTimeMillis() % 10000}"
+                    val (mime, name) = withContext(Dispatchers.IO) {
+                        val m = try { appContext.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+                        val n = resolveUriDisplayName(uri) ?: "Hidden_File_${System.currentTimeMillis() % 10000}"
+                        m to n
+                    }
                     val mediaType = forcedType ?: inferSecretMediaType(mime, name)
 
                     val encResult = withContext(Dispatchers.IO) {
@@ -4207,7 +4582,7 @@ class BrowserViewModel(
                             appContext.contentResolver.openInputStream(uri)?.use { input ->
                                 secretVaultManager.encryptStreamToVault(input, key)
                             } ?: Result.failure(IllegalStateException("Could not open selected file."))
-                        } catch (e: Exception) {
+                        } catch (e: Throwable) {
                             Result.failure(e)
                         }
                     }
@@ -4506,7 +4881,7 @@ class BrowserViewModel(
         return try {
             appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

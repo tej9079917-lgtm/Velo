@@ -53,6 +53,7 @@ object VeloFileSharing {
         title: String
     ): Result<Unit> {
         val safeMime = mimeType.ifBlank { "*/*" }
+        val isActivity = context is android.app.Activity
         return try {
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = safeMime
@@ -62,13 +63,13 @@ object VeloFileSharing {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(sendIntent, "Share $title").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!isActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
             Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(if (t is Exception) t else IllegalStateException("Unable to share file."))
         }
     }
 
@@ -90,21 +91,54 @@ object VeloFileSharing {
         title: String
     ): Result<Unit> {
         val safeMime = mimeType.ifBlank { "*/*" }
+        val isActivity = context is android.app.Activity
         return try {
             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, safeMime)
                 clipData = ClipData.newRawUri(title, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!isActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             val chooser = Intent.createChooser(viewIntent, "Open $title with").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (!isActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
             Result.success(Unit)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(if (t is Exception) t else IllegalStateException("No compatible app found."))
+        }
+    }
+
+    /**
+     * Safely opens any source string (content://, http(s)://, file://, or raw local path)
+     * in an external app without ever throwing FileUriExposedException.
+     */
+    fun openSourceExternally(
+        context: Context,
+        rawSource: String,
+        mimeType: String,
+        title: String
+    ): Result<Unit> {
+        val trimmed = rawSource.trim()
+        if (trimmed.isBlank()) {
+            return Result.failure(IllegalArgumentException("Empty media source."))
+        }
+        return when {
+            trimmed.startsWith("content://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> {
+                openContentUriExternally(context, Uri.parse(trimmed), mimeType, title)
+            }
+            trimmed.startsWith("file://", ignoreCase = true) -> {
+                val path = try { Uri.parse(trimmed).path.orEmpty() } catch (_: Throwable) { "" }
+                if (path.isNotBlank()) {
+                    openWithExternalApp(context, File(path), mimeType, title)
+                } else {
+                    Result.failure(IllegalArgumentException("Unsupported local file path."))
+                }
+            }
+            else -> openWithExternalApp(context, File(trimmed), mimeType, title)
         }
     }
 }

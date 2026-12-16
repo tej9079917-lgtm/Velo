@@ -88,6 +88,9 @@ import com.example.browser.DownloadFileFilter
 import com.example.browser.DownloadSortOrder
 import com.example.browser.DownloadTransferStatus
 import com.example.browser.DownloadedMediaItem
+import com.example.media.DeviceStorageEntry
+import com.example.media.DeviceStorageUiState
+import com.example.media.StorageConnectionStatus
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ShieldEmerald
 import com.example.ui.theme.WarningAmber
@@ -119,11 +122,23 @@ fun VideoDownloaderSheet(
     onShareDownloaded: (DownloadedMediaItem) -> Unit,
     onHideDownloadedInVault: (DownloadedMediaItem) -> Unit,
     onDeleteDownloaded: (DownloadedMediaItem) -> Unit,
+    deviceStorageState: DeviceStorageUiState = DeviceStorageUiState(),
+    textFilePreview: Pair<String, String>? = null,
+    onConnectStorageFolder: () -> Unit = {},
+    onDisconnectStorageFolder: () -> Unit = {},
+    onRefreshStorageFolder: () -> Unit = {},
+    onToggleMirrorDownloads: (Boolean) -> Unit = {},
+    onNavigateStorageBreadcrumb: (Int) -> Unit = {},
+    onOpenStorageEntry: (DeviceStorageEntry) -> Unit = {},
+    onShareStorageEntry: (DeviceStorageEntry) -> Unit = {},
+    onHideStorageEntryInVault: (DeviceStorageEntry) -> Unit = {},
+    onDeleteStorageEntry: (DeviceStorageEntry) -> Unit = {},
+    onCloseTextPreview: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
     var directUrlInput by remember { mutableStateOf("") }
-    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var selectedFileFilter by remember { mutableStateOf(DownloadFileFilter.ALL) }
     var selectedSortOrder by remember { mutableStateOf(DownloadSortOrder.DATE_NEWEST) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -377,6 +392,17 @@ fun VideoDownloaderSheet(
                 label = { Text("Video & Audio (${detectedVideos.size})") },
                 modifier = Modifier.testTag("downloader_tab_videos")
             )
+            val storageLabel = if (deviceStorageState.status == StorageConnectionStatus.CONNECTED) {
+                "${stringResource(R.string.storage_tab_label)} (${deviceStorageState.rootLabel.ifBlank { "Connected" }})"
+            } else {
+                stringResource(R.string.storage_tab_label)
+            }
+            FilterChip(
+                selected = selectedTab == 2,
+                onClick = { selectedTab = 2 },
+                label = { Text(storageLabel) },
+                modifier = Modifier.testTag("downloader_tab_device_storage")
+            )
         }
 
         // Batch "Download All" Action Bar whenever video or audio streams are detected on the page
@@ -452,6 +478,24 @@ fun VideoDownloaderSheet(
             )
         }
 
+        if (selectedTab == 2) {
+            DeviceStorageBrowserSection(
+                storageState = deviceStorageState,
+                textFilePreview = textFilePreview,
+                onConnectFolder = onConnectStorageFolder,
+                onDisconnectFolder = onDisconnectStorageFolder,
+                onBrowseSystemFilePicker = onBrowseDeviceFile,
+                onRefreshFolder = onRefreshStorageFolder,
+                onToggleMirrorDownloads = onToggleMirrorDownloads,
+                onNavigateBreadcrumb = onNavigateStorageBreadcrumb,
+                onOpenEntry = onOpenStorageEntry,
+                onShareEntry = onShareStorageEntry,
+                onHideEntryInVault = onHideStorageEntryInVault,
+                onDeleteEntry = onDeleteStorageEntry,
+                onCloseTextPreview = onCloseTextPreview,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            )
+        } else {
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -782,6 +826,7 @@ fun VideoDownloaderSheet(
                     }
                 }
             }
+        }
         }
     }
 }

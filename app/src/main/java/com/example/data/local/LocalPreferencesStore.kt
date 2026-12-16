@@ -87,6 +87,11 @@ class LocalPreferencesStore(private val context: Context) {
         private val KEY_SHOW_DOWNLOADS_BTN = booleanPreferencesKey("appearance_show_downloads_btn")
         private val KEY_SHOW_HOME_TELEMETRY = booleanPreferencesKey("appearance_show_home_telemetry")
 
+        // Connected Internal Storage Folder (SAF OpenDocumentTree) preferences
+        private val KEY_CONNECTED_STORAGE_URI = stringPreferencesKey("storage_connected_tree_uri")
+        private val KEY_CONNECTED_STORAGE_LABEL = stringPreferencesKey("storage_connected_tree_label")
+        private val KEY_MIRROR_TO_CONNECTED_FOLDER = booleanPreferencesKey("storage_mirror_downloads_to_folder")
+
         const val DEFAULT_TRANSLATE_LANGUAGE = "en"
         const val DEFAULT_VAULT_AUTOLOCK_MINUTES = 5
 
@@ -185,6 +190,18 @@ class LocalPreferencesStore(private val context: Context) {
 
     val vpnCustomServersJsonFlow: Flow<String> = context.veloDataStore.data.map { prefs ->
         prefs[KEY_VPN_CUSTOM_SERVERS_JSON] ?: "[]"
+    }
+
+    val connectedStorageUriFlow: Flow<String> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_CONNECTED_STORAGE_URI].orEmpty()
+    }
+
+    val connectedStorageLabelFlow: Flow<String> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_CONNECTED_STORAGE_LABEL].orEmpty()
+    }
+
+    val mirrorDownloadsToConnectedFolderFlow: Flow<Boolean> = context.veloDataStore.data.map { prefs ->
+        prefs[KEY_MIRROR_TO_CONNECTED_FOLDER] ?: false
     }
 
     suspend fun setVaultAutoLockMinutes(minutes: Int) {
@@ -335,6 +352,27 @@ class LocalPreferencesStore(private val context: Context) {
             prefs[KEY_SHOW_VOICE_BTN] = config.showVoiceSearchButton
             prefs[KEY_SHOW_DOWNLOADS_BTN] = config.showDownloadsButton
             prefs[KEY_SHOW_HOME_TELEMETRY] = config.showHomeTelemetry
+        }
+    }
+
+    suspend fun saveConnectedStorageFolder(treeUri: String, label: String) {
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_CONNECTED_STORAGE_URI] = treeUri
+            prefs[KEY_CONNECTED_STORAGE_LABEL] = label
+        }
+    }
+
+    suspend fun clearConnectedStorageFolder() {
+        context.veloDataStore.edit { prefs ->
+            prefs.remove(KEY_CONNECTED_STORAGE_URI)
+            prefs.remove(KEY_CONNECTED_STORAGE_LABEL)
+            prefs[KEY_MIRROR_TO_CONNECTED_FOLDER] = false
+        }
+    }
+
+    suspend fun setMirrorDownloadsToConnectedFolder(enabled: Boolean) {
+        context.veloDataStore.edit { prefs ->
+            prefs[KEY_MIRROR_TO_CONNECTED_FOLDER] = enabled
         }
     }
 }

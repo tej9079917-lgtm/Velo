@@ -510,7 +510,8 @@ data class SecretMediaItem(
 
 data class ExternalOpenRequest(
     val uriString: String,
-    val mimeType: String?
+    val mimeType: String?,
+    val displayNameHint: String? = null
 )
 
 data class ImageViewerRequest(

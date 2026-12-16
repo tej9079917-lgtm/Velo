@@ -89,6 +89,7 @@ fun AppearanceStudioSheet(
     onUpdateConfig: ((BrowserAppearanceConfig) -> BrowserAppearanceConfig) -> Unit,
     onImportCustomWallpaper: (Uri) -> Unit,
     onResetDefaults: () -> Unit,
+    onBeforeLaunchSystemPicker: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
@@ -410,14 +411,15 @@ fun AppearanceStudioSheet(
                         ) {
                             Button(
                                 onClick = {
+                                    onBeforeLaunchSystemPicker()
                                     try {
                                         wallpaperPhotoPicker.launch(
                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                         )
-                                    } catch (_: Exception) {
+                                    } catch (_: Throwable) {
                                         try {
                                             wallpaperDocumentPicker.launch(arrayOf("image/*"))
-                                        } catch (_: Exception) {
+                                        } catch (_: Throwable) {
                                         }
                                     }
                                 },
@@ -445,9 +447,10 @@ fun AppearanceStudioSheet(
                             }
                             OutlinedButton(
                                 onClick = {
+                                    onBeforeLaunchSystemPicker()
                                     try {
                                         wallpaperDocumentPicker.launch(arrayOf("image/*"))
-                                    } catch (_: Exception) {
+                                    } catch (_: Throwable) {
                                     }
                                 },
                                 shape = RoundedCornerShape(tokens.chipCornerDp),
