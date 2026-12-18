@@ -357,7 +357,19 @@ const mediaInterceptor = mediaInterceptorLib.createMediaInterceptor({
   onStreamsChanged: (wcId, streams) => {
     sendToRenderer('velo:streams-updated', { webContentsId: wcId, streams });
   },
-  transformRequestHeaders: normalizeChromeRequestHeaders
+  transformRequestHeaders: normalizeChromeRequestHeaders,
+  getTabContext: (wcId) => {
+    try {
+      const target = webContents.fromId(Number(wcId));
+      if (target && !target.isDestroyed()) {
+        return {
+          title: String(target.getTitle() || ''),
+          url: String(target.getURL() || '')
+        };
+      }
+    } catch {}
+    return null;
+  }
 });
 
 const ALLOWED_WEB_PERMISSIONS = new Set([
@@ -1016,6 +1028,16 @@ app.on('web-contents-created', (_event, wc) => {
       mediaInterceptor.clearStreams(wcId);
     }
   });
+  wc.on('page-title-updated', (_e, title) => {
+    try {
+      mediaInterceptor.updateTabTitle(wcId, title, wc.getURL());
+    } catch {}
+  });
+  wc.on('did-finish-load', () => {
+    try {
+      mediaInterceptor.updateTabTitle(wcId, wc.getTitle(), wc.getURL());
+    } catch {}
+  });
   wc.on('destroyed', () => {
     mediaInterceptor.clearStreams(wcId);
   });
@@ -1174,10 +1196,29 @@ ipcMain.handle('streams:probe', async (_event, { url, referer = '', origin = '',
     return null;
   }
   const targetWc = webContentsId ? webContents.fromId(Number(webContentsId)) : null;
-  const ses = (targetWc && !targetWc.isDestroyed() && targetWc.session)
-    ? targetWc.session
+  const activeWc = (targetWc && !targetWc.isDestroyed()) ? targetWc : null;
+  const ses = (activeWc && activeWc.session)
+    ? activeWc.session
     : session.fromPartition('persist:velo-main');
-  return mediaInterceptorLib.probeStreamMetadata({ ses, url, referer, origin });
+  const streamCtx = webContentsId
+    ? mediaInterceptor.getStreamContext(webContentsId, url)
+    : { referer: '', origin: '', capturedHeaders: {}, pageTitle: '', pageUrl: '' };
+
+  const meta = await mediaInterceptorLib.probeStreamMetadata({
+    ses,
+    webContents: activeWc,
+    url,
+    referer: referer || streamCtx.referer,
+    origin: origin || streamCtx.origin,
+    capturedHeaders: streamCtx.capturedHeaders || {},
+    pageUrl: streamCtx.pageUrl || (activeWc ? activeWc.getURL() : ''),
+    pageTitle: streamCtx.pageTitle || (activeWc ? activeWc.getTitle() : '')
+  });
+
+  if (meta && webContentsId && Array.isArray(meta.variants) && meta.variants.length > 0) {
+    mediaInterceptor.registerMasterVariants(webContentsId, url, meta.variants);
+  }
+  return meta;
 });
 
 // --- Floating Always-on-Top PiP & Pro Media Player Helpers ---
@@ -1260,15 +1301,35 @@ ipcMain.handle('media:read-text-file', (_event, filePath) => {
   };
 });
 
-async function executeStreamOrFileDownload({ url, filename, referer, origin, mimeType, webContentsId, silentNotification = false }) {
+async function executeStreamOrFileDownload({
+  url,
+  selectedVariantUrl = '',
+  qualityLabel = '',
+  filename = '',
+  referer = '',
+  origin = '',
+  mimeType = '',
+  webContentsId = null,
+  silentNotification = false
+}) {
   if (!url || (!/^https?:\/\//i.test(url) && !url.startsWith('data:'))) {
     throw new Error('Only HTTP, HTTPS, or Data URLs can be downloaded.');
   }
 
   const targetWc = webContentsId ? webContents.fromId(Number(webContentsId)) : null;
-  const ses = (targetWc && !targetWc.isDestroyed() && targetWc.session)
-    ? targetWc.session
+  const activeWc = (targetWc && !targetWc.isDestroyed()) ? targetWc : null;
+  const ses = (activeWc && activeWc.session)
+    ? activeWc.session
     : session.fromPartition('persist:velo-main');
+
+  const streamCtx = webContentsId
+    ? mediaInterceptor.getStreamContext(webContentsId, url)
+    : { referer: '', origin: '', capturedHeaders: {}, pageTitle: '', pageUrl: '' };
+
+  const effectiveReferer = referer || streamCtx.referer || (activeWc ? activeWc.getURL() : '');
+  const effectiveOrigin = origin || streamCtx.origin || '';
+  const effectivePageUrl = streamCtx.pageUrl || (activeWc ? activeWc.getURL() : '');
+  const capturedHeaders = streamCtx.capturedHeaders || {};
 
   const id = crypto.randomUUID();
   const ac = new AbortController();
@@ -1277,29 +1338,31 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
   });
 
   const downloadsDir = getDownloadsDir();
-  const isHls = mediaInterceptorLib.isM3u8UrlOrMime(url, mimeType);
-  const baseTitle = sanitizeFilename(filename || (() => {
-    try {
-      const p = new URL(url).pathname;
-      const base = path.basename(p);
-      if (base && base.includes('.') && !/\.m3u8$/i.test(base)) return base;
-      return `velo_video_${Date.now()}`;
-    } catch {
-      return `velo_video_${Date.now()}`;
-    }
-  })()).replace(/\.m3u8$/i, '');
+  const effectiveTargetUrl = (selectedVariantUrl && /^https?:\/\//i.test(selectedVariantUrl)) ? selectedVariantUrl : url;
+  const isHls = mediaInterceptorLib.isM3u8UrlOrMime(effectiveTargetUrl, mimeType) || mediaInterceptorLib.isM3u8UrlOrMime(url, mimeType);
+  const rawPreferredName = filename && !/^(new tab|velo browser|untitled)(\.[a-z0-9]+)?$/i.test(String(filename).trim())
+    ? filename
+    : (streamCtx.pageTitle || mediaInterceptorLib.deriveCleanFileName(url, isHls ? 'm3u8' : 'mp4', '', streamCtx.pageTitle));
+  const baseTitle = sanitizeFilename(rawPreferredName || `velo_video_${Date.now()}`)
+    .replace(/\.(m3u8|mp4|ts)$/i, '');
 
   if (isHls) {
     upsertDownloadRecord({
       id,
-      filename: `${baseTitle} (HLS Stream)`,
+      filename: qualityLabel ? `${baseTitle} [${qualityLabel}] (HLS Stream)` : `${baseTitle} (HLS Stream)`,
       filePath: '',
       fileUrl: '',
       url,
-      mimeType: 'video/mp2t',
+      selectedVariantUrl: selectedVariantUrl || '',
+      qualityLabel: qualityLabel || '',
+      referer: effectiveReferer,
+      origin: effectiveOrigin,
+      webContentsId: webContentsId || null,
+      mimeType: 'video/mp4',
       mediaType: 'video',
       receivedBytes: 0,
       totalBytes: 0,
+      statusText: 'Fetching HLS playlist...',
       state: 'in-progress',
       createdAt: Date.now()
     });
@@ -1307,18 +1370,31 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
     try {
       const result = await mediaInterceptorLib.downloadHlsStream({
         ses,
+        webContents: activeWc,
         url,
-        referer,
-        origin,
+        selectedVariantUrl,
+        qualityLabel,
+        referer: effectiveReferer,
+        origin: effectiveOrigin,
+        capturedHeaders,
+        pageUrl: effectivePageUrl,
         saveDir: downloadsDir,
         baseName: baseTitle,
         uniqueDestPath,
         signal: ac.signal,
+        onStatus: (statusText) => {
+          upsertDownloadRecord({
+            id,
+            statusText,
+            state: 'in-progress'
+          });
+        },
         onProgress: ({ receivedBytes, totalBytes, segmentsDone, segmentsTotal }) => {
           upsertDownloadRecord({
             id,
             filename: `${baseTitle} (${segmentsDone}/${segmentsTotal} segments)`,
             segmentProgress: `${segmentsDone}/${segmentsTotal}`,
+            statusText: `Downloading segment ${segmentsDone} of ${segmentsTotal}`,
             receivedBytes,
             totalBytes,
             state: 'in-progress'
@@ -1332,10 +1408,14 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
         filePath: result.filePath,
         fileUrl: result.fileUrl,
         url,
+        selectedVariantUrl: selectedVariantUrl || '',
+        qualityLabel: result.qualityTag || qualityLabel || '',
         mimeType: result.mimeType,
         mediaType: 'video',
         receivedBytes: result.receivedBytes,
         totalBytes: result.receivedBytes,
+        statusText: '',
+        error: '',
         state: 'completed',
         createdAt: Date.now()
       });
@@ -1345,6 +1425,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
       const wasCancelled = ac.signal.aborted || String(err.message || '').toLowerCase().includes('cancel');
       upsertDownloadRecord({
         id,
+        statusText: '',
         state: wasCancelled ? 'cancelled' : 'interrupted',
         error: wasCancelled ? 'Cancelled' : err.message
       });
@@ -1355,7 +1436,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
   }
 
   // Direct MP4 / WebM / Audio / Image / PDF / File stream
-  const hasExt = /\.[a-z0-9]{2,5}$/i.test(baseTitle);
+  const hasExt = /\.[a-z0-9]{2,5}$/i.test(rawPreferredName || '');
   const extFromFmt = (() => {
     const m = String(mimeType || '').toLowerCase();
     if (m === 'application/pdf') return '.pdf';
@@ -1370,7 +1451,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
     if (fmt === 'audio') return '.mp3';
     return '.mp4';
   })();
-  const finalName = hasExt ? baseTitle : `${baseTitle}${extFromFmt}`;
+  const finalName = hasExt ? sanitizeFilename(rawPreferredName) : `${baseTitle}${extFromFmt}`;
   const savePath = uniqueDestPath(downloadsDir, finalName);
 
   upsertDownloadRecord({
@@ -1379,6 +1460,9 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
     filePath: savePath,
     fileUrl: pathToFileURL(savePath).href,
     url,
+    referer: effectiveReferer,
+    origin: effectiveOrigin,
+    webContentsId: webContentsId || null,
     mimeType: mimeType || mimeFromExt(savePath),
     mediaType: classifyMediaType(mimeType || savePath),
     receivedBytes: 0,
@@ -1389,7 +1473,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
 
   try {
     if (url.startsWith('data:')) {
-      const { buffer, contentType } = await fetchBufferWithSession(url, referer);
+      const { buffer, contentType } = await fetchBufferWithSession(url, effectiveReferer);
       fs.writeFileSync(savePath, buffer);
       const doneRec = upsertDownloadRecord({
         id,
@@ -1410,9 +1494,12 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
 
     const result = await mediaInterceptorLib.downloadDirectStream({
       ses,
+      webContents: activeWc,
       url,
-      referer,
-      origin,
+      referer: effectiveReferer,
+      origin: effectiveOrigin,
+      capturedHeaders,
+      pageUrl: effectivePageUrl,
       savePath,
       signal: ac.signal,
       onProgress: ({ receivedBytes, totalBytes }) => {
@@ -1435,6 +1522,7 @@ async function executeStreamOrFileDownload({ url, filename, referer, origin, mim
       mediaType: classifyMediaType(result.mimeType || savePath),
       receivedBytes: result.receivedBytes,
       totalBytes: result.receivedBytes,
+      error: '',
       state: 'completed',
       createdAt: Date.now()
     });

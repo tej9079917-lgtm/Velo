@@ -10,9 +10,7 @@
     "build:win": "electron-builder --win --x64",
     "build:installer": "electron-builder --win nsis --x64",
     "build:portable": "electron-builder --win portable --x64",
-    "rust:check": "cargo clippy --workspace --all-targets -- -D warnings",
-    "rust:test": "cargo test --workspace",
-    "rust:build": "cargo tauri build"
+    "verify": "node --check src/crypto-engine.js && node --check src/media-interceptor.js && node --check src/main.js && node --check src/preload.js && node --check src/google-auth-compat.js && node --check src/password-auditor.js && node --check src/vpn-manager.js && node --check src/windows-hello.js && node --check src/pip-preload.js && node --check src/renderer/app.js && node --check src/renderer/pro-player.js && node --check src/renderer/browser-tools.js && node --check src/renderer/translator-and-generator.js && node --check src/renderer/vpn-and-autolock.js && node --check src/renderer/pip.js"
   },
   "dependencies": {},
   "devDependencies": {

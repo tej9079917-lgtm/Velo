@@ -10,13 +10,16 @@
     <files-path
         name="velo_pdf_images"
         path="velo_pdf_images/" />
+    <files-path
+        name="velo_imported"
+        path="velo_imported/" />
 
     <!-- App-specific external downloads fallback -->
     <external-files-path
         name="velo_ext_downloads"
         path="Download/" />
 
-    <!-- Shared external storage folders written by Velo Browser (Downloads & Gallery) -->
+    <!-- Shared external storage folders written by Velo Browser (Downloads, Gallery & Music) -->
     <external-path
         name="velo_public_downloads"
         path="Download/Velo/" />
@@ -26,6 +29,9 @@
     <external-path
         name="velo_public_movies"
         path="Movies/Velo/" />
+    <external-path
+        name="velo_public_music"
+        path="Music/Velo/" />
 
     <!-- Temporary share exports cache -->
     <cache-path

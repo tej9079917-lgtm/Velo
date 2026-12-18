@@ -29,31 +29,30 @@ jobs:
         run: |
           Add-Type -AssemblyName System.Drawing
           New-Item -ItemType Directory -Force -Path "velo-windows\build" | Out-Null
-          $srcPath = Resolve-Path "app\src\main\res\mipmap-xxxhdpi\ic_launcher.png"
+          $localIcon = "velo-windows\build\icon.png"
+          $fallbackIcon = "app\src\main\res\mipmap-xxxhdpi\ic_launcher.png"
+          $srcPath = if (Test-Path $localIcon) { Resolve-Path $localIcon } else { Resolve-Path $fallbackIcon }
           $dstPath = Join-Path (Resolve-Path "velo-windows\build") "icon.png"
+          $tmpPath = Join-Path (Resolve-Path "velo-windows\build") "icon_256.png"
           $srcImg = [System.Drawing.Image]::FromFile($srcPath)
           $bmp = New-Object System.Drawing.Bitmap 256, 256
           $gfx = [System.Drawing.Graphics]::FromImage($bmp)
           $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
           $gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
           $gfx.DrawImage($srcImg, 0, 0, 256, 256)
-          $bmp.Save($dstPath, [System.Drawing.Imaging.ImageFormat]::Png)
+          $bmp.Save($tmpPath, [System.Drawing.Imaging.ImageFormat]::Png)
           $gfx.Dispose()
           $bmp.Dispose()
           $srcImg.Dispose()
+          Move-Item -Force $tmpPath $dstPath
 
       - name: Install dependencies
         working-directory: velo-windows
         run: npm install
 
-      - name: Verify syntax & crypto engine
+      - name: Verify syntax & HLS / crypto engines
         working-directory: velo-windows
-        run: |
-          node --check src/crypto-engine.js
-          node --check src/media-interceptor.js
-          node --check src/main.js
-          node --check src/preload.js
-          node --check src/renderer/app.js
+        run: npm run verify
 
       - name: Build Windows NSIS Installer & Portable .exe
         working-directory: velo-windows
@@ -82,12 +81,12 @@ jobs:
 
             ### Highlights
             - Multi-tab & Split-Screen Chromium browsing with Ad & Tracker Shield
+            - Resilient HLS (`.m3u8`) Downloader with multi-profile header retries, live page-session fallback, master/child stream deduplication, and interactive Quality Picker
             - All-in-One Apps Bar (Instagram, WhatsApp Web, Spotify, Netflix, Prime Video)
-            - Universal Video & Full-Size Image Downloader (`Original`, `PNG`, `JPEG`, `WebP`, `PDF`)
-            - Built-in Video/Audio Player, Image Viewer, PDF Viewer & Webpage/Images-to-PDF Converter
+            - Universal Video, Audio & Full-Size Image Downloader (`Original`, `PNG`, `JPEG`, `WebP`, `PDF`)
+            - Built-in Pro Media Player, Image Viewer, PDF Viewer & Webpage/Images-to-PDF Converter
             - Real-time Internet Speed Test Meter (Ping, Jitter, Download & Upload Mbps)
-            - 3-Layer Multi-Layer Encrypted Password Vault (`MLV2:`)
-            - Stealth Secret Media Vault (type `#0000` in the address bar on first run to open and customize)
+            - 3-Layer Multi-Layer Encrypted Password Vault (`MLV2:`) with Windows Hello support
           files: |
             velo-windows/dist/VeloBrowser-Setup.exe
             velo-windows/dist/VeloBrowser-Portable.exe

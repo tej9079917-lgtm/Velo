@@ -760,6 +760,9 @@
     const activeTabUrl = activeTab && activeTab.url !== NEWTAB_URL ? activeTab.url : '';
     const activeWcId = getActiveWebContentsId();
 
+    const isGenericTabTitle = (t) => /^(new tab|velo browser|about:blank|untitled|loading\.{0,3})?$/i.test(String(t || '').trim());
+    const safeActiveTabTitle = !isGenericTabTitle(activeTabTitle) ? activeTabTitle : '';
+
     const buildEntry = (raw, intercepted) => {
       const probed = probedStreamCache.get(raw.url) || null;
       const fmt = String(probed?.format || raw.format || 'mp4').toLowerCase();
@@ -767,14 +770,19 @@
       const mimeType = probed?.mimeType || raw.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : (fmt === 'audio' ? 'audio/mpeg' : 'video/mp4'));
       const isAudio = Boolean(probed?.isAudio || raw.isAudio || fmt === 'audio' || mimeType.startsWith('audio/'));
       const contentLength = Math.max(Number(probed?.contentLength) || 0, Number(raw.contentLength) || 0);
+      const liveTitle = (!isGenericTabTitle(raw.pageTitle) ? raw.pageTitle : '')
+        || (!isGenericTabTitle(raw.title) ? raw.title : '')
+        || safeActiveTabTitle;
       const fileName = probed?.fileName || raw.fileName || inferFileNameFromUrl(raw.url, isHls ? 'm3u8' : fmt);
       const quality = (probed?.quality && probed.quality !== 'Auto')
         ? probed.quality
         : ((raw.quality && raw.quality !== 'Auto') ? raw.quality : (isHls ? 'HLS Adaptive' : (isAudio ? 'Audio' : 'Auto')));
-      const title = raw.title || activeTabTitle || fileName;
-      const variants = Array.isArray(probed?.variants) ? probed.variants : [];
+      const title = liveTitle || fileName;
+      const variants = (Array.isArray(probed?.variants) && probed.variants.length > 0)
+        ? probed.variants
+        : (Array.isArray(raw.variants) ? raw.variants : []);
       const typeLabel = isHls
-        ? 'HLS Stream (M3U8 → MP4)'
+        ? (variants.length > 1 ? `HLS Stream (${variants.length} qualities)` : 'HLS Stream (M3U8 → MP4)')
         : `${fmt.toUpperCase()} • ${mimeType}`;
 
       return {
@@ -809,7 +817,9 @@
         quality: s.quality,
         contentLength: s.contentLength,
         fileName: s.fileName,
-        title: activeTabTitle || s.label || s.fileName,
+        pageTitle: s.pageTitle || '',
+        title: s.pageTitle || safeActiveTabTitle || s.label || s.fileName,
+        variants: s.variants || [],
         referer: s.referer,
         origin: s.origin,
         webContentsId: s.webContentsId
@@ -828,7 +838,7 @@
         isAudio: v.kind === 'audio',
         quality: v.quality || '',
         contentLength: 0,
-        title: v.label || activeTabTitle,
+        title: v.label || safeActiveTabTitle,
         referer: activeTabUrl,
         webContentsId: activeWcId
       }, false));
@@ -878,17 +888,168 @@
     const tab = getActiveTab();
     const wcId = streamObj.webContentsId || getActiveWebContentsId();
     const isHls = streamObj.format === 'm3u8' || streamObj.format === 'hls' || /\.m3u8(\?|$)/i.test(streamObj.url);
-    toast(isHls ? 'Downloading HLS M3U8 stream to Downloads\\Velo...' : 'Downloading media stream to Downloads\\Velo...');
+    const chosenLabel = streamObj.qualityLabel || '';
+    toast(isHls
+      ? `Downloading ${chosenLabel ? `${chosenLabel} ` : ''}HLS stream to Downloads\\Velo...`
+      : 'Downloading media stream to Downloads\\Velo...');
     const rec = await velo.downloadStream({
       url: streamObj.url,
+      selectedVariantUrl: streamObj.selectedVariantUrl || '',
+      qualityLabel: chosenLabel,
       mimeType: streamObj.mimeType || (isHls ? 'application/vnd.apple.mpegurl' : ''),
       referer: streamObj.referer || (tab ? tab.url : ''),
       origin: streamObj.origin || '',
-      filename: streamObj.fileName || streamObj.filename || '',
+      filename: streamObj.fileName || streamObj.filename || streamObj.title || '',
       webContentsId: wcId
     });
     toast(`Saved ${rec.filename} to Downloads\\Velo`);
     return rec;
+  }
+
+  let hlsQualityPickerSeq = 0;
+  function renderHlsQualityPickerOptions(streamObj, variants) {
+    const listEl = $('hls-quality-list');
+    const loadingEl = $('hls-quality-loading');
+    if (loadingEl) loadingEl.classList.add('hidden');
+    if (!listEl) return;
+    clearChildren(listEl);
+
+    const startChoice = async (selectedVariantUrl, qualityLabel) => {
+      closeModal('modal-hls-quality');
+      closeModal('modal-media');
+      await refreshDownloads();
+      openModal('modal-downloads');
+      try {
+        await triggerStreamDownload({
+          ...streamObj,
+          selectedVariantUrl,
+          qualityLabel
+        });
+      } catch (err) {
+        toast(`Stream download failed: ${err.message}`);
+      }
+    };
+
+    const bestVariant = variants[0];
+    const bestSub = bestVariant
+      ? `Automatically picks highest quality (${bestVariant.label})`
+      : 'Automatically selects the highest quality available';
+
+    listEl.appendChild(el('button', {
+      type: 'button',
+      className: 'hls-quality-option hls-quality-best',
+      onClick: () => startChoice(bestVariant ? bestVariant.url : '', bestVariant ? (bestVariant.shortTag || '') : '')
+    }, [
+      el('div', { className: 'hls-quality-left' }, [
+        el('div', { className: 'hls-quality-name', text: 'Best Available (Auto)' }),
+        el('div', { className: 'hls-quality-meta', text: bestSub })
+      ]),
+      el('span', { className: 'hls-quality-badge', text: 'RECOMMENDED' })
+    ]));
+
+    for (const v of variants) {
+      const metaParts = [];
+      if (v.resolution) metaParts.push(v.resolution);
+      if (v.bitrateText) metaParts.push(v.bitrateText);
+      if (v.codecs) metaParts.push(v.codecs.split(',')[0]);
+      const metaText = metaParts.join(' • ') || 'HLS Video Rendition';
+
+      listEl.appendChild(el('button', {
+        type: 'button',
+        className: 'hls-quality-option',
+        onClick: () => startChoice(v.url, v.shortTag || v.resLabel || v.label)
+      }, [
+        el('div', { className: 'hls-quality-left' }, [
+          el('div', { className: 'hls-quality-name', text: v.resLabel || v.label }),
+          el('div', { className: 'hls-quality-meta', text: metaText })
+        ]),
+        el('span', { className: 'hls-quality-badge', text: v.shortTag || 'HLS' })
+      ]));
+    }
+  }
+
+  async function openHlsQualityPickerOrDownload(streamObj) {
+    const isHls = streamObj.format === 'm3u8' || streamObj.format === 'hls' || /\.m3u8(\?|$)/i.test(streamObj.url);
+    if (!isHls) {
+      try {
+        await triggerStreamDownload(streamObj);
+      } catch (err) {
+        toast(`Stream download failed: ${err.message}`);
+      }
+      return;
+    }
+
+    const cached = probedStreamCache.get(streamObj.url);
+    const knownVariants = (Array.isArray(streamObj.variants) && streamObj.variants.length > 0)
+      ? streamObj.variants
+      : (Array.isArray(cached?.variants) ? cached.variants : []);
+
+    const titleEl = $('hls-quality-title');
+    const subEl = $('hls-quality-subtitle');
+    const listEl = $('hls-quality-list');
+    const loadingEl = $('hls-quality-loading');
+    const loadingTextEl = $('hls-quality-loading-text');
+
+    if (titleEl) titleEl.textContent = 'Choose Video Quality';
+    if (subEl) subEl.textContent = streamObj.title || streamObj.fileName || streamObj.url;
+
+    if (knownVariants.length > 1) {
+      renderHlsQualityPickerOptions(streamObj, knownVariants);
+      openModal('modal-hls-quality');
+      return;
+    }
+
+    if (cached && knownVariants.length <= 1) {
+      try {
+        await triggerStreamDownload(streamObj);
+      } catch (err) {
+        toast(`Stream download failed: ${err.message}`);
+      }
+      return;
+    }
+
+    // Probe on-demand (e.g., pasted manual .m3u8 URL or stream clicked before auto-probe finished)
+    const seq = ++hlsQualityPickerSeq;
+    if (listEl) clearChildren(listEl);
+    if (loadingTextEl) loadingTextEl.textContent = 'Inspecting HLS master playlist for available qualities...';
+    if (loadingEl) loadingEl.classList.remove('hidden');
+    openModal('modal-hls-quality');
+
+    try {
+      const tab = getActiveTab();
+      const meta = await velo.probeStreamMetadata({
+        url: streamObj.url,
+        referer: streamObj.referer || (tab ? tab.url : ''),
+        origin: streamObj.origin || '',
+        webContentsId: streamObj.webContentsId || getActiveWebContentsId()
+      });
+      if (seq !== hlsQualityPickerSeq || $('modal-hls-quality').classList.contains('hidden')) return;
+      if (meta) {
+        probedStreamCache.set(streamObj.url, meta);
+      }
+      const variants = Array.isArray(meta?.variants) ? meta.variants : [];
+      if (variants.length > 1) {
+        renderHlsQualityPickerOptions({
+          ...streamObj,
+          fileName: streamObj.fileName || meta?.fileName || '',
+          variants
+        }, variants);
+        return;
+      }
+      // Single-rendition playlist or direct fallback: start downloading immediately
+      closeModal('modal-hls-quality');
+      closeModal('modal-media');
+      await refreshDownloads();
+      openModal('modal-downloads');
+      await triggerStreamDownload({
+        ...streamObj,
+        fileName: streamObj.fileName || meta?.fileName || ''
+      });
+    } catch (err) {
+      if (seq !== hlsQualityPickerSeq) return;
+      closeModal('modal-hls-quality');
+      toast(`Stream download failed: ${err.message}`);
+    }
   }
 
   function updateMediaBadges() {
@@ -932,9 +1093,6 @@
     }
 
     for (const vid of mergedVideos) {
-      let selectedUrl = vid.url;
-      let selectedQuality = vid.quality;
-
       const sizeText = vid.contentLength > 0
         ? formatBytes(vid.contentLength)
         : (vid.format === 'm3u8' ? 'HLS Adaptive Size' : (vid.probed ? 'Size Unknown' : 'Checking size...'));
@@ -946,22 +1104,10 @@
         el('span', { className: 'meta-pill', text: vid.isAudio ? 'Audio Track' : (vid.intercepted ? 'Intercepted Stream' : 'Page Video') })
       ];
 
-      const extraNodes = [];
-      if (vid.variants && vid.variants.length > 1) {
-        const variantSelect = el('select', { className: 'select-input', title: 'Select HLS Stream Quality' });
-        vid.variants.forEach((v) => {
-          variantSelect.appendChild(el('option', { value: v.url, text: v.label }));
-        });
-        variantSelect.addEventListener('change', (e) => {
-          selectedUrl = e.target.value;
-          const matched = vid.variants.find((x) => x.url === selectedUrl);
-          if (matched) selectedQuality = matched.label;
-        });
-        extraNodes.push(el('div', { className: 'inline-row', style: 'margin-top:6px;' }, [
-          el('span', { className: 'field-label', text: 'HLS Quality:' }),
-          variantSelect
-        ]));
-      }
+      const hasMultiVariants = vid.format === 'm3u8' && Array.isArray(vid.variants) && vid.variants.length > 1;
+      const downloadBtnLabel = vid.isAudio
+        ? 'Download Audio'
+        : (hasMultiVariants ? `Choose Quality (${vid.variants.length})` : 'Download Video');
 
       vList.appendChild(el('div', { className: 'stream-card' }, [
         el('div', { className: 'stream-card-top' }, [
@@ -977,7 +1123,7 @@
                 closeModal('modal-media');
                 openMediaPlayer({
                   title: vid.title,
-                  url: selectedUrl,
+                  url: vid.url,
                   mimeType: vid.mimeType,
                   mediaType: vid.isAudio ? 'audio' : 'video'
                 });
@@ -985,23 +1131,12 @@
             }),
             el('button', {
               className: 'primary-btn',
-              text: vid.isAudio ? 'Download Audio' : 'Download Video',
-              onClick: async () => {
-                try {
-                  await triggerStreamDownload({
-                    ...vid,
-                    url: selectedUrl,
-                    quality: selectedQuality
-                  });
-                } catch (err) {
-                  toast(`Stream download failed: ${err.message}`);
-                }
-              }
+              text: downloadBtnLabel,
+              onClick: () => openHlsQualityPickerOrDownload(vid)
             })
           ])
         ]),
         el('div', { className: 'stream-meta-pills' }, pills),
-        ...extraNodes,
         el('div', { className: 'list-card-sub', text: vid.url })
       ]));
     }
@@ -1125,7 +1260,7 @@
             ? `${formatBytes(received)} / ${formatBytes(total)}${d.segmentProgress ? ` • Segments ${d.segmentProgress}` : ''}`
             : received > 0
               ? `${formatBytes(received)} downloaded...`
-              : 'Connecting...';
+              : (d.statusText || 'Connecting...');
 
         const barFill = el('div', {
           className: `progress-fill${!hasTotal && !isFailed ? ' indeterminate' : ''}${isFailed ? ' failed' : ''}`
@@ -1144,7 +1279,16 @@
                 onClick: async () => {
                   try {
                     await velo.deleteDownload(d.id);
-                    await velo.downloadUrl({ url: d.url, filename: d.filename, mimeType: d.mimeType });
+                    await velo.downloadStream({
+                      url: d.url,
+                      selectedVariantUrl: d.selectedVariantUrl || '',
+                      qualityLabel: d.qualityLabel || '',
+                      filename: d.filename,
+                      mimeType: d.mimeType,
+                      referer: d.referer || (getActiveTab()?.url || ''),
+                      origin: d.origin || '',
+                      webContentsId: d.webContentsId || getActiveWebContentsId()
+                    });
                   } catch (err) {
                     toast(`Retry failed: ${err.message}`);
                   }
@@ -1171,18 +1315,23 @@
               })
             ];
 
+        const infoNodes = [
+          el('div', { className: 'list-card-title', text: d.filename }),
+          el('div', { className: 'dl-active-meta' }, [
+            el('span', {
+              className: `status-pill ${isFailed ? 'status-failed' : 'status-running'}`,
+              text: isFailed ? 'FAILED' : 'DOWNLOADING'
+            }),
+            el('span', { className: 'list-card-sub', text: sizeLabel })
+          ])
+        ];
+        if (!isFailed && d.statusText && hasTotal) {
+          infoNodes.push(el('div', { className: 'dl-status-note', text: d.statusText }));
+        }
+
         activeList.appendChild(el('div', { className: `dl-active-card${isFailed ? ' dl-failed' : ''}` }, [
           el('div', { className: 'dl-active-top' }, [
-            el('div', { className: 'list-card-info' }, [
-              el('div', { className: 'list-card-title', text: d.filename }),
-              el('div', { className: 'dl-active-meta' }, [
-                el('span', {
-                  className: `status-pill ${isFailed ? 'status-failed' : 'status-running'}`,
-                  text: isFailed ? 'FAILED' : 'DOWNLOADING'
-                }),
-                el('span', { className: 'list-card-sub', text: sizeLabel })
-              ])
-            ]),
+            el('div', { className: 'list-card-info' }, infoNodes),
             el('div', { className: 'dl-active-right' }, [
               el('span', {
                 className: `pct-pill${isFailed ? ' failed' : ''}`,
@@ -2314,23 +2463,42 @@
     $('btn-download-all-media').addEventListener('click', () => {
       triggerBatchDownload(getMergedVideoStreams());
     });
+    $('btn-hls-quality-cancel')?.addEventListener('click', () => {
+      hlsQualityPickerSeq += 1;
+      closeModal('modal-hls-quality');
+    });
     $('btn-download-manual').addEventListener('click', async () => {
       const url = $('manual-media-url').value.trim();
       if (!url) return;
       try {
-        const isStream = /\.(m3u8|mp4|webm|mkv|mov|mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url);
-        if (isStream) {
+        const isM3u8 = /\.m3u8(\?|$)/i.test(url);
+        const isStream = isM3u8 || /\.(mp4|webm|mkv|mov|mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url);
+        if (isM3u8) {
+          $('manual-media-url').value = '';
+          await openHlsQualityPickerOrDownload({
+            url,
+            format: 'm3u8',
+            referer: getActiveTab()?.url || '',
+            webContentsId: getActiveWebContentsId()
+          });
+        } else if (isStream) {
           await triggerStreamDownload({
             url,
-            format: /\.m3u8(\?|$)/i.test(url) ? 'm3u8' : (/\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url) ? 'audio' : 'mp4'),
-            referer: getActiveTab()?.url || ''
+            format: /\.(mp3|wav|m4a|aac|ogg|flac)(\?|$)/i.test(url) ? 'audio' : 'mp4',
+            referer: getActiveTab()?.url || '',
+            webContentsId: getActiveWebContentsId()
           });
+          $('manual-media-url').value = '';
         } else {
           toast('Downloading...');
-          const rec = await velo.downloadUrl({ url, referer: getActiveTab()?.url || '' });
+          const rec = await velo.downloadUrl({
+            url,
+            referer: getActiveTab()?.url || '',
+            webContentsId: getActiveWebContentsId()
+          });
           toast(`Saved ${rec.filename}`);
+          $('manual-media-url').value = '';
         }
-        $('manual-media-url').value = '';
       } catch (err) {
         toast(`Download failed: ${err.message}`);
       }

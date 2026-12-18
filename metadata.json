@@ -1,6 +1,6 @@
 {
   "name": "Velo Browser",
-  "description": "A lightweight, minimalist privacy web browser with tabbed browsing, ad blocking, private mode, end-to-end encrypted password vault, cross-platform sync, voice search, and offline reading.",
+  "description": "Windows Desktop Electron Chromium privacy browser featuring resilient HLS (.m3u8) downloading with quality picker, 3-layer encrypted password vault, PDF & media tools, and automated Windows .exe builds.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

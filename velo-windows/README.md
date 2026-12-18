@@ -1,26 +1,39 @@
-# Velo Browser for Windows (.exe)
+# Velo Browser for Windows (Electron Chromium)
 
-Desktop Chromium build of **Velo Browser** for Windows 10 & Windows 11 (x64), packaged as both an NSIS installer (`VeloBrowser-Setup.exe`) and a standalone portable executable (`VeloBrowser-Portable.exe`).
+Velo Browser is a fast, private **Windows Desktop** web browser built on Electron Chromium (`x64`), packaged automatically into both an NSIS installer (`VeloBrowser-Setup.exe`) and a standalone portable executable (`VeloBrowser-Portable.exe`).
 
-## Features
-- **All-in-One Apps Bar**: Instant desktop sessions for Instagram, WhatsApp Web, Spotify, Netflix, and Prime Video with persistent cookies.
-- **Built-in Ad & Tracker Blocker**: Blocks ad and analytics trackers at the network layer with a live shield counter.
-- **Universal Video & Full-Size Image Downloader**: Captures embedded videos without download links and extracts full-resolution webpage images in **Original, PNG, JPEG, WEBP, or PDF** directly to `Downloads/Velo`.
-- **3-Layer Encrypted Password Vault (`MLV2:`)**: PBKDF2-HMAC-SHA256 (210,000 iterations) + Ephemeral DEK AES-256-GCM + HKDF AES-256-CBC/HMAC-SHA256 + Outer AES-256-GCM Seal, screen-capture protection, auto-lock, and 30s clipboard wipe.
-- **Stealth Secret Media Vault**: Type your secret code (first-run default: `#0000`) directly into the top address bar to unlock. Encrypts Videos, Images, PDFs, and Audios in chunked AES-256-GCM `.vlt` files and removes originals from Windows Explorer.
-- **PDF Viewer & Converter**: Open local PDFs, save any webpage to PDF, and convert images to PDF.
-- **Built-in Internet Speed Test Meter**: Measures Ping, Jitter, Download Mbps, and Upload Mbps.
-- **Windows File Associations**: Registered to open `.pdf`, `.mp4`, `.webm`, `.mkv`, `.jpg`, `.jpeg`, `.png`, and `.webp` files directly in Velo Browser.
+## Core Features
 
-## Building on Windows Locally
-```bash
+- **Multi-Tab & Split-Screen Chromium Browsing** with Ad & Tracker Shield, Private Tabs, Dark Webpages, Reader + TTS, QR Share, Quick Notes, and Site Data Cleaner.
+- **Resilient HLS (`.m3u8`) & Media Stream Downloader**:
+  - Automatic network stream interception with live page titles and master/child playlist deduplication.
+  - Pre-download **HLS Quality Picker** showing all detected resolutions and bitrates alongside **Best Available (Auto)**.
+  - 4-tier resilient fetcher with multi-profile header retries and live `<webview>` page-session `fetch()` fallback for protected CDNs, plus AES-128 decryption and direct saving into `Downloads\Velo`.
+- **Downloads Manager** with live progress tracking, type filters, sorting, cancel/retry controls, and instant file/folder opening.
+- **Pro Media Player & Floating PiP**, **Full-Size Image Viewer**, and **PDF Viewer & Converter** (`Page -> PDF`, `Images -> PDF`, `PDF -> PNG/JPG`).
+- **3-Layer Encrypted Password Vault (`MLV2:`)** with PBKDF2-SHA256 (210k), Windows Hello unlock, inactivity auto-lock, and Password Security Audit.
+- **In-Browser Country VPN & Random Location Rotator**, **Gemini AI Inline Page Translator**, and **Built-In Internet Speed Test**.
+
+## Local Development (Windows)
+
+```powershell
 cd velo-windows
 npm install
+npm run verify
+npm start
+```
+
+## Build Windows `.exe` Installers Locally
+
+```powershell
+cd velo-windows
 npm run build:win
 ```
-Installers are generated in `velo-windows/dist/`:
-- `VeloBrowser-Setup.exe` (Windows Installer)
-- `VeloBrowser-Portable.exe` (Portable App)
 
-## Automated GitHub Releases
-Pushing to `main` (or triggering **Build and Publish Velo Browser Windows (.exe)** in GitHub Actions) automatically builds and attaches both `.exe` files to GitHub Releases.
+Outputs are generated in `velo-windows/dist/`:
+- `VeloBrowser-Setup.exe` (NSIS Installer with shortcuts & media/PDF file associations)
+- `VeloBrowser-Portable.exe` (Single-file portable executable)
+
+## Automated GitHub Actions Releases
+
+Every push to `main` / `master` (or manual `workflow_dispatch`) runs `.github/workflows/release-windows.yml` on `windows-latest`, verifies all Electron modules, compiles both `.exe` targets, uploads artifacts, and publishes a GitHub Release.
