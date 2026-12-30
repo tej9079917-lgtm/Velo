@@ -4,15 +4,18 @@ Velo Browser is a fast, private **Windows Desktop** web browser built on Electro
 
 ## Core Features
 
-- **Multi-Tab & Split-Screen Chromium Browsing** with Ad & Tracker Shield, Private Tabs, Dark Webpages, Reader + TTS, QR Share, Quick Notes, and Site Data Cleaner.
+- **Streamlined Multi-Tab & Split-Screen Chromium Browsing** with **Session Restore on Startup**, Private Tabs, Dark Webpages, Reader + TTS, QR Share, Quick Notes, Site Data Cleaner, and an optional dockable Apps Bar.
+- **EasyList Privacy Shield**:
+  - Network-level EasyList/EasyPrivacy ad & tracker blocking with live filter-list refresh, custom filter rules, and per-site pause/resume.
+  - Cosmetic ad-container hiding CSS, tracking query-parameter stripping (`utm_*`, `fbclid`, `gclid`), optional HTTPS-Only upgrade, and Global Privacy Control (`Sec-GPC: 1`).
+- **3-Layer Encrypted Password Vault (`MLV2:`) + Website Autofill**:
+  - PBKDF2-SHA256 (210k), Windows Hello quick unlock, inactivity auto-lock, and Password Security Audit (weak/reused/HIBP).
+  - Automatic login-form detection with 1-click **Auto-Fill** (including Unlock & Auto-Fill from locked vault via hashed domain matching) and **Save / Update Password** prompts on non-private tabs.
 - **Resilient HLS (`.m3u8`) & Media Stream Downloader**:
-  - Automatic network stream interception with live page titles and master/child playlist deduplication.
-  - Pre-download **HLS Quality Picker** showing all detected resolutions and bitrates alongside **Best Available (Auto)**.
-  - 4-tier resilient fetcher with multi-profile header retries and live `<webview>` page-session `fetch()` fallback for protected CDNs, plus AES-128 decryption and direct saving into `Downloads\Velo`.
-- **Downloads Manager** with live progress tracking, type filters, sorting, cancel/retry controls, and instant file/folder opening.
-- **Pro Media Player & Floating PiP**, **Full-Size Image Viewer**, and **PDF Viewer & Converter** (`Page -> PDF`, `Images -> PDF`, `PDF -> PNG/JPG`).
-- **3-Layer Encrypted Password Vault (`MLV2:`)** with PBKDF2-SHA256 (210k), Windows Hello unlock, inactivity auto-lock, and Password Security Audit.
-- **In-Browser Country VPN & Random Location Rotator**, **Gemini AI Inline Page Translator**, and **Built-In Internet Speed Test**.
+  - Automatic network stream interception with live page titles, master/child playlist deduplication, and a pre-download **HLS Quality Picker**.
+  - 4-tier resilient fetcher with multi-profile header retries and live `<webview>` page-session `fetch()` fallback for protected CDNs, plus AES-128 decryption into `Downloads\Velo`.
+- **GitHub Releases Update Checker**: Checks your configured GitHub repository for newer Windows `.exe` releases with 1-click installer download.
+- **Pro Media Player & Floating PiP**, **PDF Viewer & Converter**, **Country VPN Rotator**, **Gemini AI Inline Translator**, and **Built-In Internet Speed Test**.
 
 ## Local Development (Windows)
 

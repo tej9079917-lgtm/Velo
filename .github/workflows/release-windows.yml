@@ -80,13 +80,11 @@ jobs:
             - **VeloBrowser-Portable.exe** — Standalone single-file executable requiring no installation.
 
             ### Highlights
-            - Multi-tab & Split-Screen Chromium browsing with Ad & Tracker Shield
+            - Streamlined Multi-Tab & Split-Screen Chromium browsing with Automatic Session Restore & GitHub Release Update Checker
+            - EasyList Privacy Shield with cosmetic ad-element hiding, tracking-parameter stripping, HTTPS-Only upgrade, GPC headers, per-site pause, and live EasyList updates
+            - 3-Layer Encrypted Password Vault (`MLV2:`) with Windows Hello, Password Security Audit, and Website Auto-Fill & Save-Password prompts
             - Resilient HLS (`.m3u8`) Downloader with multi-profile header retries, live page-session fallback, master/child stream deduplication, and interactive Quality Picker
-            - All-in-One Apps Bar (Instagram, WhatsApp Web, Spotify, Netflix, Prime Video)
-            - Universal Video, Audio & Full-Size Image Downloader (`Original`, `PNG`, `JPEG`, `WebP`, `PDF`)
-            - Built-in Pro Media Player, Image Viewer, PDF Viewer & Webpage/Images-to-PDF Converter
-            - Real-time Internet Speed Test Meter (Ping, Jitter, Download & Upload Mbps)
-            - 3-Layer Multi-Layer Encrypted Password Vault (`MLV2:`) with Windows Hello support
+            - Built-in Pro Media Player, Image Viewer, PDF Viewer & Converter, Country VPN Rotator, Gemini AI Translator, and Internet Speed Test Meter
           files: |
             velo-windows/dist/VeloBrowser-Setup.exe
             velo-windows/dist/VeloBrowser-Portable.exe

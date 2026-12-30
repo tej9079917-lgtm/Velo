@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('velo', {
   loadState: () => ipcRenderer.invoke('state:load'),
   saveState: (partial) => ipcRenderer.invoke('state:save', partial),
   setContentProtection: (enabled) => ipcRenderer.invoke('window:set-content-protection', enabled),
+  getSystemTelemetry: () => ipcRenderer.invoke('system:telemetry'),
 
   // Downloads & Media
   listDownloads: () => ipcRenderer.invoke('downloads:list'),
@@ -72,6 +73,22 @@ contextBridge.exposeInMainWorld('velo', {
   pwTouchActivity: () => ipcRenderer.invoke('pw:touch-activity'),
   pwAudit: () => ipcRenderer.invoke('pw:audit'),
   pwAuditHibp: () => ipcRenderer.invoke('pw:audit-hibp'),
+  pwMatchUrl: (url) => ipcRenderer.invoke('pw:match-url', url),
+  pwUpsertCaptured: (item) => ipcRenderer.invoke('pw:upsert-captured', item),
+
+  // EasyList Privacy Shield & Cosmetic Blocker
+  shieldGetStatus: (payload) => ipcRenderer.invoke('shield:get-status', payload),
+  shieldUpdateConfig: (partial) => ipcRenderer.invoke('shield:update-config', partial),
+  shieldToggleSite: (hostOrUrl) => ipcRenderer.invoke('shield:toggle-site', hostOrUrl),
+  shieldAddRule: (rule) => ipcRenderer.invoke('shield:add-rule', rule),
+  shieldRemoveRule: (rule) => ipcRenderer.invoke('shield:remove-rule', rule),
+  shieldRefreshLists: () => ipcRenderer.invoke('shield:refresh-lists'),
+  shieldGetCosmeticCss: (pageUrl) => ipcRenderer.invoke('shield:get-cosmetic-css', pageUrl),
+  shieldClearTab: (webContentsId) => ipcRenderer.invoke('shield:clear-tab', webContentsId),
+
+  // App Version & GitHub Releases Update Checker
+  appGetInfo: () => ipcRenderer.invoke('app:get-info'),
+  appCheckUpdates: (payload) => ipcRenderer.invoke('app:check-updates', payload),
 
   // In-Browser Country VPN & Random Location Rotation Buffer
   vpnGetState: () => ipcRenderer.invoke('vpn:get-state'),
@@ -88,18 +105,6 @@ contextBridge.exposeInMainWorld('velo', {
   translateGetConfig: () => ipcRenderer.invoke('translate:get-config'),
   translateSetConfig: (config) => ipcRenderer.invoke('translate:set-config', config),
   translateBatch: (payload) => ipcRenderer.invoke('translate:batch', payload),
-
-  // Stealth Secret Media Vault
-  vaultStatus: () => ipcRenderer.invoke('vault:status'),
-  tryOmniboxCode: (input) => ipcRenderer.invoke('vault:try-omnibox-code', input),
-  vaultChangeCode: (newCode) => ipcRenderer.invoke('vault:change-code', newCode),
-  vaultLock: () => ipcRenderer.invoke('vault:lock'),
-  vaultList: () => ipcRenderer.invoke('vault:list'),
-  vaultHideDialog: () => ipcRenderer.invoke('vault:hide-dialog'),
-  vaultHideExistingPath: (filePath) => ipcRenderer.invoke('vault:hide-existing-path', filePath),
-  vaultOpenItem: (id) => ipcRenderer.invoke('vault:open-item', id),
-  vaultExportItem: (id) => ipcRenderer.invoke('vault:export-item', id),
-  vaultDeleteItem: (id) => ipcRenderer.invoke('vault:delete-item', id),
 
   // Google / GitHub OAuth Compatibility Helpers
   openGoogleAuthWindow: (payload) => ipcRenderer.invoke('auth:open-google-window', payload),

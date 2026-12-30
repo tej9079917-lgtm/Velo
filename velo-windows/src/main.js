@@ -26,6 +26,11 @@ const windowsHello = require('./windows-hello');
 const { createVpnManager } = require('./vpn-manager');
 const googleAuthCompat = require('./google-auth-compat');
 const passwordAuditor = require('./password-auditor');
+const privacyShieldLib = require('./privacy-shield');
+const updateChecker = require('./update-checker');
+const { createSystemTelemetry } = require('./system-telemetry');
+const appPkg = require('../package.json');
+const systemTelemetry = createSystemTelemetry();
 
 // Ensure single instance on Windows so double-clicking PDFs/MP4s/Images opens in existing Velo window
 const gotLock = app.requestSingleInstanceLock();
@@ -53,39 +58,11 @@ function buildChromeIdentity() {
 const CHROME_IDENTITY = buildChromeIdentity();
 app.userAgentFallback = CHROME_IDENTITY.ua;
 
-const AD_BLOCK_HOSTS = [
-  'doubleclick.net',
-  'googlesyndication.com',
-  'googleadservices.com',
-  'adservice.google.com',
-  'pagead2.googlesyndication.com',
-  'adnxs.com',
-  'amazon-adsystem.com',
-  'taboola.com',
-  'outbrain.com',
-  'scorecardresearch.com',
-  'criteo.com',
-  'pubmatic.com',
-  'rubiconproject.com',
-  'openx.net',
-  'advertising.com',
-  'moatads.com',
-  'quantserve.com',
-  'hotjar.com',
-  'mixpanel.com',
-  'ads-twitter.com',
-  'analytics.tiktok.com',
-  'pixel.facebook.com',
-  'connect.facebook.net'
-];
-
 const SUPPORTED_MEDIA_EXTS = new Set([
   '.pdf', '.mp4', '.webm', '.mkv', '.mov', '.avi', '.m4v',
   '.mp3', '.wav', '.ogg', '.m4a', '.flac',
   '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'
 ]);
-
-const DEFAULT_VAULT_TRIGGER = '#0000';
 
 let mainWindow = null;
 let pipWindow = null;
@@ -97,15 +74,15 @@ let pendingLaunchTargets = [];
 let adBlockEnabled = true;
 let notificationsEnabled = true;
 let totalBlockedCount = 0;
+let privacyShield = null;
 let vaultAutoLockMinutes = 5;
 let vaultLockOnBackground = true;
 let pwAutoLockRemainingSec = 0;
 let pwAutoLockTimer = null;
 let pwLockReason = 'none';
 
-// In-memory cryptographic session keys (never written to disk)
+// In-memory cryptographic session key (never written to disk)
 let passwordMasterKey = null;
-let mediaVaultMasterKey = null;
 const pwHibpBreachCache = new Map();
 let clipboardClearTimer = null;
 let lastCopiedSecret = null;
@@ -121,31 +98,6 @@ function getDownloadsDir() {
   const dir = path.join(app.getPath('downloads'), 'Velo');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
-}
-
-function getVaultFilesDir() {
-  const dir = userDataPath('velo_secret_vault');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-function getVaultPreviewDir() {
-  const dir = userDataPath('velo_vault_preview');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-function wipeVaultPreviews() {
-  try {
-    const dir = userDataPath('velo_vault_preview');
-    if (fs.existsSync(dir)) {
-      for (const entry of fs.readdirSync(dir)) {
-        try {
-          fs.unlinkSync(path.join(dir, entry));
-        } catch {}
-      }
-    }
-  } catch {}
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -289,7 +241,7 @@ function mimeFromExt(filePath) {
 const DOWNLOADS_DB_PATH = () => userDataPath('velo-downloads.json');
 const STATE_DB_PATH = () => userDataPath('velo-state.json');
 const PW_VAULT_PATH = () => userDataPath('velo-password-vault.json');
-const MEDIA_VAULT_PATH = () => userDataPath('velo-media-vault.json');
+const SHIELD_DB_PATH = () => userDataPath('velo-shield.json');
 
 function loadDownloads() {
   return readJsonSafe(DOWNLOADS_DB_PATH(), []);
@@ -347,7 +299,10 @@ function showDownloadCompleteNotification(record) {
 
 // --- Session Ad-Blocker, Media Stream Interceptor & Download Hook ---
 function normalizeChromeRequestHeaders(details, headers) {
-  return googleAuthCompat.rewriteRequestHeadersForAuthAndChrome(details, headers, CHROME_IDENTITY);
+  const chromeHeaders = googleAuthCompat.rewriteRequestHeadersForAuthAndChrome(details, headers, CHROME_IDENTITY);
+  return privacyShield
+    ? privacyShield.applyPrivacyHeaders(chromeHeaders, details && details.url)
+    : chromeHeaders;
 }
 
 const hookedSessions = new WeakSet();
@@ -407,21 +362,35 @@ function attachSessionHooks(ses) {
   // Network-level M3U8/MP4/Audio stream interceptor (+ clean Chrome User-Agent & Client Hints)
   mediaInterceptor.attachToSession(ses);
 
-  // Ad & Tracker Blocker (never blocks OAuth / Google Sign-In / GitHub login subresources)
+  // EasyList Privacy Shield: HTTPS-Only upgrade, tracking query stripping, and ad/tracker blocking
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-    if (!adBlockEnabled) {
+    if (!privacyShield || !adBlockEnabled) {
       return callback({ cancel: false });
     }
     try {
-      const host = new URL(details.url).hostname.toLowerCase();
-      const refHost = googleAuthCompat.parseHostname(details.referrer || '');
-      if (googleAuthCompat.isOAuthFlowHost(host) || googleAuthCompat.isGoogleAuthHost(refHost)) {
-        return callback({ cancel: false });
+      const targetWc = details.webContentsId ? webContents.fromId(Number(details.webContentsId)) : null;
+      const pageUrl = (targetWc && !targetWc.isDestroyed()) ? String(targetWc.getURL() || '') : '';
+
+      if (details.resourceType === 'mainFrame') {
+        const upgraded = privacyShield.maybeUpgradeHttps(details.url);
+        if (upgraded && upgraded !== details.url) {
+          return callback({ redirectURL: upgraded });
+        }
+        const cleaned = privacyShield.rewriteTrackingUrl(details.url);
+        if (cleaned && cleaned.url && cleaned.url !== details.url) {
+          privacyShield.recordTabBlock(details.webContentsId, privacyShieldLib.normalizeHost(details.url), 'tracking-param');
+          return callback({ redirectURL: cleaned.url });
+        }
       }
-      const matched = AD_BLOCK_HOSTS.some((bad) => host === bad || host.endsWith(`.${bad}`));
-      if (matched) {
-        totalBlockedCount += 1;
-        sendToRenderer('velo:tracker-blocked', { total: totalBlockedCount, host });
+
+      const verdict = privacyShield.shouldBlockRequest({
+        url: details.url,
+        referrer: details.referrer || '',
+        pageUrl,
+        resourceType: details.resourceType || ''
+      });
+      if (verdict.blocked) {
+        privacyShield.recordTabBlock(details.webContentsId, verdict.host, verdict.reason || 'tracker');
         return callback({ cancel: true });
       }
     } catch {}
@@ -518,12 +487,15 @@ function extractTargetsFromArgv(argv) {
 // --- Create Main Browser Window ---
 function createMainWindow() {
   const iconCandidate = path.join(__dirname, '..', 'build', 'icon.png');
+  const savedCfg = readJsonSafe(STATE_DB_PATH(), {});
+  const initialTheme = savedCfg.aethelThemeActivatedV1 ? (savedCfg.theme || 'aethel') : 'aethel';
+  const startupBg = initialTheme === 'light' ? '#F8FAFC' : initialTheme === 'dark' ? '#090D16' : '#EFE4CE';
   const winOpts = {
     width: 1360,
     height: 860,
     minWidth: 960,
     minHeight: 620,
-    backgroundColor: '#090D16',
+    backgroundColor: startupBg,
     title: 'Velo Browser',
     autoHideMenuBar: true,
     webPreferences: {
@@ -549,8 +521,11 @@ function createMainWindow() {
     }
   });
 
-  // Ensure every attached <webview> uses our authentic Chrome Desktop UA (no Electron/Firefox mismatch)
-  mainWindow.webContents.on('will-attach-webview', (_event, _webPreferences, params) => {
+  // Ensure every attached <webview> uses authentic Chrome UA + isolated password autofill preload
+  mainWindow.webContents.on('will-attach-webview', (_event, webPreferences, params) => {
+    webPreferences.preload = path.join(__dirname, 'webview-autofill-preload.js');
+    webPreferences.contextIsolation = true;
+    webPreferences.nodeIntegration = false;
     if (!params.useragent || /electron\/|velo-browser/i.test(String(params.useragent))) {
       params.useragent = CHROME_IDENTITY.ua;
     }
@@ -818,19 +793,12 @@ function lockPasswordVaultOnly(reason = 'manual') {
     pwLockReason = reason === 'inactivity' ? 'inactivity' : 'manual';
   }
   if (wasUnlocked && mainWindow && !mainWindow.isDestroyed()) {
-    if (!mediaVaultMasterKey) {
-      try { mainWindow.setContentProtection(false); } catch {}
-    }
-    sendToRenderer('velo:vaults-auto-locked', { reason, passwordOnly: true, lockReason: pwLockReason });
+    try { mainWindow.setContentProtection(false); } catch {}
+    sendToRenderer('velo:vaults-auto-locked', { reason, passwordOnly: true, passwordLocked: true, lockReason: pwLockReason });
   }
 }
 
 function lockSensitiveVaultsOnBackground(reason = 'background') {
-  if (mediaVaultMasterKey) {
-    mediaVaultMasterKey.fill(0);
-    mediaVaultMasterKey = null;
-  }
-  wipeVaultPreviews();
   let lockedPassword = false;
   if (vaultLockOnBackground && passwordMasterKey) {
     passwordMasterKey.fill(0);
@@ -841,14 +809,16 @@ function lockSensitiveVaultsOnBackground(reason = 'background') {
     lockedPassword = true;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (!passwordMasterKey && !mediaVaultMasterKey) {
+    if (!passwordMasterKey) {
       try { mainWindow.setContentProtection(false); } catch {}
     }
-    sendToRenderer('velo:vaults-auto-locked', {
-      reason,
-      passwordLocked: lockedPassword,
-      lockReason: lockedPassword ? 'background' : pwLockReason
-    });
+    if (lockedPassword) {
+      sendToRenderer('velo:vaults-auto-locked', {
+        reason,
+        passwordLocked: true,
+        lockReason: 'background'
+      });
+    }
   }
 }
 
@@ -863,14 +833,11 @@ function lockAllSensitiveVaults(reason = 'system') {
   if (hadPw) {
     pwLockReason = 'background';
   }
-  if (mediaVaultMasterKey) {
-    mediaVaultMasterKey.fill(0);
-    mediaVaultMasterKey = null;
-  }
-  wipeVaultPreviews();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.setContentProtection(false); } catch {}
-    sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: true, lockReason: pwLockReason });
+    if (hadPw) {
+      sendToRenderer('velo:vaults-auto-locked', { reason, passwordLocked: true, lockReason: pwLockReason });
+    }
   }
 }
 
@@ -1083,6 +1050,21 @@ app.whenReady().then(async () => {
     vaultLockOnBackground = savedState.vaultLockOnBackground;
   }
 
+  privacyShield = privacyShieldLib.createPrivacyShield({
+    storagePath: SHIELD_DB_PATH(),
+    isOAuthExemptHost: (host) =>
+      googleAuthCompat.isOAuthFlowHost(host) || googleAuthCompat.isGoogleAuthHost(host),
+    onStatsChanged: (ev) => {
+      totalBlockedCount = ev.total;
+      sendToRenderer('velo:tracker-blocked', ev);
+    }
+  });
+  if (typeof savedState.adBlockEnabled === 'boolean') {
+    privacyShield.updateConfig({ enabled: savedState.adBlockEnabled });
+  } else {
+    adBlockEnabled = privacyShield.getStatus().enabled;
+  }
+
   const mainSession = session.fromPartition('persist:velo-main');
   vpnManager = createVpnManager({
     getSessions: () => Array.from(trackedSessions),
@@ -1118,7 +1100,6 @@ app.whenReady().then(async () => {
   }
 
   pendingLaunchTargets = extractTargetsFromArgv(process.argv);
-  wipeVaultPreviews();
   createMainWindow();
 });
 
@@ -1141,11 +1122,26 @@ app.on('window-all-closed', () => {
 // --- State & Settings ---
 ipcMain.handle('state:load', () => {
   const defaults = {
-    theme: 'dark',
+    theme: 'aethel',
+    aethelThemeActivatedV1: true,
+    sidebarOpen: true,
+    tabBarCollapsed: false,
+    readingPosture: 'off',
     adBlockEnabled: true,
     notificationsEnabled: true,
     searchEngine: 'google',
-    appsBarVisible: true,
+    appsBarVisible: false,
+    restoreSessionOnStartup: true,
+    sessionTabs: [],
+    activeSessionTabIndex: 0,
+    tabGroups: [],
+    stashedGroups: [],
+    readingStack: [],
+    scratchpadItems: [
+      { id: 'sp-1', text: 'Group related tabs with + Group or right-click any tab', done: false },
+      { id: 'sp-2', text: 'Save articles to your Reading Stack for focused reading', done: false }
+    ],
+    githubReleaseRepo: '',
     bookmarks: [
       { id: 'bm-1', title: 'Google', url: 'https://www.google.com' },
       { id: 'bm-2', title: 'YouTube', url: 'https://www.youtube.com' },
@@ -1156,6 +1152,17 @@ ipcMain.handle('state:load', () => {
   };
   const saved = readJsonSafe(STATE_DB_PATH(), {});
   const { geminiApiKey: _omitApiKey, ...safeSaved } = saved;
+  // Activate the new Aethel Parchment & Brass theme once for users upgrading from older builds
+  if (!safeSaved.aethelThemeActivatedV1) {
+    safeSaved.theme = 'aethel';
+    safeSaved.aethelThemeActivatedV1 = true;
+    if (typeof safeSaved.sidebarOpen !== 'boolean') {
+      safeSaved.sidebarOpen = true;
+    }
+    try {
+      writeJsonAtomic(STATE_DB_PATH(), { ...saved, theme: 'aethel', aethelThemeActivatedV1: true, sidebarOpen: safeSaved.sidebarOpen });
+    } catch {}
+  }
   return { ...defaults, ...safeSaved, totalBlockedCount };
 });
 
@@ -1164,6 +1171,7 @@ ipcMain.handle('state:save', (_event, partial) => {
   const next = { ...current, ...partial };
   if (typeof next.adBlockEnabled === 'boolean') {
     adBlockEnabled = next.adBlockEnabled;
+    if (privacyShield) privacyShield.updateConfig({ enabled: adBlockEnabled });
   }
   if (typeof next.notificationsEnabled === 'boolean') {
     notificationsEnabled = next.notificationsEnabled;
@@ -1177,6 +1185,11 @@ ipcMain.handle('window:set-content-protection', (_event, enabled) => {
     mainWindow.setContentProtection(Boolean(enabled));
   }
   return { ok: true };
+});
+
+ipcMain.handle('system:telemetry', () => {
+  const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized());
+  return systemTelemetry.getSnapshot({ triggerLatencyProbe: visible });
 });
 
 // --- Universal Media, M3U8/MP4 Stream & Image Downloader ---
@@ -2527,6 +2540,64 @@ ipcMain.handle('pw:setup', (_event, passphrase) => {
   return { ok: true, keyFingerprint: config.keyFingerprint };
 });
 
+function extractRegistrableDomain(raw) {
+  const host = privacyShieldLib.normalizeHost(raw);
+  if (!host) return '';
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return host;
+  const lastTwo = parts.slice(-2).join('.');
+  const multiTlds = new Set(['co.uk', 'org.uk', 'ac.uk', 'com.au', 'co.jp', 'co.in', 'com.br', 'com.mx', 'co.nz']);
+  if (multiTlds.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function hashDomainForVault(domain) {
+  return crypto.createHash('sha256').update(`velo-pw-domain:${domain}`).digest('hex').slice(0, 24);
+}
+
+function computeDomainHashes(siteUrl, siteName = '') {
+  const candidates = new Set();
+  const h1 = privacyShieldLib.normalizeHost(siteUrl);
+  if (h1) {
+    candidates.add(h1);
+    const root1 = extractRegistrableDomain(h1);
+    if (root1) candidates.add(root1);
+  }
+  if (!h1 && siteName && siteName.includes('.')) {
+    const h2 = privacyShieldLib.normalizeHost(siteName);
+    if (h2) {
+      candidates.add(h2);
+      const root2 = extractRegistrableDomain(h2);
+      if (root2) candidates.add(root2);
+    }
+  }
+  return Array.from(candidates).map(hashDomainForVault);
+}
+
+function backfillVaultDomainHashes() {
+  if (!passwordMasterKey) return;
+  const store = readPasswordVaultStore();
+  if (!Array.isArray(store.items) || store.items.length === 0) return;
+  let dirty = false;
+  const nextItems = store.items.map((entry) => {
+    if (Array.isArray(entry.domainHashes) && entry.domainHashes.length > 0) return entry;
+    try {
+      const payload = JSON.parse(cryptoEngine.decryptMultiLayer(entry.ciphertext, entry.iv, passwordMasterKey));
+      const hashes = computeDomainHashes(payload.siteUrl || '', payload.siteName || '');
+      if (hashes.length > 0) {
+        dirty = true;
+        return { ...entry, domainHashes: hashes };
+      }
+    } catch {}
+    return entry;
+  });
+  if (dirty) {
+    writeJsonAtomic(PW_VAULT_PATH(), { ...store, items: nextItems });
+  }
+}
+
 ipcMain.handle('pw:unlock', (_event, passphrase) => {
   const store = readPasswordVaultStore();
   if (!store.config) throw new Error('Password vault is not set up yet.');
@@ -2537,6 +2608,7 @@ ipcMain.handle('pw:unlock', (_event, passphrase) => {
   if (passwordMasterKey) passwordMasterKey.fill(0);
   passwordMasterKey = masterKey;
   pwLockReason = 'none';
+  backfillVaultDomainHashes();
   restartPwAutoLockTimer();
   return { ok: true, keyFingerprint: store.config.keyFingerprint };
 });
@@ -2641,9 +2713,11 @@ ipcMain.handle('pw:save', (_event, item) => {
   restartPwAutoLockTimer();
   const store = readPasswordVaultStore();
   const id = item.id || crypto.randomUUID();
+  const siteName = String(item.siteName || '').trim();
+  const siteUrl = String(item.siteUrl || '').trim();
   const payload = JSON.stringify({
-    siteName: String(item.siteName || '').trim(),
-    siteUrl: String(item.siteUrl || '').trim(),
+    siteName,
+    siteUrl,
     username: String(item.username || '').trim(),
     password: String(item.password || ''),
     notes: String(item.notes || '').trim()
@@ -2653,6 +2727,7 @@ ipcMain.handle('pw:save', (_event, item) => {
     id,
     ciphertext: encrypted.ciphertext,
     iv: encrypted.iv,
+    domainHashes: computeDomainHashes(siteUrl, siteName),
     updatedAt: Date.now()
   };
   const items = Array.isArray(store.items) ? store.items : [];
@@ -2662,6 +2737,78 @@ ipcMain.handle('pw:save', (_event, item) => {
   pwHibpBreachCache.delete(id);
   writeJsonAtomic(PW_VAULT_PATH(), { ...store, items });
   return { ok: true, id };
+});
+
+ipcMain.handle('pw:match-url', (_event, rawUrl) => {
+  const store = readPasswordVaultStore();
+  const hostname = privacyShieldLib.normalizeHost(rawUrl);
+  const configured = Boolean(store.config);
+  if (!configured || !hostname) {
+    return { configured, locked: !passwordMasterKey, hostname, matchCount: 0, matches: [] };
+  }
+  const targetHashes = new Set(computeDomainHashes(rawUrl));
+  if (!passwordMasterKey) {
+    const matchCount = (store.items || []).filter((entry) =>
+      Array.isArray(entry.domainHashes) && entry.domainHashes.some((h) => targetHashes.has(h))
+    ).length;
+    return { configured: true, locked: true, hostname, matchCount, matches: [] };
+  }
+  const entries = readDecryptedPasswordEntries();
+  const matches = entries.filter((entry) => {
+    const entryHashes = computeDomainHashes(entry.siteUrl || '', entry.siteName || '');
+    return entryHashes.some((h) => targetHashes.has(h));
+  });
+  return {
+    configured: true,
+    locked: false,
+    hostname,
+    matchCount: matches.length,
+    matches
+  };
+});
+
+ipcMain.handle('pw:upsert-captured', (_event, item = {}) => {
+  if (!passwordMasterKey) throw new Error('Vault is locked.');
+  restartPwAutoLockTimer();
+  const siteUrl = String(item.siteUrl || '').trim();
+  const hostname = privacyShieldLib.normalizeHost(siteUrl);
+  const siteName = String(item.siteName || hostname || 'Website').trim();
+  const username = String(item.username || '').trim();
+  const password = String(item.password || '');
+  if (!password) throw new Error('Password cannot be empty.');
+
+  const entries = readDecryptedPasswordEntries();
+  const targetHashes = new Set(computeDomainHashes(siteUrl, siteName));
+  const existing = entries.find((e) => {
+    const sameUser = String(e.username || '').trim().toLowerCase() === username.toLowerCase();
+    const hashes = computeDomainHashes(e.siteUrl || '', e.siteName || '');
+    return sameUser && hashes.some((h) => targetHashes.has(h));
+  });
+
+  const store = readPasswordVaultStore();
+  const id = existing ? existing.id : crypto.randomUUID();
+  const payload = JSON.stringify({
+    siteName: existing ? (existing.siteName || siteName) : siteName,
+    siteUrl: siteUrl || (existing ? existing.siteUrl : ''),
+    username,
+    password,
+    notes: existing ? (existing.notes || '') : ''
+  });
+  const encrypted = cryptoEngine.encryptMultiLayer(payload, passwordMasterKey);
+  const record = {
+    id,
+    ciphertext: encrypted.ciphertext,
+    iv: encrypted.iv,
+    domainHashes: computeDomainHashes(siteUrl || (existing ? existing.siteUrl : ''), siteName),
+    updatedAt: Date.now()
+  };
+  const items = Array.isArray(store.items) ? store.items : [];
+  const idx = items.findIndex((x) => x.id === id);
+  if (idx >= 0) items[idx] = record;
+  else items.unshift(record);
+  pwHibpBreachCache.delete(id);
+  writeJsonAtomic(PW_VAULT_PATH(), { ...store, items });
+  return { ok: true, id, updated: Boolean(existing) };
 });
 
 ipcMain.handle('pw:delete', (_event, id) => {
@@ -2767,6 +2914,7 @@ ipcMain.handle('pw:bio-unlock', async () => {
     if (passwordMasterKey) passwordMasterKey.fill(0);
     passwordMasterKey = candidateKey;
     pwLockReason = 'none';
+    backfillVaultDomainHashes();
     restartPwAutoLockTimer();
     return { ok: true, keyFingerprint: store.config.keyFingerprint };
   } catch (err) {
@@ -3056,271 +3204,95 @@ ipcMain.handle('translate:batch', async (_event, payload = {}) => {
   }
 });
 
-// --- Stealth Secret Media Vault (Chunked AES-256-GCM + Deletes Originals) ---
-function readMediaVaultStore() {
-  const existing = readJsonSafe(MEDIA_VAULT_PATH(), null);
-  if (existing && existing.config) return existing;
-  // Auto-initialize default stealth trigger "#0000" on first launch
-  const { config } = cryptoEngine.createVaultConfig(DEFAULT_VAULT_TRIGGER);
-  const initial = { config, isDefaultCode: true, items: [] };
-  writeJsonAtomic(MEDIA_VAULT_PATH(), initial);
-  return initial;
+// --- EasyList Privacy Shield IPC ---
+ipcMain.handle('shield:get-status', (_event, payload = {}) => {
+  if (!privacyShield) return { enabled: adBlockEnabled, totalBlocked: totalBlockedCount, tabStats: { blocked: 0, topDomains: [], recent: [] } };
+  return privacyShield.getStatus(payload || {});
+});
+
+ipcMain.handle('shield:update-config', (_event, partial = {}) => {
+  if (!privacyShield) return { enabled: adBlockEnabled };
+  const next = privacyShield.updateConfig(partial || {});
+  adBlockEnabled = Boolean(next.enabled);
+  const cur = readJsonSafe(STATE_DB_PATH(), {});
+  writeJsonAtomic(STATE_DB_PATH(), { ...cur, adBlockEnabled });
+  return next;
+});
+
+ipcMain.handle('shield:toggle-site', (_event, hostOrUrl) => {
+  if (!privacyShield) return { ok: false };
+  return privacyShield.toggleSitePaused(hostOrUrl);
+});
+
+ipcMain.handle('shield:add-rule', (_event, rule) => {
+  if (!privacyShield) return { ok: false };
+  return privacyShield.addCustomRule(rule);
+});
+
+ipcMain.handle('shield:remove-rule', (_event, rule) => {
+  if (!privacyShield) return { ok: false };
+  return privacyShield.removeCustomRule(rule);
+});
+
+ipcMain.handle('shield:refresh-lists', async () => {
+  if (!privacyShield) return { ok: false, error: 'Privacy Shield not initialized.' };
+  const mainSession = session.fromPartition('persist:velo-main');
+  return privacyShield.refreshFilterLists(mainSession);
+});
+
+ipcMain.handle('shield:get-cosmetic-css', (_event, pageUrl) => {
+  if (!privacyShield) return '';
+  return privacyShield.getCosmeticCss(pageUrl);
+});
+
+ipcMain.handle('shield:clear-tab', (_event, webContentsId) => {
+  if (privacyShield) privacyShield.clearTabStats(webContentsId);
+  return { ok: true };
+});
+
+// --- App Version & GitHub Releases Update Checker IPC ---
+function resolveConfiguredReleaseRepo(explicitRepo) {
+  const saved = readJsonSafe(STATE_DB_PATH(), {});
+  const pkgRepo = typeof appPkg.repository === 'string'
+    ? appPkg.repository
+    : (appPkg.repository && appPkg.repository.url ? appPkg.repository.url : '');
+  return updateChecker.normalizeRepoSlug(explicitRepo || saved.githubReleaseRepo || pkgRepo || '');
 }
 
-ipcMain.handle('vault:status', () => {
-  const store = readMediaVaultStore();
+ipcMain.handle('app:get-info', () => {
+  const saved = readJsonSafe(STATE_DB_PATH(), {});
   return {
-    unlocked: Boolean(mediaVaultMasterKey),
-    isDefaultCode: Boolean(store.isDefaultCode),
-    count: Array.isArray(store.items) ? store.items.length : 0
+    name: appPkg.build ? appPkg.build.productName : 'Velo Browser',
+    version: app.getVersion() || appPkg.version || '1.0.0',
+    electronVersion: process.versions.electron || '',
+    chromeVersion: CHROME_IDENTITY.chromeVersion,
+    githubReleaseRepo: resolveConfiguredReleaseRepo(''),
+    lastUpdateCheck: saved.lastUpdateCheck || null
   };
 });
 
-// Stealth omnibox check: returns { matched: true } ONLY when input exactly matches secret vault code
-ipcMain.handle('vault:try-omnibox-code', (_event, rawInput) => {
-  const code = String(rawInput || '').trim();
-  if (!code || code.length < 3 || code.length > 64) return { matched: false };
-  const store = readMediaVaultStore();
-  const masterKey = cryptoEngine.verifyAndUnlockVault(code, store.config);
-  if (!masterKey) return { matched: false };
-  if (mediaVaultMasterKey) mediaVaultMasterKey.fill(0);
-  mediaVaultMasterKey = masterKey;
-  return { matched: true, isDefaultCode: Boolean(store.isDefaultCode) };
-});
-
-ipcMain.handle('vault:change-code', (_event, newCode) => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const trimmed = String(newCode || '').trim();
-  if (trimmed.length < 4) throw new Error('Secret code must be at least 4 characters (e.g. #7788).');
-
-  const store = readMediaVaultStore();
-  const { config: newConfig, masterKey: newKey } = cryptoEngine.createVaultConfig(trimmed);
-  const vaultDir = getVaultFilesDir();
-  const tmpDir = getVaultPreviewDir();
-
-  // Re-encrypt every stored file & metadata record under the new master key
-  const reEncryptedItems = [];
-  const oldBlobsToDelete = [];
-  const newlyCreatedBlobs = [];
-  try {
-    for (const item of (store.items || [])) {
-      const metaJson = cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey);
-      const tmpPlain = path.join(tmpDir, `rekey_${crypto.randomUUID()}.bin`);
-      try {
-        cryptoEngine.decryptVaultFileToPath(vaultDir, item.encryptedFileName, item.fileIv, tmpPlain, mediaVaultMasterKey);
-        const nextFile = cryptoEngine.encryptFileToVault(tmpPlain, vaultDir, newKey);
-        newlyCreatedBlobs.push(path.join(vaultDir, path.basename(nextFile.encryptedFileName)));
-        const nextMeta = cryptoEngine.encryptMultiLayer(metaJson, newKey);
-        oldBlobsToDelete.push(path.join(vaultDir, path.basename(item.encryptedFileName)));
-        reEncryptedItems.push({
-          id: item.id,
-          encryptedFileName: nextFile.encryptedFileName,
-          fileIv: nextFile.ivBase64,
-          byteSize: nextFile.byteSize,
-          metaCiphertext: nextMeta.ciphertext,
-          metaIv: nextMeta.iv,
-          addedAt: item.addedAt
-        });
-      } finally {
-        try { fs.unlinkSync(tmpPlain); } catch {}
-      }
-    }
-
-    writeJsonAtomic(MEDIA_VAULT_PATH(), {
-      config: newConfig,
-      isDefaultCode: false,
-      items: reEncryptedItems
-    });
-  } catch (err) {
-    // Roll back any newly created blobs so the previous vault remains intact
-    for (const createdPath of newlyCreatedBlobs) {
-      try { fs.unlinkSync(createdPath); } catch {}
-    }
-    newKey.fill(0);
-    throw err;
+ipcMain.handle('app:check-updates', async (_event, payload = {}) => {
+  const currentVersion = app.getVersion() || appPkg.version || '1.0.0';
+  const rawSlug = payload && typeof payload.repoSlug === 'string' ? payload.repoSlug : '';
+  const slug = resolveConfiguredReleaseRepo(rawSlug);
+  const cur = readJsonSafe(STATE_DB_PATH(), {});
+  if (payload && typeof payload.repoSlug === 'string') {
+    cur.githubReleaseRepo = updateChecker.normalizeRepoSlug(payload.repoSlug);
   }
-
-  // Only remove old encrypted blobs after the new vault metadata is safely committed
-  for (const oldPath of oldBlobsToDelete) {
-    try { fs.unlinkSync(oldPath); } catch {}
-  }
-
-  mediaVaultMasterKey.fill(0);
-  mediaVaultMasterKey = newKey;
-  return { ok: true };
-});
-
-ipcMain.handle('vault:lock', () => {
-  if (mediaVaultMasterKey) {
-    mediaVaultMasterKey.fill(0);
-    mediaVaultMasterKey = null;
-  }
-  wipeVaultPreviews();
-  return { ok: true };
-});
-
-ipcMain.handle('vault:list', () => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const store = readMediaVaultStore();
-  return (store.items || []).map((item) => {
-    const meta = JSON.parse(
-      cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey)
-    );
-    return {
-      id: item.id,
-      displayName: meta.displayName,
-      mimeType: meta.mimeType,
-      mediaType: meta.mediaType,
-      byteSize: item.byteSize,
-      addedAt: item.addedAt
-    };
+  const result = await updateChecker.checkForGitHubUpdate({
+    repoSlug: slug,
+    currentVersion
   });
-});
-
-function hidePathsIntoVault(filePaths) {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const store = readMediaVaultStore();
-  const vaultDir = getVaultFilesDir();
-  const items = Array.isArray(store.items) ? [...store.items] : [];
-  const added = [];
-  const warnings = [];
-
-  for (const fp of filePaths) {
-    if (!fs.existsSync(fp)) continue;
-    const filename = path.basename(fp);
-    const mimeType = mimeFromExt(fp);
-    const mediaType = classifyMediaType(fp);
-
-    const encFile = cryptoEngine.encryptFileToVault(fp, vaultDir, mediaVaultMasterKey);
-    const encryptedFullPath = path.join(vaultDir, encFile.encryptedFileName);
-    if (!fs.existsSync(encryptedFullPath) || fs.statSync(encryptedFullPath).size === 0) {
-      throw new Error(`Encryption verification failed for ${filename}. Original file kept safe.`);
+  writeJsonAtomic(STATE_DB_PATH(), {
+    ...cur,
+    lastUpdateCheck: {
+      ok: Boolean(result.ok),
+      updateAvailable: Boolean(result.updateAvailable),
+      latestVersion: result.latestVersion || currentVersion,
+      checkedAt: result.checkedAt
     }
-
-    const metaEnc = cryptoEngine.encryptMultiLayer(JSON.stringify({
-      displayName: filename,
-      mimeType,
-      mediaType
-    }), mediaVaultMasterKey);
-
-    const record = {
-      id: crypto.randomUUID(),
-      encryptedFileName: encFile.encryptedFileName,
-      fileIv: encFile.ivBase64,
-      byteSize: encFile.byteSize,
-      metaCiphertext: metaEnc.ciphertext,
-      metaIv: metaEnc.iv,
-      addedAt: Date.now()
-    };
-    items.unshift(record);
-    added.push({
-      id: record.id,
-      displayName: filename,
-      mimeType,
-      mediaType,
-      byteSize: record.byteSize,
-      addedAt: record.addedAt
-    });
-
-    // Permanently remove the original unencrypted file from Windows Explorer
-    try {
-      fs.unlinkSync(fp);
-    } catch (err) {
-      warnings.push(`Hidden in vault, but Windows locked original file ${filename}: ${err.message}`);
-    }
-  }
-
-  writeJsonAtomic(MEDIA_VAULT_PATH(), { ...store, items });
-  return { added, warnings };
-}
-
-ipcMain.handle('vault:hide-dialog', async () => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const res = await dialog.showOpenDialog(getDialogParent(), {
-    title: 'Select Files to Encrypt & Hide in Velo Secret Vault',
-    buttonLabel: 'Encrypt & Hide',
-    properties: ['openFile', 'multiSelections'],
-    filters: [
-      {
-        name: 'All Vault Media (Video, Image, PDF, Audio)',
-        extensions: [...ALL_VIDEO_EXTENSIONS, 'jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac']
-      },
-      { name: 'All Files', extensions: ['*'] }
-    ]
   });
-  if (res.canceled || !res.filePaths.length) return { added: [], warnings: [] };
-  return hidePathsIntoVault(res.filePaths);
-});
-
-ipcMain.handle('vault:hide-existing-path', (_event, filePath) => {
-  if (!filePath || !fs.existsSync(filePath)) throw new Error('File not found.');
-  return hidePathsIntoVault([filePath]);
-});
-
-ipcMain.handle('vault:open-item', (_event, id) => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const store = readMediaVaultStore();
-  const item = (store.items || []).find((x) => x.id === id);
-  if (!item) throw new Error('Vault item not found.');
-  const meta = JSON.parse(
-    cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey)
-  );
-  const rawExt = path.extname(meta.displayName || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
-  const ext = rawExt && rawExt.startsWith('.') && rawExt.length > 1 ? rawExt : '.bin';
-  const safeId = String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '') || crypto.randomUUID();
-  const previewPath = path.join(getVaultPreviewDir(), `${safeId}${ext}`);
-  cryptoEngine.decryptVaultFileToPath(
-    getVaultFilesDir(),
-    item.encryptedFileName,
-    item.fileIv,
-    previewPath,
-    mediaVaultMasterKey
-  );
-  return {
-    id: item.id,
-    displayName: meta.displayName,
-    mimeType: meta.mimeType,
-    mediaType: meta.mediaType,
-    filePath: previewPath,
-    fileUrl: pathToFileURL(previewPath).href
-  };
-});
-
-ipcMain.handle('vault:export-item', async (_event, id) => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const store = readMediaVaultStore();
-  const item = (store.items || []).find((x) => x.id === id);
-  if (!item) throw new Error('Vault item not found.');
-  const meta = JSON.parse(
-    cryptoEngine.decryptMultiLayer(item.metaCiphertext, item.metaIv, mediaVaultMasterKey)
-  );
-  const res = await dialog.showSaveDialog(getDialogParent(), {
-    title: 'Restore File From Secret Vault',
-    defaultPath: path.join(getDownloadsDir(), sanitizeFilename(meta.displayName))
-  });
-  if (res.canceled || !res.filePath) return { canceled: true };
-  cryptoEngine.decryptVaultFileToPath(
-    getVaultFilesDir(),
-    item.encryptedFileName,
-    item.fileIv,
-    res.filePath,
-    mediaVaultMasterKey
-  );
-  return { canceled: false, filePath: res.filePath };
-});
-
-ipcMain.handle('vault:delete-item', (_event, id) => {
-  if (!mediaVaultMasterKey) throw new Error('Secret Vault is locked.');
-  const store = readMediaVaultStore();
-  const item = (store.items || []).find((x) => x.id === id);
-  if (item) {
-    try {
-      fs.unlinkSync(path.join(getVaultFilesDir(), path.basename(item.encryptedFileName)));
-    } catch {}
-  }
-  const items = (store.items || []).filter((x) => x.id !== id);
-  writeJsonAtomic(MEDIA_VAULT_PATH(), { ...store, items });
-  return { ok: true };
+  return result;
 });
 
 // --- Universal Google Sign-In & OAuth Compatibility IPC ---

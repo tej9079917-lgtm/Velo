@@ -6,17 +6,25 @@
 
   // --- Application State ---
   const state = {
-    theme: 'dark',
+    theme: 'aethel',
+    sidebarOpen: true,
+    tabBarCollapsed: false,
+    readingPosture: 'off',
     adBlockEnabled: true,
     notificationsEnabled: true,
     searchEngine: 'google',
-    appsBarVisible: true,
+    appsBarVisible: false,
+    restoreSessionOnStartup: true,
     totalBlockedCount: 0,
     bookmarks: [],
     history: [],
     notes: [],
     recentlyClosedTabs: [],
     tabs: [],
+    tabGroups: [],
+    stashedGroups: [],
+    readingStack: [],
+    scratchpadItems: [],
     activeTabId: null,
     splitOpen: false,
     downloads: [],
@@ -25,8 +33,6 @@
     detectedMedia: { videos: [] },
     interceptedStreams: [],
     imageViewer: { filePath: null, scale: 1, rotation: 0 },
-    vaultFilter: 'all',
-    vaultItems: [],
     speedTesting: false
   };
 
@@ -37,7 +43,11 @@
   let translatorCtrl = null;
   let pwGeneratorCtrl = null;
   let vpnAutoLockCtrl = null;
+  let shieldAutofillCtrl = null;
+  let atriumNavigatorCtrl = null;
   let splitWebview = null;
+  let sessionSaveTimer = null;
+  let isBootstrapping = true;
   let revealTimers = new Map();
   const inAppPipState = { active: false, payload: null };
 
@@ -97,16 +107,48 @@
     return buildSearchUrl(text);
   }
 
+  function buildSessionSnapshot() {
+    const publicTabs = state.tabs.filter((t) => !t.isPrivate);
+    const sessionTabs = publicTabs.slice(0, 25).map((t) => ({
+      title: t.title || 'New Tab',
+      url: t.url || NEWTAB_URL,
+      isPinned: Boolean(t.isPinned),
+      groupId: t.groupId || null
+    }));
+    const activeIdx = Math.max(0, publicTabs.findIndex((t) => t.id === state.activeTabId));
+    return { sessionTabs, activeSessionTabIndex: activeIdx };
+  }
+
+  function scheduleSessionPersist() {
+    if (isBootstrapping) return;
+    if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = setTimeout(() => {
+      sessionSaveTimer = null;
+      persistState();
+    }, 450);
+  }
+
   function persistState() {
     const pinnedTabs = state.tabs
       .filter((t) => t.isPinned && !t.isPrivate && t.url && t.url !== NEWTAB_URL)
       .map((t) => ({ title: t.title, url: t.url }));
+    const { sessionTabs, activeSessionTabIndex } = buildSessionSnapshot();
     velo.saveState({
       theme: state.theme,
+      sidebarOpen: state.sidebarOpen !== false,
+      tabBarCollapsed: Boolean(state.tabBarCollapsed),
+      readingPosture: state.readingPosture || 'off',
       adBlockEnabled: state.adBlockEnabled,
       notificationsEnabled: state.notificationsEnabled,
       searchEngine: state.searchEngine,
       appsBarVisible: state.appsBarVisible,
+      restoreSessionOnStartup: state.restoreSessionOnStartup,
+      sessionTabs,
+      activeSessionTabIndex,
+      tabGroups: (state.tabGroups || []).slice(0, 30),
+      stashedGroups: (state.stashedGroups || []).slice(0, 40),
+      readingStack: (state.readingStack || []).slice(0, 60),
+      scratchpadItems: (state.scratchpadItems || []).slice(0, 30),
       bookmarks: state.bookmarks,
       history: state.history.slice(0, 120),
       notes: (state.notes || []).slice(0, 100),
@@ -120,6 +162,9 @@
     $('apps-bar').classList.toggle('hidden', !state.appsBarVisible);
     $('setting-adblock').checked = state.adBlockEnabled;
     $('setting-appsbar').checked = state.appsBarVisible;
+    if ($('setting-restore-session')) {
+      $('setting-restore-session').checked = state.restoreSessionOnStartup;
+    }
     if ($('setting-notifications')) {
       $('setting-notifications').checked = state.notificationsEnabled;
     }
@@ -127,6 +172,9 @@
     const shieldBtn = $('btn-shield');
     shieldBtn.classList.toggle('shield-on', state.adBlockEnabled);
     $('shield-count').textContent = String(state.totalBlockedCount);
+    if (atriumNavigatorCtrl) {
+      atriumNavigatorCtrl.syncThemeUi();
+    }
   }
 
   // --- Modal Helpers ---
@@ -226,8 +274,6 @@
     node.classList.remove('hidden');
   }
 
-  let returnToSecretVaultOnViewerClose = false;
-
   function pauseActiveWebviewMedia() {
     for (const t of state.tabs) {
       if (t.webview && typeof t.webview.executeJavaScript === 'function') {
@@ -263,14 +309,6 @@
     if (id === 'modal-reader' && browserTools) {
       browserTools.stopReaderTts();
     }
-    if (id === 'modal-secret-vault') {
-      returnToSecretVaultOnViewerClose = false;
-      velo.setContentProtection(false).catch(() => {});
-    }
-    if (returnToSecretVaultOnViewerClose && (id === 'modal-player' || id === 'modal-image' || id === 'modal-pdf')) {
-      returnToSecretVaultOnViewerClose = false;
-      openModal('modal-secret-vault');
-    }
   }
 
   // --- Tab Management ---
@@ -288,11 +326,13 @@
       url: initialUrl,
       isPrivate,
       isPinned,
+      groupId: isPinned ? null : (options.groupId || null),
       isMuted: false,
       zoomPercent: 100,
       userAgentMode: 'default',
       darkWebPage: false,
       darkWebCssKey: null,
+      readingPostureCssKey: null,
       autoRefreshSec: 0,
       autoRefreshRemaining: 0,
       lastOAuthStartUrl: '',
@@ -319,6 +359,7 @@
     } else {
       renderTabs();
     }
+    scheduleSessionPersist();
     return tab;
   }
 
@@ -363,6 +404,7 @@
         if (e.title) {
           tab.title = e.title;
           renderTabs();
+          scheduleSessionPersist();
         }
       });
 
@@ -379,6 +421,7 @@
           syncNavChrome();
         }
         if (translatorCtrl) translatorCtrl.onTabNavigated(tab.id, e.url);
+        scheduleSessionPersist();
       };
       wv.addEventListener('did-navigate', onNavUpdate);
       wv.addEventListener('did-navigate-in-page', onNavUpdate);
@@ -389,6 +432,12 @@
 
       if (browserTools) {
         browserTools.attachWebviewToolListeners(tab, wv);
+      }
+      if (shieldAutofillCtrl) {
+        shieldAutofillCtrl.attachWebviewShieldAndAutofill(tab, wv);
+      }
+      if (atriumNavigatorCtrl) {
+        atriumNavigatorCtrl.attachWebviewHooks(tab, wv);
       }
 
       $('webview-host').appendChild(wv);
@@ -428,6 +477,8 @@
     syncNavChrome();
     if (browserTools) browserTools.syncToolsUi();
     if (translatorCtrl) translatorCtrl.onActiveTabChanged();
+    if (shieldAutofillCtrl) shieldAutofillCtrl.onActiveTabChanged();
+    scheduleSessionPersist();
     if (!showStart) {
       syncInterceptedStreamsForActiveTab().catch(() => {});
       scanActiveWebviewMedia().catch(() => {});
@@ -442,8 +493,14 @@
       toast('Tab is pinned. Right-click the nav bar to Unpin Tab first.');
       return;
     }
+    const wv = tabWebviews.get(id);
+    let closedWcId = 0;
+    if (wv) {
+      try { closedWcId = Number(wv.getWebContentsId()) || 0; } catch {}
+    }
     if (browserTools) browserTools.clearTabAutoRefresh(id);
     if (translatorCtrl) translatorCtrl.onTabClosed(id);
+    if (shieldAutofillCtrl) shieldAutofillCtrl.onTabClosed(id, closedWcId);
     if (!target.isPrivate && target.url && target.url !== NEWTAB_URL) {
       state.recentlyClosedTabs = state.recentlyClosedTabs || [];
       state.recentlyClosedTabs.unshift({
@@ -456,7 +513,7 @@
       persistState();
     }
     state.tabs.splice(idx, 1);
-    const wv = tabWebviews.get(id);
+    if (atriumNavigatorCtrl) atriumNavigatorCtrl.pruneEmptyGroups();
     if (wv) {
       if (wv.parentNode) wv.parentNode.removeChild(wv);
       tabWebviews.delete(id);
@@ -471,6 +528,7 @@
     } else {
       renderTabs();
       if (browserTools) browserTools.syncToolsUi();
+      scheduleSessionPersist();
     }
   }
 
@@ -487,6 +545,10 @@
   }
 
   function renderTabs() {
+    if (atriumNavigatorCtrl) {
+      atriumNavigatorCtrl.renderAllViews();
+      return;
+    }
     const strip = $('tabs-strip');
     clearChildren(strip);
     for (const tab of state.tabs) {
@@ -541,15 +603,16 @@
     $('btn-reload').textContent = tab && tab.loading ? '✕' : '↻';
     const lock = $('omnibox-lock-indicator');
     if (isStart) {
-      lock.textContent = 'V';
+      lock.textContent = state.theme === 'aethel' ? 'ATRIUM' : 'V';
     } else if (tab.url.startsWith('https://')) {
-      lock.textContent = 'HTTPS';
+      lock.textContent = state.theme === 'aethel' ? 'SECURED • TLS' : 'HTTPS';
     } else {
       lock.textContent = 'WEB';
     }
     const isBookmarked = tab && state.bookmarks.some((b) => b.url === tab.url);
     $('btn-bookmark').textContent = isBookmarked ? '★' : '☆';
     syncGoogleAuthRecoveryBar();
+    if (atriumNavigatorCtrl) atriumNavigatorCtrl.syncActiveFolioStatus();
   }
 
   // --- Bookmarks & History ---
@@ -567,6 +630,7 @@
         el('span', { className: 'bookmark-host', text: host })
       ]));
     }
+    if (atriumNavigatorCtrl) atriumNavigatorCtrl.renderSidebarBadges();
   }
 
   function toggleCurrentBookmark() {
@@ -594,6 +658,7 @@
     state.history.unshift({ title, url, visitedAt: Date.now() });
     state.history = state.history.slice(0, 120);
     persistState();
+    if (atriumNavigatorCtrl) atriumNavigatorCtrl.renderChronicle();
   }
 
   function renderHistory() {
@@ -623,22 +688,10 @@
     }
   }
 
-  // --- Omnibox Submission + Stealth Secret Vault Detection ---
+  // --- Omnibox Submission ---
   async function handleOmniboxSubmit(rawValue) {
     const text = String(rawValue || '').trim();
     if (!text) return;
-
-    // Check stealth secret vault code in main process BEFORE ever touching the network
-    try {
-      const check = await velo.tryOmniboxCode(text);
-      if (check && check.matched) {
-        $('omnibox-input').value = '';
-        $('start-search-input').value = '';
-        await openSecretVaultModal(check.isDefaultCode);
-        return;
-      }
-    } catch {}
-
     navigateActiveTab(normalizeUserInputToUrl(text));
   }
 
@@ -1995,6 +2048,7 @@
         toast(`Vault unlocked with Windows Hello (${res.keyFingerprint})`);
         await new Promise((r) => setTimeout(r, 170));
         await openPasswordVaultModal({ skipAutoHello: true, animateReveal: true });
+        if (shieldAutofillCtrl) await shieldAutofillCtrl.onVaultUnlocked();
       } else if (res && !res.canceled && res.error) {
         setHelloScannerState('error', 'Verification Failed — Tap to Retry', res.error);
         if (hintEl) {
@@ -2250,91 +2304,6 @@
     }
   }
 
-  // --- Stealth Secret Media Vault ---
-  async function openSecretVaultModal(isDefaultCode) {
-    await velo.setContentProtection(true).catch(() => {});
-    $('vault-status-note').textContent = isDefaultCode
-      ? 'Unlocked with default code (#0000). Change your secret code below for maximum privacy.'
-      : 'Encrypted in Velo with chunked AES-256-GCM. Original files are removed from Windows Explorer.';
-    await refreshSecretVaultItems();
-    openModal('modal-secret-vault');
-  }
-
-  async function refreshSecretVaultItems() {
-    state.vaultItems = await velo.vaultList();
-    renderSecretVaultItems();
-  }
-
-  function renderSecretVaultItems() {
-    const list = $('vault-items-list');
-    clearChildren(list);
-    const filtered = state.vaultFilter === 'all'
-      ? state.vaultItems
-      : state.vaultItems.filter((x) => x.mediaType === state.vaultFilter);
-
-    if (!filtered.length) {
-      list.appendChild(el('div', {
-        className: 'empty-state',
-        text: 'No hidden files in this category. Click "+ Hide Files" to encrypt videos, photos, PDFs, or audio and remove originals from Explorer.'
-      }));
-      return;
-    }
-
-    for (const item of filtered) {
-      list.appendChild(el('div', { className: 'list-card' }, [
-        el('div', { className: 'list-card-info' }, [
-          el('div', { className: 'list-card-title', text: item.displayName }),
-          el('div', {
-            className: 'list-card-sub',
-            text: `${item.mediaType.toUpperCase()} • ${formatBytes(item.byteSize)} • Encrypted (.vlt)`
-          })
-        ]),
-        el('div', { className: 'list-card-actions' }, [
-          el('button', {
-            className: 'primary-btn',
-            text: 'Open',
-            onClick: async () => {
-              try {
-                const decrypted = await velo.vaultOpenItem(item.id);
-                const opensInAppViewer = ['video', 'audio', 'image', 'pdf'].includes(decrypted.mediaType);
-                if (opensInAppViewer) {
-                  returnToSecretVaultOnViewerClose = true;
-                  // Temporarily hide vault modal while keeping content protection enabled
-                  $('modal-secret-vault').classList.add('hidden');
-                }
-                openFileInVelo(decrypted);
-              } catch (err) {
-                returnToSecretVaultOnViewerClose = false;
-                toast(`Decrypt failed: ${err.message}`);
-              }
-            }
-          }),
-          el('button', {
-            className: 'small-btn',
-            text: 'Restore',
-            onClick: async () => {
-              try {
-                const res = await velo.vaultExportItem(item.id);
-                if (!res.canceled) toast('Restored file to Windows folder');
-              } catch (err) {
-                toast(err.message);
-              }
-            }
-          }),
-          el('button', {
-            className: 'small-btn danger-btn',
-            text: 'Delete',
-            onClick: async () => {
-              await velo.vaultDeleteItem(item.id);
-              await refreshSecretVaultItems();
-              toast('Encrypted item permanently deleted');
-            }
-          })
-        ])
-      ]));
-    }
-  }
-
   // --- Split-Screen ---
   function toggleSplitScreen(forceState) {
     state.splitOpen = typeof forceState === 'boolean' ? forceState : !state.splitOpen;
@@ -2363,11 +2332,7 @@
       $('split-url-input').value = target;
     });
 
-    $('btn-theme-toggle').addEventListener('click', () => {
-      state.theme = state.theme === 'dark' ? 'light' : 'dark';
-      applyTheme();
-      persistState();
-    });
+    // Theme picker popover is wired by atriumNavigatorCtrl.wireEvents()
 
     $('btn-back').addEventListener('click', () => {
       const tab = getActiveTab();
@@ -2398,11 +2363,26 @@
       handleOmniboxSubmit($('start-search-input').value);
     });
 
-    $('btn-shield').addEventListener('click', () => {
-      state.adBlockEnabled = !state.adBlockEnabled;
+    // Streamlined Tools Popover launchers (PDF, Speed Test, Pro Player, Apps Bar)
+    $('btn-tool-pdf')?.addEventListener('click', () => {
+      $('browser-tools-popover')?.classList.add('hidden');
+      openPdfViewer(null);
+    });
+    $('btn-tool-speedtest')?.addEventListener('click', () => {
+      $('browser-tools-popover')?.classList.add('hidden');
+      drawSpeedGauge(0, 'Ready to test');
+      openModal('modal-speedtest');
+    });
+    $('btn-tool-pro-player')?.addEventListener('click', () => {
+      $('browser-tools-popover')?.classList.add('hidden');
+      openMediaPlayer([]);
+    });
+    $('btn-tool-apps-bar')?.addEventListener('click', () => {
+      $('browser-tools-popover')?.classList.add('hidden');
+      state.appsBarVisible = !state.appsBarVisible;
       applyTheme();
       persistState();
-      toast(state.adBlockEnabled ? 'Ad & Tracker Shield enabled' : 'Ad & Tracker Shield paused');
+      toast(state.appsBarVisible ? 'Apps Bar shown' : 'Apps Bar hidden');
     });
 
     // All-in-One Apps Bar
@@ -2567,7 +2547,6 @@
     });
 
     // PDF Tools Modal
-    $('btn-pdf-tools').addEventListener('click', () => openPdfViewer(null));
     $('btn-pdf-open-local').addEventListener('click', async () => {
       const files = await velo.pickLocalFiles({ kind: 'pdf', multiple: false });
       if (files[0]) openPdfViewer(files[0]);
@@ -2608,10 +2587,6 @@
     });
 
     // Speed Test Modal
-    $('btn-speedtest').addEventListener('click', () => {
-      drawSpeedGauge(0, 'Ready to test');
-      openModal('modal-speedtest');
-    });
     $('btn-start-speedtest').addEventListener('click', async () => {
       state.speedTesting = true;
       $('btn-start-speedtest').disabled = true;
@@ -2642,6 +2617,7 @@
     $('btn-pw-vault').addEventListener('click', () => openPasswordVaultModal());
     $('btn-pw-lock').addEventListener('click', async () => {
       await velo.pwLock();
+      if (shieldAutofillCtrl) shieldAutofillCtrl.onVaultLocked();
       closeModal('modal-passwords');
       toast('Password Vault locked');
     });
@@ -2693,6 +2669,7 @@
           await velo.pwUnlock(pass);
         }
         await openPasswordVaultModal({ skipAutoHello: true, animateReveal: true });
+        if (shieldAutofillCtrl) await shieldAutofillCtrl.onVaultUnlocked();
       } catch (err) {
         toast(err.message);
       }
@@ -2773,69 +2750,23 @@
       }
     });
 
-    // Secret Media Vault Modal
-    $('btn-vault-hide-files').addEventListener('click', async () => {
-      try {
-        const res = await velo.vaultHideDialog();
-        if (res.added.length) {
-          toast(`Encrypted & hid ${res.added.length} file(s). Originals removed from Explorer.`);
-          await refreshSecretVaultItems();
-        }
-        if (res.warnings && res.warnings.length) {
-          toast(res.warnings[0]);
-        }
-      } catch (err) {
-        toast(err.message);
-      }
-    });
-    $('btn-vault-lock').addEventListener('click', async () => {
-      returnToSecretVaultOnViewerClose = false;
-      if (proPlayer && typeof proPlayer.stopAndReleaseFileHandles === 'function') {
-        proPlayer.stopAndReleaseFileHandles();
-      }
-      closeModal('modal-player');
-      closeModal('modal-image');
-      closeModal('modal-pdf');
-      await velo.vaultLock();
-      closeModal('modal-secret-vault');
-      toast('Secret Vault locked & preview cache wiped');
-    });
-    $('vault-filter-bar').querySelectorAll('.filter-chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        $('vault-filter-bar').querySelectorAll('.filter-chip').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        state.vaultFilter = btn.getAttribute('data-vault-filter') || 'all';
-        renderSecretVaultItems();
-      });
-    });
-    $('vault-code-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const nextCode = $('vault-new-code-input').value.trim();
-      if (nextCode.length < 4) {
-        toast('Secret code must be at least 4 characters.');
-        return;
-      }
-      try {
-        toast('Re-encrypting vault under new secret code...');
-        await velo.vaultChangeCode(nextCode);
-        $('vault-new-code-input').value = '';
-        $('vault-status-note').textContent = 'Custom secret code active. Original files are removed from Windows Explorer.';
-        toast('Secret code updated successfully!');
-      } catch (err) {
-        toast(err.message);
-      }
-    });
-
     // Settings Modal
     $('btn-settings').addEventListener('click', () => {
       renderHistory();
       if (translatorCtrl) translatorCtrl.syncSettingsUi().catch(() => {});
       openModal('modal-settings');
     });
-    $('setting-adblock').addEventListener('change', (e) => {
+    $('setting-restore-session')?.addEventListener('change', (e) => {
+      state.restoreSessionOnStartup = e.target.checked;
+      persistState();
+      toast(state.restoreSessionOnStartup ? 'Session restore enabled' : 'Session restore turned off');
+    });
+    $('setting-adblock').addEventListener('change', async (e) => {
       state.adBlockEnabled = e.target.checked;
+      await velo.shieldUpdateConfig({ enabled: state.adBlockEnabled }).catch(() => {});
       applyTheme();
       persistState();
+      if (shieldAutofillCtrl) shieldAutofillCtrl.refreshShieldStatus();
     });
     $('setting-appsbar').addEventListener('change', (e) => {
       state.appsBarVisible = e.target.checked;
@@ -2956,9 +2887,8 @@
 
   // --- Wire IPC Events from Main Process ---
   function wireMainEvents() {
-    velo.onTrackerBlocked(({ total }) => {
-      state.totalBlockedCount = total;
-      $('shield-count').textContent = String(total);
+    window.addEventListener('beforeunload', () => {
+      persistState();
     });
 
     velo.onDownloadUpdated((record) => {
@@ -3018,12 +2948,8 @@
       const reason = payload && payload.reason ? payload.reason : '';
       const isInactivityOrBg = reason === 'inactivity' || reason === 'minimize' || reason === 'lock-screen' || reason === 'suspend';
 
-      if (!payload || !payload.passwordOnly) {
-        returnToSecretVaultOnViewerClose = false;
-        if (proPlayer && typeof proPlayer.stopAndReleaseFileHandles === 'function') {
-          proPlayer.stopAndReleaseFileHandles();
-        }
-        closeModal('modal-secret-vault');
+      if (shieldAutofillCtrl) {
+        shieldAutofillCtrl.onVaultLocked();
       }
 
       if (!payload || payload.passwordLocked !== false) {
@@ -3110,16 +3036,24 @@
   // --- Bootstrap ---
   async function init() {
     const saved = await velo.loadState();
-    state.theme = saved.theme || 'dark';
+    state.theme = saved.theme || 'aethel';
+    state.sidebarOpen = saved.sidebarOpen !== false;
+    state.tabBarCollapsed = Boolean(saved.tabBarCollapsed);
+    state.readingPosture = saved.readingPosture || 'off';
     state.adBlockEnabled = saved.adBlockEnabled !== false;
     state.notificationsEnabled = saved.notificationsEnabled !== false;
     state.searchEngine = saved.searchEngine || 'google';
-    state.appsBarVisible = saved.appsBarVisible !== false;
+    state.appsBarVisible = Boolean(saved.appsBarVisible);
+    state.restoreSessionOnStartup = saved.restoreSessionOnStartup !== false;
     state.totalBlockedCount = saved.totalBlockedCount || 0;
     state.bookmarks = Array.isArray(saved.bookmarks) ? saved.bookmarks : [];
     state.history = Array.isArray(saved.history) ? saved.history : [];
     state.notes = Array.isArray(saved.notes) ? saved.notes : [];
     state.recentlyClosedTabs = Array.isArray(saved.recentlyClosedTabs) ? saved.recentlyClosedTabs : [];
+    state.tabGroups = Array.isArray(saved.tabGroups) ? saved.tabGroups : [];
+    state.stashedGroups = Array.isArray(saved.stashedGroups) ? saved.stashedGroups : [];
+    state.readingStack = Array.isArray(saved.readingStack) ? saved.readingStack : [];
+    state.scratchpadItems = Array.isArray(saved.scratchpadItems) ? saved.scratchpadItems : [];
 
     proPlayer = window.createVeloProPlayer({
       velo,
@@ -3179,6 +3113,46 @@
       toast,
       openModal
     });
+    shieldAutofillCtrl = window.createVeloShieldAndAutofillController({
+      velo,
+      $,
+      el,
+      clearChildren,
+      toast,
+      openModal,
+      closeModal,
+      state,
+      tabWebviews,
+      NEWTAB_URL,
+      getActiveTab,
+      getActiveWebContentsId,
+      createTab,
+      openPasswordVaultModal,
+      persistState,
+      refreshDownloads
+    });
+    atriumNavigatorCtrl = window.createVeloAtriumNavigator({
+      velo,
+      $,
+      el,
+      clearChildren,
+      toast,
+      openModal,
+      closeModal,
+      state,
+      tabWebviews,
+      NEWTAB_URL,
+      getActiveTab,
+      createTab,
+      selectTab,
+      closeTab,
+      navigateActiveTab,
+      syncNavChrome,
+      applyTheme,
+      persistState,
+      scheduleSessionPersist,
+      getBrowserTools: () => browserTools
+    });
 
     applyTheme();
     renderBookmarks();
@@ -3187,17 +3161,44 @@
     await translatorCtrl.initAndWire();
     pwGeneratorCtrl.wireEvents();
     await vpnAutoLockCtrl.initAndWire();
+    await shieldAutofillCtrl.initAndWire();
+    atriumNavigatorCtrl.wireEvents();
     wireMainEvents();
     refreshDownloads().catch(() => {});
     drawSpeedGauge(0, 'Ready to test');
 
-    const savedPinned = Array.isArray(saved.pinnedTabs) ? saved.pinnedTabs : [];
-    for (const pt of savedPinned.slice(0, 8)) {
-      if (pt && pt.url) {
-        createTab(pt.url, { title: pt.title || pt.url, isPinned: true, background: true });
+    const savedSessionTabs = state.restoreSessionOnStartup && Array.isArray(saved.sessionTabs)
+      ? saved.sessionTabs.filter((t) => t && t.url)
+      : [];
+
+    if (savedSessionTabs.length > 0) {
+      const created = [];
+      for (const st of savedSessionTabs.slice(0, 25)) {
+        created.push(
+          createTab(st.url, {
+            title: st.title || st.url,
+            isPinned: Boolean(st.isPinned),
+            groupId: st.groupId || null,
+            background: true
+          })
+        );
       }
+      atriumNavigatorCtrl.pruneEmptyGroups();
+      const activeIdx = Math.max(0, Math.min(created.length - 1, Number(saved.activeSessionTabIndex) || 0));
+      selectTab(created[activeIdx].id);
+    } else {
+      const savedPinned = Array.isArray(saved.pinnedTabs) ? saved.pinnedTabs : [];
+      for (const pt of savedPinned.slice(0, 8)) {
+        if (pt && pt.url) {
+          createTab(pt.url, { title: pt.title || pt.url, isPinned: true, background: true });
+        }
+      }
+      createTab(NEWTAB_URL);
     }
-    createTab(NEWTAB_URL);
+
+    isBootstrapping = false;
+    atriumNavigatorCtrl.renderAllViews();
+    scheduleSessionPersist();
   }
 
   init().catch((err) => {

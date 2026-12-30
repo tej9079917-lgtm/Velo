@@ -920,6 +920,8 @@ window.createVeloBrowserTools = function createVeloBrowserTools(ctx) {
     }
     const popZoom = $('tools-zoom-val');
     if (popZoom) popZoom.textContent = `${zoom}%`;
+    const statusZoom = $('status-zoom');
+    if (statusZoom) statusZoom.textContent = `Zoom: ${zoom}%`;
 
     const muteBtn = $('btn-tool-mute');
     if (muteBtn) {

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="aethel">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,30 +9,33 @@
 </head>
 <body>
   <div id="app-shell">
-    <!-- Top Tab Bar -->
+    <!-- Top Collapsible Tab Bar -->
     <header id="tab-bar">
-      <div class="brand-pill" title="Velo Browser">
+      <button id="btn-toggle-sidebar" class="brand-pill" title="Toggle Navigator Sidebar (Ctrl+B)" aria-pressed="true">
         <span class="brand-dot"></span>
         <span class="brand-name">Velo</span>
-      </div>
+      </button>
       <div id="tabs-strip" role="tablist" aria-label="Browser Tabs"></div>
       <div class="tab-actions">
         <button id="btn-new-tab" class="icon-btn" title="New Tab (Ctrl+T)">+</button>
+        <button id="btn-new-group" class="icon-btn" title="Create Tab Group">+ Group</button>
         <button id="btn-new-private" class="icon-btn private-accent" title="New Private Tab (Ctrl+Shift+N)">Priv</button>
         <button id="btn-tab-search" class="icon-btn" title="Search Open &amp; Closed Tabs (Ctrl+Shift+A)">Tabs</button>
         <button id="btn-reopen-closed" class="icon-btn" title="Reopen Recently Closed Tab (Ctrl+Shift+T)">&#8630;</button>
         <button id="btn-split-toggle" class="icon-btn" title="Toggle Split-Screen">Split</button>
-        <button id="btn-theme-toggle" class="icon-btn" title="Toggle Light / Dark Theme">Theme</button>
+        <button id="btn-theme-toggle" class="icon-btn theme-trigger-btn" title="Switch Browser Theme (Aethel, Dark, Light)">Aethel</button>
+        <button id="btn-collapse-tabbar" class="icon-btn" title="Collapse Tab Bar (Ctrl+Shift+B)">&#9652;</button>
       </div>
     </header>
 
     <!-- Main Navigation & Omnibox Bar -->
     <nav id="nav-bar">
       <div class="nav-controls">
-        <button id="btn-back" class="icon-btn" title="Back">&#8592;</button>
-        <button id="btn-forward" class="icon-btn" title="Forward">&#8594;</button>
-        <button id="btn-reload" class="icon-btn" title="Reload (Ctrl+R)">&#8635;</button>
-        <button id="btn-home" class="icon-btn" title="Start Page">&#8962;</button>
+        <button id="btn-expand-tabbar" class="icon-btn hidden" title="Expand Collapsed Tab Bar (Ctrl+Shift+B)">&#9662; Tabs</button>
+        <button id="btn-back" class="icon-btn nav-circle-btn" title="Back">&#8592;</button>
+        <button id="btn-forward" class="icon-btn nav-circle-btn" title="Forward">&#8594;</button>
+        <button id="btn-reload" class="icon-btn nav-circle-btn" title="Reload (Ctrl+R)">&#8635;</button>
+        <button id="btn-home" class="icon-btn nav-circle-btn" title="Atrium Start Page">&#8962;</button>
       </div>
 
       <form id="omnibox-form" autocomplete="off">
@@ -41,16 +44,18 @@
           id="omnibox-input"
           type="text"
           spellcheck="false"
-          placeholder="Search the web or enter URL..."
+          placeholder="Search the web, enter URL, or summon folio..."
           aria-label="Address and search bar"
         />
         <button type="button" id="btn-copy-url" class="omni-inline-btn copy-url-btn" title="Copy Current URL to Clipboard">Copy</button>
+        <button type="button" id="btn-save-reading-stack" class="omni-inline-btn" title="Save Active Page to Reading Stack">+ Read</button>
         <button type="button" id="btn-bookmark" class="omni-inline-btn" title="Bookmark this page">&#9734;</button>
       </form>
 
       <div class="tool-controls">
         <button id="btn-zoom-pill" class="pill-btn hidden" title="Click to reset page zoom to 100%">100%</button>
-        <button id="btn-shield" class="pill-btn shield-on" title="Ad & Tracker Blocker">
+        <button id="btn-vpn-proxy" class="pill-btn hidden" title="In-Browser Country VPN &amp; Random Location Rotator">VPN</button>
+        <button id="btn-shield" class="pill-btn shield-on" title="Privacy Shield &amp; EasyList Ad Blocker">
           <span>Shield</span>
           <span id="shield-count" class="badge">0</span>
         </button>
@@ -62,15 +67,166 @@
           <span>Downloads</span>
           <span id="downloads-badge" class="badge hidden">0</span>
         </button>
-        <button id="btn-pdf-tools" class="pill-btn" title="PDF Viewer & Converter">PDF</button>
-        <button id="btn-speedtest" class="pill-btn" title="Built-in Internet Speed Test">Speed</button>
-        <button id="btn-translate-page" class="pill-btn accent-btn" title="Translate Current Page with Gemini AI">Translate</button>
-        <button id="btn-vpn-proxy" class="pill-btn" title="In-Browser Country VPN &amp; Random Location Rotator">VPN</button>
-        <button id="btn-pw-vault" class="pill-btn" title="3-Layer Encrypted Password Vault">Passwords</button>
-        <button id="btn-browser-tools" class="pill-btn accent-btn" title="Reader, Zoom, Find, QR, Screenshot, Notes, Dark Web &amp; More">Tools</button>
-        <button id="btn-settings" class="icon-btn" title="Settings & History">&#9881;</button>
+        <button id="btn-pw-vault" class="pill-btn" title="3-Layer Encrypted Password Vault &amp; Autofill">Passwords</button>
+        <button id="btn-ambience-quick" class="icon-btn nav-circle-btn" title="Acoustic Ambience Soundscapes">&#9835;</button>
+        <button id="btn-cpu-dial" class="cpu-dial-btn" title="Live System CPU &amp; RAM Telemetry">
+          <svg class="cpu-dial-svg" viewBox="0 0 36 36" aria-hidden="true">
+            <circle class="cpu-dial-track" cx="18" cy="18" r="14" />
+            <circle id="cpu-dial-arc" class="cpu-dial-arc" cx="18" cy="18" r="14" stroke-dasharray="87.96" stroke-dashoffset="78" />
+          </svg>
+          <span id="cpu-dial-value" class="cpu-dial-text">0%</span>
+        </button>
+        <button id="btn-folios-toggle" class="pill-btn folios-btn" title="Toggle Folios &amp; Tab Groups Sidebar (Ctrl+B)">Folios</button>
+        <button id="btn-browser-tools" class="pill-btn accent-btn" title="VPN, AI Translate, PDF, Speed Test, Pro Player, Reader &amp; More">Tools</button>
+        <button id="btn-settings" class="icon-btn" title="Settings, Updates &amp; History">&#9881;</button>
       </div>
     </nav>
+
+    <!-- Floating Theme Picker Popover -->
+    <div id="theme-picker-popover" class="atrium-popover theme-popover hidden" role="dialog" aria-label="Browser Themes">
+      <div class="atrium-popover-header">
+        <strong>Browser Themes</strong>
+        <span class="modal-sub" style="margin:0;">Switch Velo visual aesthetic</span>
+      </div>
+      <div class="theme-cards-list">
+        <button type="button" class="theme-choice-card" data-theme-choice="aethel">
+          <span class="theme-swatch swatch-aethel"></span>
+          <span class="theme-choice-copy">
+            <strong>Aethel Atrium</strong>
+            <small>Archival parchment, brass &amp; Prussian navy</small>
+          </span>
+        </button>
+        <button type="button" class="theme-choice-card" data-theme-choice="dark">
+          <span class="theme-swatch swatch-dark"></span>
+          <span class="theme-choice-copy">
+            <strong>Midnight Dark</strong>
+            <small>Deep slate chrome with luminous cyan</small>
+          </span>
+        </button>
+        <button type="button" class="theme-choice-card" data-theme-choice="light">
+          <span class="theme-swatch swatch-light"></span>
+          <span class="theme-choice-copy">
+            <strong>Daylight Light</strong>
+            <small>Clean bright paper with crisp contrast</small>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Floating Acoustic Ambience Synthesizer Popover -->
+    <div id="ambience-popover" class="atrium-popover ambience-popover hidden" role="dialog" aria-label="Acoustic Ambience">
+      <div class="atrium-popover-header">
+        <div>
+          <strong>Acoustic Ambience</strong>
+          <div id="ambience-status-sub" class="modal-sub" style="margin:2px 0 0;">Offline focus soundscapes</div>
+        </div>
+        <button type="button" id="btn-ambience-toggle" class="primary-btn">Play</button>
+      </div>
+      <div class="ambience-presets-row">
+        <button type="button" class="small-btn ambience-preset-btn" data-preset="library">Library Study</button>
+        <button type="button" class="small-btn ambience-preset-btn" data-preset="rainy">Rainy Atelier</button>
+        <button type="button" class="small-btn ambience-preset-btn" data-preset="focus">Deep Focus</button>
+      </div>
+      <div class="ambience-sliders">
+        <label class="ambience-slider-row">
+          <span>Master Volume</span>
+          <input id="ambience-master" type="range" min="0" max="100" value="45" />
+          <span id="ambience-master-val" class="ambience-val">45%</span>
+        </label>
+        <label class="ambience-slider-row">
+          <span>Library Rain</span>
+          <input id="ambience-rain" type="range" min="0" max="100" value="55" />
+          <span id="ambience-rain-val" class="ambience-val">55%</span>
+        </label>
+        <label class="ambience-slider-row">
+          <span>Hearth Crackle</span>
+          <input id="ambience-hearth" type="range" min="0" max="100" value="30" />
+          <span id="ambience-hearth-val" class="ambience-val">30%</span>
+        </label>
+        <label class="ambience-slider-row">
+          <span>Warm Brown Noise</span>
+          <input id="ambience-brown" type="range" min="0" max="100" value="20" />
+          <span id="ambience-brown-val" class="ambience-val">20%</span>
+        </label>
+        <label class="ambience-slider-row">
+          <span>Chronometer Tick</span>
+          <input id="ambience-clock" type="range" min="0" max="100" value="0" />
+          <span id="ambience-clock-val" class="ambience-val">0%</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Dynamic Context Menu for Tabs & Tab Group Pills -->
+    <div id="tab-group-context-menu" class="context-menu hidden" role="menu" aria-label="Tab and group options"></div>
+
+    <!-- Floating Privacy Shield & EasyList Blocker Popover -->
+    <div id="shield-popover" class="shield-popover hidden" role="dialog" aria-label="Privacy Shield">
+      <div class="shield-popover-header">
+        <div>
+          <strong>Privacy Shield</strong>
+          <div id="shield-rule-summary" class="modal-sub" style="margin:2px 0 0;">EasyList + EasyPrivacy Core</div>
+        </div>
+        <div class="inline-row">
+          <button type="button" id="btn-shield-refresh-lists" class="small-btn" title="Download latest EasyList &amp; tracker domains">Update Lists</button>
+          <label class="shield-switch" title="Toggle Privacy Shield globally">
+            <input id="shield-master-toggle" type="checkbox" checked />
+            <span class="shield-switch-slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="shield-site-card">
+        <div style="min-width:0; flex:1;">
+          <div class="shield-site-label">Current Site</div>
+          <strong id="shield-active-host" class="shield-site-host">Start Page / Local</strong>
+        </div>
+        <button type="button" id="btn-shield-toggle-site" class="small-btn">Pause on This Site</button>
+      </div>
+
+      <div class="shield-stats-row">
+        <div class="shield-stat-box">
+          <strong id="shield-tab-blocked-count">0</strong>
+          <span>Blocked on Tab</span>
+        </div>
+        <div class="shield-stat-box">
+          <strong id="shield-total-blocked-count">0</strong>
+          <span>Session Total</span>
+        </div>
+      </div>
+
+      <div class="shield-toggles-grid">
+        <label class="shield-toggle-row">
+          <span>Cosmetic Ad Hiding</span>
+          <input id="shield-cosmetic-toggle" type="checkbox" checked />
+        </label>
+        <label class="shield-toggle-row">
+          <span>Strip Tracking Params (utm, fbclid)</span>
+          <input id="shield-tracking-toggle" type="checkbox" checked />
+        </label>
+        <label class="shield-toggle-row">
+          <span>HTTPS-Only Upgrade</span>
+          <input id="shield-https-toggle" type="checkbox" />
+        </label>
+        <label class="shield-toggle-row">
+          <span>Send Global Privacy Control (GPC)</span>
+          <input id="shield-gpc-toggle" type="checkbox" checked />
+        </label>
+      </div>
+
+      <div class="shield-section">
+        <div class="shield-section-title">Blocked on Active Tab</div>
+        <div id="shield-blocked-domains" class="shield-domains-list"></div>
+      </div>
+
+      <div class="shield-section">
+        <div class="shield-section-title">Custom Filter Rule</div>
+        <form id="shield-custom-rule-form" class="inline-row" autocomplete="off">
+          <input id="shield-custom-rule-input" type="text" class="text-input flex-1" placeholder="ads.site.com or ##.ad-box" />
+          <button type="submit" class="small-btn">Add</button>
+        </form>
+        <div id="shield-custom-rules-list" class="shield-rules-chips"></div>
+      </div>
+    </div>
 
     <!-- Floating Right-Click Context Menu for #nav-bar -->
     <div id="navbar-context-menu" class="context-menu hidden" role="menu" aria-label="Navigation bar options">
@@ -107,6 +263,10 @@
       <div class="tools-grid">
         <button id="btn-tool-vpn" class="tool-pop-btn">Country VPN &amp; Rotator</button>
         <button id="btn-tool-translate" class="tool-pop-btn">AI Translate Page</button>
+        <button id="btn-tool-pdf" class="tool-pop-btn">PDF Tools &amp; Converter</button>
+        <button id="btn-tool-speedtest" class="tool-pop-btn">Internet Speed Test</button>
+        <button id="btn-tool-pro-player" class="tool-pop-btn">Pro Media Player</button>
+        <button id="btn-tool-apps-bar" class="tool-pop-btn">Toggle Apps Bar</button>
         <button id="btn-tool-reader" class="tool-pop-btn">Reader + TTS</button>
         <button id="btn-tool-find" class="tool-pop-btn">Find in Page</button>
         <button id="btn-tool-qr" class="tool-pop-btn">QR Code Share</button>
@@ -190,26 +350,166 @@
       </div>
     </div>
 
+    <!-- Inline GitHub Release Update Available Banner -->
+    <div id="update-banner" class="velo-inline-banner update-banner hidden" role="status" aria-live="polite">
+      <div class="velo-inline-banner-left">
+        <span class="velo-inline-badge update-badge">Update Ready</span>
+        <span id="update-banner-text" class="velo-inline-banner-text">A newer Velo Browser for Windows release is available.</span>
+      </div>
+      <div class="velo-inline-banner-actions">
+        <button id="btn-update-download" class="primary-btn">Download Setup.exe</button>
+        <button id="btn-update-release-notes" class="small-btn">Release Notes</button>
+        <button id="btn-update-dismiss" class="icon-btn" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
+    <!-- Inline Website Password Autofill Bar -->
+    <div id="autofill-bar" class="velo-inline-banner autofill-banner hidden" role="status" aria-live="polite">
+      <div class="velo-inline-banner-left">
+        <span class="velo-inline-badge autofill-badge">Vault Autofill</span>
+        <span id="autofill-bar-text" class="velo-inline-banner-text">Saved login ready for this site</span>
+        <select id="autofill-account-select" class="select-input hidden" aria-label="Select saved account"></select>
+      </div>
+      <div class="velo-inline-banner-actions">
+        <button id="btn-autofill-apply" class="primary-btn">Auto-Fill</button>
+        <button id="btn-autofill-unlock" class="primary-btn hidden">Unlock &amp; Auto-Fill</button>
+        <button id="btn-autofill-dismiss" class="icon-btn" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
+    <!-- Inline Save / Update Password Prompt Bar -->
+    <div id="save-password-bar" class="velo-inline-banner save-pw-banner hidden" role="status" aria-live="polite">
+      <div class="velo-inline-banner-left">
+        <span class="velo-inline-badge save-pw-badge">Save Login</span>
+        <span id="save-password-text" class="velo-inline-banner-text">Save password in Velo 3-Layer Vault?</span>
+      </div>
+      <div class="velo-inline-banner-actions">
+        <button id="btn-save-password-confirm" class="primary-btn">Save Password</button>
+        <button id="btn-save-password-dismiss" class="small-btn">Not Now</button>
+      </div>
+    </div>
+
     <!-- Main Browser Workspace -->
     <main id="workspace">
+      <!-- Toggleable Left Navigator Sidebar (Folios, Chronicle History & Scriptorium Tools) -->
+      <aside id="atrium-sidebar" class="atrium-sidebar" aria-label="Velo Navigator Sidebar">
+        <div class="sidebar-crest">
+          <div class="sidebar-crest-emblem" aria-hidden="true">
+            <svg viewBox="0 0 40 40" class="crest-compass-svg">
+              <circle cx="20" cy="20" r="17" fill="none" stroke="currentColor" stroke-width="1.4" />
+              <circle cx="20" cy="20" r="12" fill="none" stroke="currentColor" stroke-width="0.9" stroke-dasharray="2 2" />
+              <polygon points="20,4 23,17 36,20 23,23 20,36 17,23 4,20 17,17" fill="currentColor" opacity="0.88" />
+              <circle cx="20" cy="20" r="2.4" fill="var(--sidebar-bg, #16273b)" />
+            </svg>
+          </div>
+          <div class="sidebar-crest-banner">
+            <span id="sidebar-crest-title">AETHEL &bull; NAVIGATOR</span>
+          </div>
+          <button type="button" id="btn-sidebar-close" class="sidebar-mini-btn" title="Collapse Sidebar (Ctrl+B)">&laquo;</button>
+        </div>
+
+        <div class="sidebar-scroll">
+          <!-- Folios (Tab Groups & Open Tabs) -->
+          <section class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-eyebrow">FOLIOS (TAB GROUPS)</span>
+              <button type="button" id="btn-sidebar-new-group" class="sidebar-mini-btn" title="Create New Tab Group">+ Group</button>
+            </div>
+            <div id="sidebar-folios-list" class="sidebar-tree"></div>
+          </section>
+
+          <!-- Chronicle (Temporal History: Current Session / Today / This Week) -->
+          <section class="sidebar-section">
+            <div class="sidebar-section-header">
+              <div>
+                <span class="sidebar-section-eyebrow">CHRONICLE</span>
+                <div class="sidebar-section-sub">Temporal History &amp; Timeline</div>
+              </div>
+            </div>
+            <div id="sidebar-chronicle-list" class="sidebar-tree"></div>
+          </section>
+
+          <!-- Tools & Scriptorium -->
+          <section class="sidebar-section">
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-eyebrow">TOOLS &amp; SCRIPTORIUM</span>
+            </div>
+            <div class="sidebar-tools-list">
+              <button type="button" id="btn-sidebar-bookmarks" class="sidebar-tool-item">
+                <span>Bookmarked Plates</span>
+                <span id="sidebar-bookmarks-count" class="sidebar-pill-badge">0</span>
+              </button>
+              <button type="button" id="btn-sidebar-reading-stack" class="sidebar-tool-item">
+                <span>Reading Stack</span>
+                <span id="sidebar-reading-count" class="sidebar-pill-badge">0</span>
+              </button>
+              <button type="button" id="btn-sidebar-notes" class="sidebar-tool-item">
+                <span>Notebook &amp; Clippings</span>
+                <span id="sidebar-notes-count" class="sidebar-pill-badge">0</span>
+              </button>
+              <button type="button" id="btn-sidebar-conservatory" class="sidebar-tool-item">
+                <span>The Conservatory (Stashed)</span>
+                <span id="sidebar-stash-count" class="sidebar-pill-badge">0</span>
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" id="btn-sidebar-posture" class="sidebar-footer-btn">
+            <span>Reading Posture</span>
+            <span id="sidebar-posture-label" class="sidebar-footer-tag">Natural</span>
+          </button>
+          <button type="button" id="btn-sidebar-ambience" class="sidebar-footer-btn">
+            <span>Acoustic Ambience</span>
+            <span id="sidebar-ambience-label" class="sidebar-footer-tag">Off</span>
+          </button>
+          <button type="button" id="btn-sidebar-settings" class="sidebar-footer-btn">
+            <span>Settings &amp; Themes</span>
+            <span class="sidebar-footer-tag">&#9881;</span>
+          </button>
+          <div class="sidebar-clock-row">
+            <span>System Clock</span>
+            <strong id="sidebar-clock-time">--:--</strong>
+          </div>
+        </div>
+      </aside>
+
       <section id="primary-pane" class="pane">
         <div id="webview-host" class="webview-host"></div>
 
         <!-- Start Page (Shown when active tab is velo://newtab) -->
         <div id="start-page" class="start-page hidden">
-          <div class="start-card">
-            <h1 class="start-title">Velo Browser</h1>
-            <p class="start-subtitle">Private Windows Browser &bull; 3-Layer Encrypted Vault &bull; Universal Media Downloader</p>
+          <div id="atrium-frame" class="start-card atrium-frame">
+            <div class="atrium-masthead">
+              <h1 id="start-title" class="start-title">THE AETHEL ATRIUM</h1>
+              <p id="atrium-clock-sub" class="start-subtitle">WEDNESDAY, 30 DECEMBER &bull; 12:00 PM &bull; VELO WINDOWS BROWSER</p>
+            </div>
+
             <form id="start-search-form" class="start-search" autocomplete="off">
-              <input id="start-search-input" type="text" placeholder="Search or enter website address..." />
-              <button type="submit" class="primary-btn">Go</button>
+              <input id="start-search-input" type="text" placeholder="Search the global library, enter URL, or summon folio..." />
+              <button type="submit" class="primary-btn">Search</button>
             </form>
+
+            <!-- The Reading Stack Shelf -->
             <div class="start-section-header">
-              <h2>Quick Bookmarks</h2>
+              <h2>The Reading Stack</h2>
+              <div class="inline-row">
+                <button type="button" id="btn-start-open-reading" class="small-btn">Manage Stack</button>
+                <button type="button" id="btn-start-open-conservatory" class="small-btn">Conservatory (<span id="start-stash-count">0</span>)</button>
+              </div>
+            </div>
+            <div id="atrium-reading-stack" class="reading-stack-grid"></div>
+
+            <!-- Curated Stacks & Bookmarks -->
+            <div class="start-section-header">
+              <h2>Curated Stacks &amp; Bookmarks</h2>
             </div>
             <div id="bookmarks-grid" class="bookmarks-grid"></div>
+
+            <!-- Built-In Desktop Tools -->
             <div class="start-section-header">
-              <h2>Built-In Tools</h2>
+              <h2>Built-In Desktop Portals</h2>
             </div>
             <div class="tools-quick-grid">
               <button class="tool-tile" data-open-modal="pdf">
@@ -222,12 +522,50 @@
               </button>
               <button class="tool-tile" data-open-modal="passwords">
                 <strong>3-Layer Password Vault</strong>
-                <span>AES-256-GCM + CBC-HMAC + PBKDF2 210k</span>
+                <span>AES-256-GCM + CBC-HMAC + Windows Hello</span>
               </button>
               <button class="tool-tile" data-open-modal="downloads">
-                <strong>Media &amp; Download Manager</strong>
-                <span>Videos, Full-Size Images, PDFs &amp; Explorer</span>
+                <strong>Media &amp; HLS Downloader</strong>
+                <span>Videos, Quality Picker, Audio &amp; Explorer</span>
               </button>
+            </div>
+
+            <!-- Daily Gazette & Scratchpad Two-Column Footer -->
+            <div class="atrium-bottom-grid">
+              <div class="atrium-panel gazette-panel">
+                <div class="atrium-panel-header">
+                  <h3>Daily Gazette &bull; Essentials</h3>
+                  <button type="button" id="btn-next-quote" class="small-btn" title="Next quote">Next</button>
+                </div>
+                <div class="gazette-content">
+                  <div class="gazette-compass" aria-hidden="true">
+                    <svg viewBox="0 0 48 48" class="gazette-compass-svg">
+                      <circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="1.5" />
+                      <line x1="24" y1="4" x2="24" y2="11" stroke="currentColor" stroke-width="1.4" />
+                      <line x1="24" y1="37" x2="24" y2="44" stroke="currentColor" stroke-width="1.4" />
+                      <line x1="4" y1="24" x2="11" y2="24" stroke="currentColor" stroke-width="1.4" />
+                      <line x1="37" y1="24" x2="44" y2="24" stroke="currentColor" stroke-width="1.4" />
+                      <polygon points="24,10 27,24 24,38 21,24" fill="currentColor" opacity="0.82" />
+                    </svg>
+                  </div>
+                  <div class="gazette-quote-box">
+                    <blockquote id="atrium-quote-text" class="gazette-quote">A book is a small vessel; reading is navigating the world.</blockquote>
+                    <cite id="atrium-quote-author" class="gazette-author">&mdash; Archival Almanac</cite>
+                  </div>
+                </div>
+              </div>
+
+              <div class="atrium-panel scratchpad-panel">
+                <div class="atrium-panel-header">
+                  <h3>Scratchpad &amp; Annotations</h3>
+                  <button type="button" id="btn-open-full-notes" class="small-btn">Full Notes</button>
+                </div>
+                <ul id="atrium-scratchpad-list" class="scratchpad-list"></ul>
+                <form id="atrium-scratchpad-form" class="inline-row" autocomplete="off">
+                  <input id="atrium-scratchpad-input" type="text" class="text-input flex-1" placeholder="Jot a quick research note or task..." />
+                  <button type="submit" class="small-btn">Add</button>
+                </form>
+              </div>
             </div>
           </div>
         </div>
@@ -267,6 +605,32 @@
         <div id="split-webview-host" class="webview-host"></div>
       </section>
     </main>
+
+    <!-- Bottom Archival Status Bar -->
+    <footer id="status-bar" class="status-bar" role="contentinfo">
+      <div class="status-bar-left">
+        <span id="status-connection" class="status-item" title="Live network reachability and latency">
+          <span class="status-online-dot"></span>
+          <span id="status-connection-text">Connected</span>
+        </span>
+        <span class="status-sep">|</span>
+        <span id="status-typography" class="status-item">Theme: Aethel Atrium</span>
+        <span class="status-sep">|</span>
+        <button type="button" id="status-zoom" class="status-btn" title="Click to reset zoom to 100%">Zoom: 100%</button>
+        <span class="status-sep">|</span>
+        <button type="button" id="status-reading-posture" class="status-btn" title="Click to cycle Reading Posture (Natural / Parchment / Sepia / Dark Ink)">Reading: Natural</button>
+        <span class="status-sep">|</span>
+        <span id="status-active-folio" class="status-item">Folio: Ungrouped</span>
+      </div>
+      <div class="status-bar-right">
+        <span id="status-ram" class="status-item" title="Velo Browser memory usage">RAM: -- MB</span>
+        <span class="status-sep">|</span>
+        <span id="status-clock" class="status-item status-clock">--:--</span>
+        <button type="button" id="status-btn-tabbar" class="status-btn" title="Collapse or Expand Top Tab Bar (Ctrl+Shift+B)">Tabs Bar</button>
+        <button type="button" id="status-btn-sidebar" class="status-btn" title="Toggle Navigator Sidebar (Ctrl+B)">Sidebar</button>
+        <button type="button" id="status-btn-fullscreen" class="status-btn" title="Toggle Fullscreen (F11)">Full</button>
+      </div>
+    </footer>
 
     <!-- Persistent Background Music Now Playing Bar -->
     <div id="mini-music-bar" class="mini-music-bar hidden">
@@ -977,45 +1341,12 @@
       </div>
     </div>
 
-    <!-- 8. Stealth Secret Media Vault Modal (Accessed ONLY via Omnibox Secret Code) -->
-    <div id="modal-secret-vault" class="modal-backdrop hidden">
-      <div class="modal-window wide-modal">
-        <div class="modal-header">
-          <div>
-            <h2>Secret Media Vault (AES-256-GCM Encrypted)</h2>
-            <p class="modal-sub" id="vault-status-note">Original files are encrypted inside Velo and deleted from Windows Explorer.</p>
-          </div>
-          <div class="header-actions">
-            <button id="btn-vault-hide-files" class="primary-btn">+ Hide Files</button>
-            <button id="btn-vault-lock" class="small-btn danger-btn">Lock &amp; Wipe Preview</button>
-            <button class="icon-btn modal-close" data-close="modal-secret-vault">&times;</button>
-          </div>
-        </div>
-        <div class="modal-body">
-          <div class="inline-row space-between">
-            <div class="filter-pills" id="vault-filter-bar">
-              <button class="filter-chip active" data-vault-filter="all">All</button>
-              <button class="filter-chip" data-vault-filter="video">Videos</button>
-              <button class="filter-chip" data-vault-filter="image">Images</button>
-              <button class="filter-chip" data-vault-filter="pdf">PDFs</button>
-              <button class="filter-chip" data-vault-filter="audio">Audio</button>
-            </div>
-            <form id="vault-code-form" class="inline-row" autocomplete="off">
-              <input id="vault-new-code-input" type="password" class="text-input" placeholder="New secret code (e.g. #7788)" />
-              <button type="submit" class="small-btn">Change Code</button>
-            </form>
-          </div>
-          <div id="vault-items-list" class="item-list"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 9. Settings & History Modal -->
+    <!-- 8. Settings, Updates & History Modal -->
     <div id="modal-settings" class="modal-backdrop hidden">
       <div class="modal-window medium-modal">
         <div class="modal-header">
           <div>
-            <h2>Settings &amp; Browsing History</h2>
+            <h2>Settings, Updates &amp; History</h2>
             <p class="modal-sub">Customize Velo Browser for Windows</p>
           </div>
           <button class="icon-btn modal-close" data-close="modal-settings">&times;</button>
@@ -1023,17 +1354,35 @@
         <div class="modal-body">
           <div class="setting-row">
             <div>
-              <strong>Ad &amp; Tracker Shield</strong>
-              <p class="modal-sub">Blocks ad networks and tracking beacons at network level</p>
+              <strong>Browser Theme</strong>
+              <p class="modal-sub">Choose Aethel Atrium (Parchment &amp; Brass), Midnight Dark, or Daylight Light</p>
+            </div>
+            <select id="setting-theme-select" class="select-input">
+              <option value="aethel">Aethel Atrium (Parchment &amp; Brass)</option>
+              <option value="dark">Midnight Dark</option>
+              <option value="light">Daylight Light</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>Restore Previous Session on Startup</strong>
+              <p class="modal-sub">Automatically reopen your open tabs and tab groups when Velo launches</p>
+            </div>
+            <input id="setting-restore-session" type="checkbox" checked />
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>EasyList Privacy Shield</strong>
+              <p class="modal-sub">Blocks ads, trackers, tracking params, and cosmetic ad banners</p>
             </div>
             <input id="setting-adblock" type="checkbox" checked />
           </div>
           <div class="setting-row">
             <div>
               <strong>Show All-in-One Apps Bar</strong>
-              <p class="modal-sub">Quick access to Instagram, WhatsApp, Spotify, Netflix &amp; Prime</p>
+              <p class="modal-sub">Dock quick shortcuts to Instagram, WhatsApp, Spotify, Netflix &amp; Local Media</p>
             </div>
-            <input id="setting-appsbar" type="checkbox" checked />
+            <input id="setting-appsbar" type="checkbox" />
           </div>
           <div class="setting-row">
             <div>
@@ -1071,11 +1420,18 @@
               <button type="button" id="btn-clear-gemini-key" class="small-btn danger-btn">Clear</button>
             </div>
           </div>
-          <div class="setting-row">
-            <div>
-              <strong>Stealth Secret Media Vault Tip</strong>
-              <p class="modal-sub">Type your secret code directly in the address bar (default: #0000) to unlock hidden videos, photos, PDFs &amp; audio.</p>
+          <div class="setting-row setting-row-col">
+            <div class="inline-row space-between" style="width: 100%;">
+              <div>
+                <strong>Software Updates (GitHub Releases)</strong>
+                <p id="setting-app-version" class="modal-sub" style="margin:2px 0 0;">v1.0.0</p>
+              </div>
+              <button type="button" id="btn-check-updates" class="primary-btn">Check Now</button>
             </div>
+            <div class="inline-row" style="width: 100%; margin-top: 6px;">
+              <input id="setting-update-repo" type="text" class="text-input flex-1" placeholder="GitHub repo (owner/repo, e.g. myname/velo-browser)" autocomplete="off" />
+            </div>
+            <p id="setting-update-status" class="modal-sub" style="margin:4px 0 0;">Configure your GitHub repository to check for newer Windows .exe installers.</p>
           </div>
           <div class="inline-row space-between" style="margin-top: 14px;">
             <h3 class="section-label" style="margin:0;">Recent History</h3>
@@ -1336,12 +1692,89 @@
         </div>
       </div>
     </div>
+
+    <!-- Modal: Create / Edit Tab Group -->
+    <div id="modal-tab-group" class="modal-backdrop hidden">
+      <div class="modal-window medium-modal">
+        <div class="modal-header">
+          <div>
+            <h2 id="tab-group-modal-title">Create Tab Group</h2>
+            <p class="modal-sub">Organize related tabs into a collapsible color-coded folio</p>
+          </div>
+          <button class="icon-btn modal-close" data-close="modal-tab-group">&times;</button>
+        </div>
+        <div class="modal-body">
+          <form id="tab-group-form" class="stacked-form" autocomplete="off">
+            <label class="field-label" for="tab-group-name-input">Group Name</label>
+            <input id="tab-group-name-input" type="text" class="text-input" maxlength="36" placeholder="e.g. Research &amp; Science, Daily News, Work..." required />
+            <label class="field-label" style="margin-top:8px;">Group Color</label>
+            <div id="tab-group-color-picker" class="group-color-swatches">
+              <button type="button" class="group-color-btn active" data-group-color="gold" title="Antique Gold"></button>
+              <button type="button" class="group-color-btn" data-group-color="prussian" title="Prussian Blue"></button>
+              <button type="button" class="group-color-btn" data-group-color="emerald" title="Archival Emerald"></button>
+              <button type="button" class="group-color-btn" data-group-color="crimson" title="Wax Seal Crimson"></button>
+              <button type="button" class="group-color-btn" data-group-color="amethyst" title="Royal Amethyst"></button>
+              <button type="button" class="group-color-btn" data-group-color="slate" title="Iron Slate"></button>
+            </div>
+            <div class="inline-row space-between" style="margin-top:12px;">
+              <button type="button" class="small-btn modal-close" data-close="modal-tab-group">Cancel</button>
+              <button type="submit" id="btn-tab-group-submit" class="primary-btn">Save Group</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: The Conservatory (Stashed Tab Groups) -->
+    <div id="modal-conservatory" class="modal-backdrop hidden">
+      <div class="modal-window wide-modal">
+        <div class="modal-header">
+          <div>
+            <h2>The Conservatory &mdash; Stashed Tab Groups</h2>
+            <p class="modal-sub">Archive tab groups to free Windows RAM and restore them anytime with one click</p>
+          </div>
+          <div class="header-actions">
+            <button type="button" id="btn-stash-all-open" class="primary-btn">Stash Open Tabs</button>
+            <button class="icon-btn modal-close" data-close="modal-conservatory">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <div id="conservatory-list" class="item-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: The Reading Stack -->
+    <div id="modal-reading-stack" class="modal-backdrop hidden">
+      <div class="modal-window wide-modal">
+        <div class="modal-header">
+          <div>
+            <h2>The Reading Stack</h2>
+            <p class="modal-sub">Curate articles and references to read later with estimated reading time</p>
+          </div>
+          <div class="header-actions">
+            <button type="button" id="btn-reading-add-current" class="primary-btn">+ Save Active Page</button>
+            <button class="icon-btn modal-close" data-close="modal-reading-stack">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <form id="reading-stack-add-form" class="inline-row" autocomplete="off">
+            <input id="reading-stack-title-input" type="text" class="text-input" style="max-width:220px;" placeholder="Title (optional)" />
+            <input id="reading-stack-url-input" type="text" class="text-input flex-1" placeholder="https://example.com/article" required />
+            <button type="submit" class="small-btn">Add to Stack</button>
+          </form>
+          <div id="reading-stack-modal-list" class="item-list" style="margin-top:12px;"></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="./pro-player.js"></script>
   <script src="./browser-tools.js"></script>
   <script src="./translator-and-generator.js"></script>
   <script src="./vpn-and-autolock.js"></script>
+  <script src="./shield-and-autofill.js"></script>
+  <script src="./atrium-navigator.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

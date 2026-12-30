@@ -66,6 +66,7 @@ window.createVeloVpnAndAutoLockController = function createVeloVpnAndAutoLockCon
     if (!btn || !vpn) return;
     const isConnected = vpn.status === 'connected' && vpn.activeServer;
     const isBusy = vpn.status === 'probing' || vpn.status === 'rotating';
+    btn.classList.toggle('hidden', !isConnected && !isBusy);
     btn.classList.toggle('vpn-pill-connected', Boolean(isConnected));
     btn.classList.toggle('vpn-pill-busy', Boolean(isBusy));
     if (isConnected) {
